@@ -566,8 +566,8 @@ function sortJobsList(jobs) {
             const kb = `${b.schedule_type || ''}|${b.schedule_value || ''}|${b.allowed_days || ''}`;
             cmp = ka.localeCompare(kb, undefined, { sensitivity: 'base' });
         } else if (jobSortField === 'next_run') {
-            const ta = a.next_run_at ? new Date(a.next_run_at).getTime() : null;
-            const tb = b.next_run_at ? new Date(b.next_run_at).getTime() : null;
+            const ta = a.next_run_at ? serverDate(a.next_run_at).getTime() : null;
+            const tb = b.next_run_at ? serverDate(b.next_run_at).getTime() : null;
             if (ta === null && tb === null) cmp = 0;
             else if (ta === null) return 1; // keep unscheduled/paused at bottom
             else if (tb === null) return -1;
@@ -785,7 +785,7 @@ function renderJobsTable(jobs) {
         }
 
         const nextRun = job.next_run_at
-            ? new Date(job.next_run_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+            ? serverDate(job.next_run_at).toLocaleString([],{ month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
             : (job.schedule_type === 'file_watch' ? '<span class="text-cyan-400 text-[11px]">File Drop</span>' : '-');
 
         const serverStr = job.effective_server || 'localhost';
@@ -1073,8 +1073,8 @@ function renderRunsTable() {
         else if (runSortField === 'queue') cmp = `${a.queue_name || ''}|${a.executed_on_server || ''}`.localeCompare(`${b.queue_name || ''}|${b.executed_on_server || ''}`);
         else if (runSortField === 'status') cmp = (statusPriority[a.status] || 99) - (statusPriority[b.status] || 99);
         else if (runSortField === 'started') {
-            const ta = new Date(a.started_at || a.queued_at || 0).getTime();
-            const tb = new Date(b.started_at || b.queued_at || 0).getTime();
+            const ta = serverDate(a.started_at || a.queued_at || 0).getTime();
+            const tb = serverDate(b.started_at || b.queued_at || 0).getTime();
             cmp = ta - tb;
         } else if (runSortField === 'duration') {
             cmp = (a.duration_seconds ?? -1) - (b.duration_seconds ?? -1);
@@ -1096,7 +1096,7 @@ function renderRunsTable() {
             skipped: 'bg-amber-950/70 text-amber-200 border-amber-800/70',
             missed: 'bg-rose-950 text-rose-300 border-rose-800'
         };
-        const started = run.started_at ? new Date(run.started_at).toLocaleTimeString() : (run.queued_at ? 'Queued' : '-');
+        const started = run.started_at ? serverDate(run.started_at).toLocaleTimeString() : (run.queued_at ? 'Queued' : '-');
         const duration = run.duration_seconds !== null ? `${run.duration_seconds}s` : (run.status === 'queued' ? 'Waiting...' : 'Running...');
         const exitCode = run.exit_code !== null ? run.exit_code : '-';
 
@@ -1231,7 +1231,7 @@ function applyRunModalPayload(run, isStreaming = false) {
         ? run.elapsed_seconds
         : run.duration_seconds;
     if (run.started_at) {
-        document.getElementById('log-started').textContent = new Date(run.started_at).toLocaleString();
+        document.getElementById('log-started').textContent = serverDate(run.started_at).toLocaleString();
     }
     document.getElementById('log-duration').textContent = durVal !== null && durVal !== undefined ? `${durVal}s` : (active ? 'Streaming...' : '-');
     document.getElementById('log-exit-code').textContent = run.exit_code !== null && run.exit_code !== undefined ? run.exit_code : '-';
@@ -1685,7 +1685,7 @@ function renderMaintenanceWindows() {
     }
     container.innerHTML = allMaintenanceWindows.map(mw => {
         const schedSummary = mw.window_type === 'one_time'
-            ? `${mw.start_at ? new Date(mw.start_at).toLocaleString() : '?'} &rarr; ${mw.end_at ? new Date(mw.end_at).toLocaleString() : '?'}`
+            ? `${mw.start_at ? serverDate(mw.start_at).toLocaleString() : '?'} &rarr; ${mw.end_at ? serverDate(mw.end_at).toLocaleString() : '?'}`
             : `Weekly (${escapeHtml((mw.days_of_week || 'all').toUpperCase())}) ${escapeHtml(mw.start_time || '')}&ndash;${escapeHtml(mw.end_time || '')}`;
         const scopeLabel = [
             mw.customer_code ? `Client: ${mw.customer_code}` : 'All Clients',
@@ -1838,7 +1838,7 @@ function renderCredentialsTable() {
                         </td>
                         <td class="px-4 py-2.5"><span class="text-emerald-400 font-mono text-[11px]"><i aria-hidden="true" class="fa-solid fa-lock mr-1"></i>AES-256-GCM</span></td>
                         <td class="px-4 py-2.5 text-slate-400">
-                            ${new Date(c.password_updated_at).toLocaleString()}
+                            ${serverDate(c.password_updated_at).toLocaleString()}
                             ${c.rotated_by ? `<span class="text-[10px] text-indigo-300 block">by ${escapeHtml(c.rotated_by)}</span>` : ''}
                         </td>
                         <td class="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
@@ -1961,7 +1961,7 @@ async function rotateCredentialPrompt(credId, credName) {
     if (!newPw) return;
     const res = await apiFetch(`/api/credentials/${credId}/rotate-password`, {
         method: 'POST',
-        body: JSON.stringify({ new_password: newPw, rotated_by_system: 'Web-Dashboard-Manual' })
+        body: JSON.stringify({ new_password: newPw })
     });
     if (!res.ok) {
         const err = await res.json();
@@ -2193,7 +2193,7 @@ async function loadAuditLogs() {
         <div class="py-2 space-y-0.5">
             <div class="flex items-center justify-between">
                 <span class="font-mono font-semibold text-amber-300 text-[11px]">${escapeHtml(l.action)}</span>
-                <span class="text-[10px] text-slate-400">${new Date(l.timestamp).toLocaleString()}</span>
+                <span class="text-[10px] text-slate-400">${serverDate(l.timestamp).toLocaleString()}</span>
             </div>
             <div class="text-[11px] text-slate-300">
                 <b>${escapeHtml(l.actor)}</b> (${escapeHtml(l.actor_role)}) &rarr; <span class="text-cyan-300">${escapeHtml(l.target_name || l.target_type)}</span>
@@ -2777,6 +2777,16 @@ async function handleFormSubmit(e) {
     await loadReferenceData();
     await loadJobs();
     checkStatus();
+}
+
+// The API returns UTC timestamps that SQLite strips of their timezone marker (no trailing "Z"),
+// which browsers then misread as local time. Treat any timezone-less ISO string as UTC.
+function serverDate(value) {
+    if (value instanceof Date) return value;
+    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(value) && !/(Z|[+-]\d{2}:?\d{2})$/i.test(value)) {
+        return new Date(value.replace(' ', 'T') + 'Z');
+    }
+    return new Date(value);
 }
 
 function escapeHtml(text) {
