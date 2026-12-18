@@ -593,7 +593,7 @@
                             <input type="password" id="u-form-password" required placeholder="Password (min 6)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                             <select id="u-form-role" aria-label="User role" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="operator">operator</option>
-                                <option value="viewer">viewer</option>
+                                <option value="viewer">viewer</option><option value="auditor">auditor</option>
                                 <option value="credential_rotator">credential_rotator</option>
                                 <option value="admin">admin</option>
                             </select>
@@ -620,7 +620,7 @@
                             <input type="text" id="sso-map-val" required placeholder="e.g. SG-Nexus-Ops or DOMAIN\user" class="sm:col-span-4 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
                             <select id="sso-map-role" aria-label="Mapped role" class="sm:col-span-2 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="operator">operator</option>
-                                <option value="viewer">viewer</option>
+                                <option value="viewer">viewer</option><option value="auditor">auditor</option>
                                 <option value="admin">admin</option>
                             </select>
                             <div id="sso-map-scope" class="sm:col-span-2"></div>
@@ -652,11 +652,40 @@
                             <h3 class="text-sm font-bold text-white flex items-center">
                                 <i aria-hidden="true" class="fa-solid fa-clipboard-check text-amber-400 mr-2"></i> Immutable Security &amp; Operations Audit Trail
                             </h3>
-                            <p class="text-[11px] text-slate-400">Tracks logins, secret reveals, password rotations, job triggers, and permission changes.</p>
+                            <p class="text-[11px] text-slate-400">Tracks logins, secret reveals, password rotations, job triggers and changes (with old and new values), and permission changes. Each entry is chained to the one before it, so an edited or removed entry can be detected.</p>
                         </div>
                         <button onclick="loadSecurityTab()" aria-label="Refresh security data" title="Refresh" class="text-xs text-slate-400 hover:text-white"><i aria-hidden="true" class="fa-solid fa-rotate-right"></i></button>
                     </div>
+                    <div class="flex flex-wrap items-end gap-2 text-xs">
+                        <div>
+                            <label for="audit-filter-actor" class="block text-[10px] text-slate-400 mb-0.5">Actor</label>
+                            <input type="text" id="audit-filter-actor" placeholder="username" class="w-32 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-slate-200">
+                        </div>
+                        <div>
+                            <label for="audit-filter-action" class="block text-[10px] text-slate-400 mb-0.5">Action</label>
+                            <input type="text" id="audit-filter-action" placeholder="e.g. JOB_*" class="w-36 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-slate-200">
+                        </div>
+                        <div>
+                            <label for="audit-filter-from" class="block text-[10px] text-slate-400 mb-0.5">From</label>
+                            <input type="date" id="audit-filter-from" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-slate-200">
+                        </div>
+                        <div>
+                            <label for="audit-filter-to" class="block text-[10px] text-slate-400 mb-0.5">To</label>
+                            <input type="date" id="audit-filter-to" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-slate-200">
+                        </div>
+                        <button type="button" onclick="loadAuditLogs(0)" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Apply</button>
+                        <button type="button" onclick="exportAuditCsv()" title="Download every matching audit entry as CSV" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export audit CSV</button>
+                        <button type="button" onclick="exportRunLedgerCsv()" title="Download the permanent record of every finished run as CSV" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export run ledger CSV</button>
+                        <button type="button" onclick="verifyAuditChain()" title="Check that no audit entry was edited or removed" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-shield-halved mr-1"></i> Verify integrity</button>
+                    </div>
                     <div id="audit-logs-container" class="max-h-96 overflow-y-auto divide-y divide-slate-700/50 text-xs"></div>
+                    <div class="flex items-center justify-between text-[11px] text-slate-400">
+                        <span id="audit-page-info" role="status"></span>
+                        <span>
+                            <button type="button" id="audit-page-newer" onclick="pageAuditLogs(-1)" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-40">Newer</button>
+                            <button type="button" id="audit-page-older" onclick="pageAuditLogs(1)" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-40">Older</button>
+                        </span>
+                    </div>
                 </div>
             </div>
         </section>
@@ -1932,7 +1961,7 @@ cd C:\NexusOrchestrator
             <div class="text-slate-300">User: <b id="user-edit-name" class="text-white"></b></div>
             <label class="block text-xs text-slate-300">Role
                 <select id="user-edit-role" class="mt-1 w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
-                    <option value="operator">operator</option><option value="viewer">viewer</option>
+                    <option value="operator">operator</option><option value="viewer">viewer</option><option value="auditor">auditor</option>
                     <option value="credential_rotator">credential_rotator</option><option value="admin">admin</option>
                 </select>
             </label>

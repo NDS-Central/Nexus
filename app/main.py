@@ -21,6 +21,7 @@ from app.executor import (
 from app.models import Job, JobRun, Customer, BatchQueue, Credential, MaintenanceWindow
 from app.notifications import is_smtp_ready, is_sms_ready
 from app.schemas import SystemStatusResponse
+from app.audit import request_client_ip
 from app.security import is_auth_enforced, vault_crypto, authenticate_websocket, Principal, require_permission
 from app.version import APP_VERSION, RELEASE_DATE, VERSION_HISTORY
 from app.api.runs import _assert_run_scope as assert_run_scope
@@ -150,6 +151,27 @@ class SecurityHeadersMiddleware:
 
 if settings.SECURITY_HEADERS:
     app.add_middleware(SecurityHeadersMiddleware)
+
+
+class ClientAddressMiddleware:
+    """Makes the caller's address available to audit logging for the duration of each request."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client")
+        token = request_client_ip.set(client[0] if client else None)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            request_client_ip.reset(token)
+
+
+app.add_middleware(ClientAddressMiddleware)
 
 # Include Enterprise API Routers
 app.include_router(jobs_router)

@@ -1188,11 +1188,15 @@ async function pruneRunsNow() {
 }
 
 async function clearHistory() {
-    if (!confirm('Clear all finished execution logs?')) return;
+    if (!confirm('Delete the stored logs of ALL finished runs?\n\nThis is recorded in the audit trail. The run ledger keeps the record that each run happened.')) return;
     const res = await apiFetch('/api/runs/clear', { method: 'DELETE' });
     if (res.ok) {
         loadRuns();
         checkStatus();
+    } else if (res.status === 403) {
+        alert('Only an administrator can clear run history. Log retention removes old logs automatically.');
+    } else {
+        alert(`Could not clear run history (HTTP ${res.status}).`);
     }
 }
 
@@ -2191,18 +2195,99 @@ async function toggleStrictAuthMode() {
     }
 }
 
-async function loadAuditLogs() {
+const AUDIT_PAGE_SIZE = 60;
+let auditOffset = 0;
+let auditTotal = 0;
+
+// The audit filters as a query string, shared by the list and the CSV export so both show the same rows.
+function auditFilterQuery() {
+    const params = new URLSearchParams();
+    const actor = (document.getElementById('audit-filter-actor')?.value || '').trim();
+    const action = (document.getElementById('audit-filter-action')?.value || '').trim();
+    const from = document.getElementById('audit-filter-from')?.value || '';
+    const to = document.getElementById('audit-filter-to')?.value || '';
+    if (actor) params.set('actor', actor);
+    if (action) params.set('action', action);
+    // The date boxes are in the browser's time zone; the server compares in UTC.
+    if (from) params.set('from', new Date(`${from}T00:00:00`).toISOString());
+    if (to) params.set('to', new Date(`${to}T23:59:59.999`).toISOString());
+    return params;
+}
+
+function pageAuditLogs(direction) {
+    const next = auditOffset + direction * AUDIT_PAGE_SIZE;
+    if (next < 0 || next >= auditTotal) return;
+    loadAuditLogs(next);
+}
+
+async function downloadCsv(url, filename, what) {
+    try {
+        const res = await apiFetch(url);
+        if (!res.ok) {
+            alert(res.status === 403 ? `You do not have permission to export ${what}.` : `Could not export ${what} (HTTP ${res.status}).`);
+            return;
+        }
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(await res.blob());
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    } catch (e) {
+        alert(`Could not export ${what}: ${e}`);
+    }
+}
+
+function exportAuditCsv() {
+    const params = auditFilterQuery();
+    params.set('format', 'csv');
+    downloadCsv(`/api/auth/audit-logs?${params}`, 'nexus_audit_log.csv', 'the audit log');
+}
+
+function exportRunLedgerCsv() {
+    downloadCsv('/api/runs/ledger?format=csv', 'nexus_run_ledger.csv', 'the run ledger');
+}
+
+async function verifyAuditChain() {
+    const res = await apiFetch('/api/auth/audit-logs/verify');
+    if (!res.ok) {
+        alert(res.status === 403 ? 'You do not have permission to verify the audit log.' : `Verification failed to run (HTTP ${res.status}).`);
+        return;
+    }
+    const r = await res.json();
+    if (r.status === 'ok') {
+        alert(`Audit trail intact.\n\n${r.rows_checked} entries checked; none was edited or removed.` +
+              (r.unsealed_rows ? `\n${r.unsealed_rows} recent entries are not yet sealed.` : ''));
+    } else {
+        alert(`AUDIT TRAIL PROBLEM\n\nEntry #${r.problem.audit_id}: ${r.problem.reason}.\n\n` +
+              `${r.rows_checked} earlier entries are intact. Compare with the copy held by your log collector.`);
+    }
+}
+
+async function loadAuditLogs(offset = 0) {
     const container = document.getElementById('audit-logs-container');
     if (!container) return;
-    const res = await apiFetch('/api/auth/audit-logs?limit=60');
+    const params = auditFilterQuery();
+    params.set('limit', AUDIT_PAGE_SIZE);
+    params.set('offset', offset);
+    const res = await apiFetch(`/api/auth/audit-logs?${params}`);
     if (res.status === 403) {
-        container.innerHTML = '<div class="py-6 text-center text-slate-400">The security audit log is visible to administrators only.</div>';
+        container.innerHTML = '<div class="py-6 text-center text-slate-400">The security audit log is visible to administrators and auditors only.</div>';
         return;
     }
     if (!res.ok) return;
     const logs = await res.json();
+    auditOffset = offset;
+    auditTotal = parseInt(res.headers.get('X-Total-Count') || `${logs.length}`, 10);
+    const info = document.getElementById('audit-page-info');
+    if (info) info.textContent = auditTotal ? `Entries ${offset + 1} to ${offset + logs.length} of ${auditTotal}` : '';
+    const newer = document.getElementById('audit-page-newer');
+    const older = document.getElementById('audit-page-older');
+    if (newer) newer.disabled = offset <= 0;
+    if (older) older.disabled = offset + logs.length >= auditTotal;
     if (!logs.length) {
-        container.innerHTML = '<div class="py-6 text-center text-slate-400">No security audit events recorded yet.</div>';
+        container.innerHTML = '<div class="py-6 text-center text-slate-400">No audit events match.</div>';
         return;
     }
     container.innerHTML = logs.map(l => `
@@ -2214,7 +2299,8 @@ async function loadAuditLogs() {
             <div class="text-[11px] text-slate-300">
                 <b>${escapeHtml(l.actor)}</b> (${escapeHtml(l.actor_role)}) &rarr; <span class="text-cyan-300">${escapeHtml(l.target_name || l.target_type)}</span>
             </div>
-            ${l.details ? `<div class="text-[10px] text-slate-400">${escapeHtml(l.details)}</div>` : ''}
+            ${l.details ? `<div class="text-[10px] text-slate-400 break-words">${escapeHtml(l.details)}</div>` : ''}
+            ${l.ip_address ? `<div class="text-[10px] text-slate-500">from ${escapeHtml(l.ip_address)}</div>` : ''}
         </div>
     `).join('');
 }
@@ -3791,6 +3877,7 @@ const FAQ_ITEMS = [
         &bull; <b>admin:</b> everything, including users, credentials (reveal/manage) and the audit log.<br/>
         &bull; <b>operator:</b> run, create and edit jobs, queues, customers, holidays and variables, and use credentials&mdash;but cannot reveal or manage them.<br/>
         &bull; <b>viewer:</b> read-only (also required to open the PDF manual and overview video, which need sign-in).<br/>
+        &bull; <b>auditor:</b> read-only like a viewer, plus the audit log: can filter it, export it as CSV, export the run ledger and verify that no entry was edited or removed. Cannot change anything.<br/>
         &bull; <b>credential_rotator:</b> only the password-rotation API; meant for automation.<br/>
         <b>Domain users:</b> choose provider <code>active_directory</code> with no password; they sign in as <code>DOMAIN\\user</code>. You can also map AD groups to roles under SSO mappings. <b>Automation:</b> create an API key on the same screen and send it as an <code>X-API-Key</code> header. <br/><br/>
         <b>Is sign-in on?</b> Yes by default on a production install: the Windows installer and the cloud deploy scripts set <code>AUTH_REQUIRED=true</code>, and it is also the default whenever <code>APP_ENV=production</code>. If <code>.env</code> says <code>AUTH_REQUIRED=false</code>, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.`

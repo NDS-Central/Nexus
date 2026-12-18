@@ -120,6 +120,8 @@ An **admin** creates users in **Vault & Access Control** (Scheduler Access Contr
 
 • **viewer:** read-only (also required to open the PDF manual and overview video, which need sign-in).
 
+• **auditor:** read-only like a viewer, plus the audit log: can filter it, export it as CSV, export the run ledger and verify that no entry was edited or removed. Cannot change anything.
+
 • **credential_rotator:** only the password-rotation API; meant for automation.
 
 **Domain users:** choose provider `active_directory` with no password; they sign in as `DOMAIN\\user`. You can also map AD groups to roles under SSO mappings. **Automation:** create an API key on the same screen and send it as an `X-API-Key` header.

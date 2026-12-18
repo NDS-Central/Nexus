@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -8,9 +9,10 @@ from sqlalchemy.orm import Session, defer
 from app.database import get_db, get_db_context
 from app.executor import get_live_run_session, get_live_run_snapshot
 from app.config import settings
-from app.models import Job, JobRun
+from app import audit
+from app.models import Job, JobRun, RunLedger
 from app.scheduler import prune_job_runs, scheduler_engine
-from app.schemas import JobRunResponse
+from app.schemas import JobRunResponse, RunLedgerResponse
 from app.api.jobs import run_summary_response
 from app.security import Principal, log_audit_event, require_permission
 
@@ -87,22 +89,95 @@ def prune_runs_by_retention(
 
 @router.delete("/clear", status_code=204)
 def clear_completed_runs(
-    principal: Principal = Depends(require_permission("operate")),
+    principal: Principal = Depends(require_permission("purge_run_history")),
     db: Session = Depends(get_db),
 ):
+    """
+    Deletes the stored logs of every finished run. Administrators only, and audited with the number of rows:
+    the person who can run a job must not be able to remove the record of it unnoticed. The run ledger keeps
+    its row for each run, so the fact that a run happened survives this.
+    """
+    deleted = 0
     if principal.is_customer_scoped:
+        scope = f"client folders {sorted(principal.allowed_customer_ids or set())}"
         permitted_job_ids = [
             r[0] for r in db.query(Job.id).filter(Job.customer_id.in_(principal.allowed_customer_ids or set())).all()
         ]
         if permitted_job_ids:
-            db.query(JobRun).filter(
+            deleted = db.query(JobRun).filter(
                 JobRun.job_id.in_(permitted_job_ids),
                 JobRun.status.notin_(["running", "queued"]),
             ).delete(synchronize_session=False)
     else:
-        db.query(JobRun).filter(JobRun.status.notin_(["running", "queued"])).delete(synchronize_session=False)
+        scope = "all client folders"
+        deleted = db.query(JobRun).filter(JobRun.status.notin_(["running", "queued"])).delete(synchronize_session=False)
+    log_audit_event(
+        db, principal, "RUN_HISTORY_CLEARED", "job_runs", scope,
+        f"Deleted the logs of {deleted} finished run(s) ({scope}). Ledger rows were kept.",
+        commit=False,
+    )
     db.commit()
     return None
+
+
+LEDGER_CSV_COLUMNS = [
+    "run_id", "job_id", "job_name", "customer_id", "customer_name", "trigger_type", "triggered_by",
+    "triggered_file", "status", "exit_code", "queued_at", "started_at", "finished_at", "duration_seconds",
+    "executed_on_server", "executed_as_user", "retry_attempt", "parent_run_id", "definition_sha256",
+    "error_message", "recorded_at",
+]
+
+
+@router.get("/ledger")
+def list_run_ledger(
+    job_id: Optional[int] = None,
+    job_name: Optional[str] = Query(None, description="Exact job name (also finds jobs that were deleted)"),
+    status: Optional[str] = None,
+    from_ts: Optional[datetime] = Query(None, alias="from", description="Earliest finish time (ISO 8601, UTC)"),
+    to_ts: Optional[datetime] = Query(None, alias="to", description="Latest finish time (ISO 8601, UTC)"),
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    export: Optional[str] = Query(None, alias="format", description="'csv' downloads every matching row"),
+    principal: Principal = Depends(require_permission("view")),
+    db: Session = Depends(get_db),
+):
+    """
+    The permanent record of every finished run: who or what started it, when, on which server, as which
+    account, and how it ended. Unlike run logs it is not removed by log retention, by clearing history or by
+    deleting the job. Kept for RUN_LEDGER_RETENTION_DAYS.
+    """
+    query = db.query(RunLedger)
+    if principal.is_customer_scoped:
+        query = query.filter(RunLedger.customer_id.in_(principal.allowed_customer_ids or set()))
+    if job_id is not None:
+        query = query.filter(RunLedger.job_id == job_id)
+    if job_name:
+        query = query.filter(RunLedger.job_name == job_name.strip())
+    if status:
+        query = query.filter(RunLedger.status == status.lower())
+    if from_ts is not None:
+        query = query.filter(RunLedger.finished_at >= from_ts)
+    if to_ts is not None:
+        query = query.filter(RunLedger.finished_at <= to_ts)
+
+    if export is not None:
+        if export.lower() != "csv":
+            raise HTTPException(status_code=400, detail="format must be 'csv'.")
+        log_audit_event(db, principal, "RUN_LEDGER_EXPORTED", "run_ledger", None, f"CSV export ({query.count()} row(s))")
+        rows = query.order_by(RunLedger.run_id.asc()).yield_per(1000)
+        return StreamingResponse(
+            audit.csv_stream(LEDGER_CSV_COLUMNS, rows),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="nexus_run_ledger.csv"'},
+        )
+
+    total = query.count()
+    rows = query.order_by(RunLedger.run_id.desc()).offset(offset).limit(limit).all()
+    return {
+        "total": total,
+        "retention_days": settings.RUN_LEDGER_RETENTION_DAYS,
+        "items": [RunLedgerResponse.model_validate(r) for r in rows],
+    }
 
 
 @router.get("/{run_id}", response_model=JobRunResponse)

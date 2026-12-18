@@ -18,7 +18,8 @@ from app.models import (
     Credential, GlobalVariable, SystemState
 )
 from app.executor import run_script, RunAsAccount, cancel_live_run, get_live_run_snapshot
-from app.security import vault_crypto
+from app.audit import job_definition_sha256, prune_run_ledger
+from app.security import log_audit_event, vault_crypto
 from app.license_service import automatic_runs_blocked
 
 logger = logging.getLogger("scheduler.engine")
@@ -669,6 +670,14 @@ class JobSchedulerEngine:
                             logger.info(
                                 f"Periodic log retention sweep pruned {prune_summary['deleted_total']} old/excess run log(s)."
                             )
+                        ledger_removed = prune_run_ledger(db, settings.RUN_LEDGER_RETENTION_DAYS)
+                        if ledger_removed:
+                            log_audit_event(
+                                db, None, "RUN_LEDGER_PRUNED", "run_ledger", None,
+                                f"Removed {ledger_removed} ledger row(s) older than "
+                                f"{settings.RUN_LEDGER_RETENTION_DAYS} day(s) (RUN_LEDGER_RETENTION_DAYS)",
+                                commit=False,
+                            )
                     last_prune_mono = time.monotonic()
             except Exception as e:
                 logger.error(f"Error in scheduler tick: {e}", exc_info=True)
@@ -1024,6 +1033,7 @@ class JobSchedulerEngine:
         runtime_params: Optional[Dict[str, Any]] = None,
         parent_run_id: Optional[int] = None,
         retry_attempt: int = 0,
+        triggered_by: Optional[str] = None,
     ) -> Optional[int]:
         """
         Places a job execution into its assigned BatchQueue (Single-Thread FIFO or Multi-Thread Parallel)
@@ -1058,6 +1068,8 @@ class JobSchedulerEngine:
                 queued_at=utcnow(),
                 parent_run_id=parent_run_id,
                 retry_attempt=retry_attempt,
+                triggered_by=triggered_by,
+                definition_sha256=job_definition_sha256(job),
             )
             db.add(run_record)
             db.flush()

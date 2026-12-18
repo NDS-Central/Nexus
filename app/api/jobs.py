@@ -13,7 +13,11 @@ from app.notifications import (
 from app.schemas import JobCreate, JobUpdate, JobResponse, JobRunResponse, ScriptSyntaxCheckRequest, TriggerJobRequest, validate_schedule
 from app.script_check import check_script_syntax
 from app.scheduler import scheduler_engine, calculate_job_next_run, resolve_job_log_retention
+from app.audit import snapshot_columns
 from app.security import Principal, require_permission, log_audit_event
+
+# Bookkeeping columns the scheduler changes on its own; not part of a job's definition.
+_JOB_AUDIT_SKIP = ("id", "created_at", "updated_at", "next_run_at", "last_run_at", "last_status")
 
 _JOB_REQUIRED_COLUMNS = tuple(c.name for c in Job.__table__.columns if not c.nullable and c.name != "id")
 
@@ -287,14 +291,13 @@ def create_job(
     if job.is_enabled and job.schedule_type in ("cron", "interval", "daily"):
         job.next_run_at = calculate_job_next_run(db, job)
 
-    db.commit()
-    db.refresh(job)
-
     log_audit_event(
         db, principal, "JOB_CREATED", "job", job.name,
-        f"Created {job.script_type} job (schedule={job.schedule_type})",
-        request.client.host if request.client else None
+        f"Created {job.script_type} job ID {job.id} (schedule={job.schedule_type})",
+        commit=False, before={}, after=snapshot_columns(job, _JOB_AUDIT_SKIP),
     )
+    db.commit()
+    db.refresh(job)
     return _enrich_job_response(db, job)
 
 
@@ -324,6 +327,7 @@ def update_job(
         raise HTTPException(status_code=404, detail="Job not found")
     _assert_job_scope(principal, job.customer_id)
 
+    before_values = snapshot_columns(job, _JOB_AUDIT_SKIP)
     update_data = job_in.model_dump(exclude_unset=True)
     if "customer_id" in update_data:
         _assert_job_scope(principal, update_data["customer_id"])
@@ -365,14 +369,13 @@ def update_job(
     else:
         job.next_run_at = None
 
-    db.commit()
-    db.refresh(job)
-
     log_audit_event(
         db, principal, "JOB_UPDATED", "job", job.name,
-        f"Updated fields: {', '.join(update_data.keys())}",
-        request.client.host if request.client else None
+        f"Updated job ID {job.id}; fields sent: {', '.join(update_data.keys())}",
+        commit=False, before=before_values, after=snapshot_columns(job, _JOB_AUDIT_SKIP),
     )
+    db.commit()
+    db.refresh(job)
     return _enrich_job_response(db, job)
 
 
@@ -388,15 +391,14 @@ def delete_job(
         raise HTTPException(status_code=404, detail="Job not found")
     _assert_job_scope(principal, job.customer_id)
 
-    j_name = job.name
+    run_count = db.query(func.count(JobRun.id)).filter(JobRun.job_id == job_id).scalar() or 0
+    log_audit_event(
+        db, principal, "JOB_DELETED", "job", job.name,
+        f"Deleted job ID {job_id} and its {run_count} run log(s); the run ledger keeps the record that they ran",
+        commit=False, before=snapshot_columns(job, _JOB_AUDIT_SKIP), after={},
+    )
     db.delete(job)
     db.commit()
-
-    log_audit_event(
-        db, principal, "JOB_DELETED", "job", j_name,
-        f"Deleted job ID {job_id}",
-        request.client.host if request.client else None
-    )
     return None
 
 
@@ -439,6 +441,7 @@ async def trigger_job(
         job.id,
         trigger_type="manual",
         runtime_params=runtime_params,
+        triggered_by=principal.username,
     )
     log_audit_event(
         db, principal, "JOB_TRIGGERED", "job", job.name,

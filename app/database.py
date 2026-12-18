@@ -242,6 +242,37 @@ def warn_on_known_default_accounts() -> None:
         logger.debug("Default-account check skipped: %s", exc)
 
 
+def _backfill_run_ledger() -> None:
+    """
+    One-time catch-up after upgrading: runs that finished before the ledger existed get a ledger row, and audit
+    rows written before the hash chain existed are sealed. Both are no-ops once done.
+    """
+    from app import audit
+    from app.models import JobRun
+    try:
+        with get_db_context() as db:
+            missing = (
+                db.query(JobRun)
+                .filter(JobRun.status.notin_(["queued", "running"]), JobRun.ledger_id.is_(None))
+                .order_by(JobRun.id.asc())
+            )
+            total = 0
+            while True:
+                batch = missing.limit(500).all()
+                if not batch:
+                    break
+                audit._write_ledger_rows(db.connection(), batch)
+                db.commit()
+                total += len(batch)
+            if total:
+                logger.info("Run ledger: recorded %d run(s) that finished before the ledger existed.", total)
+        sealed = audit.seal_audit_chain()
+        if sealed:
+            logger.info("Audit chain: sealed %d existing audit row(s).", sealed)
+    except Exception as exc:  # never block startup
+        logger.error("Run ledger / audit chain catch-up failed: %s", exc)
+
+
 def _upgrade_legacy_vault_encryption() -> None:
     """
     Transparently upgrades any legacy v1 Fernet ('gAAAAA...') credential records in the database
@@ -344,6 +375,17 @@ def init_db() -> None:
             ("sla_alert_sent", "BOOLEAN DEFAULT FALSE"),
             ("parent_run_id", "INTEGER"),
             ("retry_attempt", "INTEGER DEFAULT 0"),
+            ("triggered_by", "VARCHAR(120)"),
+            ("definition_sha256", "VARCHAR(64)"),
+            ("ledger_id", "INTEGER"),
+        ]
+
+        audit_columns = [
+            ("actor_id", "INTEGER"),
+            ("auth_method", "VARCHAR(30)"),
+            ("chain_index", "INTEGER"),
+            ("prev_hash", "VARCHAR(64)"),
+            ("row_hash", "VARCHAR(64)"),
         ]
 
         with engine.connect() as conn:
@@ -352,12 +394,14 @@ def init_db() -> None:
             existing_cust_cols: set[str] = set()
             existing_job_cols: set[str] = set()
             existing_run_cols: set[str] = set()
+            existing_audit_cols: set[str] = set()
             if not settings.is_postgres:
                 existing_user_cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(users)").fetchall()}
                 existing_apikey_cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(api_keys)").fetchall()}
                 existing_cust_cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(customers)").fetchall()}
                 existing_job_cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(jobs)").fetchall()}
                 existing_run_cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(job_runs)").fetchall()}
+                existing_audit_cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(audit_logs)").fetchall()}
 
             for col_name, col_def in user_columns:
                 _ensure_column(conn, "users", col_name, col_def, existing_user_cols)
@@ -374,9 +418,16 @@ def init_db() -> None:
             for col_name, col_def in run_columns:
                 _ensure_column(conn, "job_runs", col_name, col_def, existing_run_cols)
 
+            for col_name, col_def in audit_columns:
+                _ensure_column(conn, "audit_logs", col_name, col_def, existing_audit_cols)
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_audit_logs_chain_index ON audit_logs (chain_index)"
+            )
+
             conn.commit()
 
         _seed_defaults()
+        _backfill_run_ledger()
         _upgrade_legacy_vault_encryption()
         logger.info("Database tables, migrations, and enterprise defaults verified successfully.")
     except Exception as e:

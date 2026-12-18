@@ -1,13 +1,15 @@
 import json
 import secrets
+from datetime import datetime
 from typing import List, Optional
 from urllib.parse import urlencode
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 import httpx
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app import audit
 from app.config import settings
 from app.database import get_db
 from app.executor import run_script
@@ -136,6 +138,7 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
             )
 
         if user and not user.is_active:
+            log_audit_event(db, None, "AD_LOGIN_DENIED_DISABLED", "user", user.username, "Sign-in attempt on a disabled account.", client_ip)
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is disabled.")
 
         if user and not mapped and user.directory_provisioned:
@@ -590,8 +593,13 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
     mapped = resolve_directory_role_and_scope(db, "oidc", str(email_or_upn), groups, upn_or_email=str(email_or_upn))
     user = _find_directory_user(db, "oidc", str(email_or_upn))
     if not user and not mapped:
+        log_audit_event(
+            db, None, "OIDC_LOGIN_DENIED_UNMAPPED", "user", str(email_or_upn),
+            f"OIDC sign-in valid (groups={groups}), but no OIDC Role Mapping or user record authorizes access.",
+        )
         raise HTTPException(status_code=403, detail=f"OIDC user '{email_or_upn}' has no mapped NexusOrchestrator role.")
     if user and not user.is_active:
+        log_audit_event(db, None, "OIDC_LOGIN_DENIED_DISABLED", "user", user.username, "Sign-in attempt on a disabled account.")
         raise HTTPException(status_code=403, detail="User account is disabled.")
     if user and not mapped and user.directory_provisioned:
         _revoke_unmapped_directory_user(db, user, "OIDC", request.client.host if request.client else None)
@@ -620,7 +628,12 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
 
     assert user is not None
     session_tok = create_access_token(user.id, user.username, user.role)
-    log_audit_event(db, None, "OIDC_SSO_LOGIN_SUCCESS", "user", user.username, f"Role='{user.role}'", None)
+    oidc_scope = user.get_allowed_customer_ids_list()
+    log_audit_event(
+        db,
+        Principal(user.id, user.username, user.role, "bearer", "oidc", set(oidc_scope) if oidc_scope else None),
+        "OIDC_SSO_LOGIN_SUCCESS", "user", user.username, f"Role='{user.role}'",
+    )
     html = (
         "<!DOCTYPE html><html><body><script>"
         f"localStorage.setItem('nexus_auth_token', {json.dumps(session_tok)});"
@@ -632,14 +645,81 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
     return out
 
 
+AUDIT_CSV_COLUMNS = [
+    "id", "timestamp", "actor", "actor_role", "actor_id", "auth_method", "action", "target_type", "target_name",
+    "details", "ip_address", "chain_index", "prev_hash", "row_hash",
+]
+
+
 @router.get("/audit-logs", response_model=List[AuditLogResponse])
 def list_audit_logs(
-    limit: int = Query(100, ge=1, le=500),
+    response: Response,
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0, description="Rows to skip, for paging back through the whole trail"),
+    actor: Optional[str] = Query(None, description="Exact actor (username)"),
+    action: Optional[str] = Query(None, description="Exact action, or a prefix ending in * (e.g. JOB_*)"),
+    target_type: Optional[str] = Query(None),
+    target: Optional[str] = Query(None, description="Text contained in the target name"),
+    from_ts: Optional[datetime] = Query(None, alias="from", description="Earliest timestamp (ISO 8601, UTC)"),
+    to_ts: Optional[datetime] = Query(None, alias="to", description="Latest timestamp (ISO 8601, UTC)"),
+    export: Optional[str] = Query(None, alias="format", description="'csv' downloads every matching row"),
     principal: Principal = Depends(require_permission("view_audit")),
     db: Session = Depends(get_db),
 ):
-    logs = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(limit).all()
+    """
+    The audit trail, newest first. Filter by actor, action, target and date range; page with limit/offset (the
+    X-Total-Count header gives the number of matching rows); format=csv downloads all matching rows.
+    """
+    query = db.query(AuditLog)
+    if actor:
+        query = query.filter(AuditLog.actor == actor.strip())
+    if action:
+        act = action.strip()
+        if act.endswith("*"):
+            prefix = act[:-1].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            query = query.filter(AuditLog.action.like(prefix + "%", escape="\\"))
+        else:
+            query = query.filter(AuditLog.action == act)
+    if target_type:
+        query = query.filter(AuditLog.target_type == target_type.strip())
+    if target:
+        needle = target.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        query = query.filter(AuditLog.target_name.ilike(f"%{needle}%", escape="\\"))
+    if from_ts is not None:
+        query = query.filter(AuditLog.timestamp >= from_ts)
+    if to_ts is not None:
+        query = query.filter(AuditLog.timestamp <= to_ts)
+
+    if export is not None:
+        if export.lower() != "csv":
+            raise HTTPException(status_code=400, detail="format must be 'csv'.")
+        log_audit_event(db, principal, "AUDIT_LOG_EXPORTED", "audit_log", None, f"CSV export ({query.count()} row(s))")
+        rows = query.order_by(AuditLog.id.asc()).yield_per(1000)
+        return StreamingResponse(
+            audit.csv_stream(AUDIT_CSV_COLUMNS, rows),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="nexus_audit_log.csv"'},
+        )
+
+    response.headers["X-Total-Count"] = str(query.count())
+    logs = query.order_by(AuditLog.id.desc()).offset(offset).limit(limit).all()
     return [AuditLogResponse.model_validate(item) for item in logs]
+
+
+@router.get("/audit-logs/verify")
+def verify_audit_logs(
+    principal: Principal = Depends(require_permission("view_audit")),
+):
+    """Recomputes the audit trail's hash chain and reports whether any row was edited or removed."""
+    result = audit.verify_audit_chain()
+    if result["status"] != "ok":
+        from app.database import get_db_context
+        with get_db_context() as db:
+            log_audit_event(
+                db, principal, "AUDIT_CHAIN_BROKEN", "audit_log", None,
+                json.dumps(result["problem"]), commit=False,
+            )
+    return result
 
 
 @agent_router.post("/execute")

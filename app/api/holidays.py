@@ -75,6 +75,11 @@ def remove_holiday_date(
     hd = db.query(HolidayDate).filter(HolidayDate.id == date_id, HolidayDate.calendar_id == calendar_id).first()
     if not hd:
         raise HTTPException(status_code=404, detail="Holiday date not found.")
+    cal = db.query(HolidayCalendar).filter(HolidayCalendar.id == calendar_id).first()
+    log_audit_event(
+        db, principal, "HOLIDAY_DATE_REMOVED", "holiday_calendar", cal.name if cal else f"calendar:{calendar_id}",
+        f"{hd.date_str} ({hd.name})", commit=False,
+    )
     db.delete(hd)
     db.commit()
     return None
@@ -89,6 +94,11 @@ def delete_holiday_calendar(
     cal = db.query(HolidayCalendar).filter(HolidayCalendar.id == calendar_id).first()
     if not cal:
         raise HTTPException(status_code=404, detail="Holiday calendar not found.")
+    date_count = db.query(HolidayDate).filter(HolidayDate.calendar_id == calendar_id).count()
+    log_audit_event(
+        db, principal, "HOLIDAY_CALENDAR_DELETED", "holiday_calendar", cal.name,
+        f"Deleted calendar ID {calendar_id} with {date_count} date(s)", commit=False,
+    )
     db.delete(cal)
     db.commit()
     return None

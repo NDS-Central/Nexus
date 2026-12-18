@@ -53,6 +53,7 @@ def delete_variable(
     gv = db.query(GlobalVariable).filter(GlobalVariable.id == var_id).first()
     if not gv:
         raise HTTPException(status_code=404, detail="Global variable not found.")
+    log_audit_event(db, principal, "VARIABLE_DELETED", "variable", gv.key, f"Deleted global variable ID {var_id}", commit=False)
     db.delete(gv)
     db.commit()
     return None

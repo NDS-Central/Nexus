@@ -11,6 +11,7 @@ import secrets
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from typing import List, Optional, Set, Tuple
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -491,6 +492,7 @@ ROLE_PERMISSIONS: dict[str, Set[str]] = {
         "rotate_passwords",
         "manage_users",
         "view_audit",
+        "purge_run_history",
     },
     "operator": {
         "view",
@@ -507,6 +509,12 @@ ROLE_PERMISSIONS: dict[str, Set[str]] = {
     },
     "viewer": {
         "view",
+    },
+    # Read-only reviewer: can see everything a viewer can, plus the audit log, and can change nothing.
+    # Lets someone other than the administrators being audited read and export the trail.
+    "auditor": {
+        "view",
+        "view_audit",
     },
 }
 
@@ -660,7 +668,7 @@ def resolve_directory_role_and_scope(
     """
     from app.models import DirectoryRoleMapping
 
-    role_rank = {"viewer": 1, "credential_rotator": 2, "operator": 3, "admin": 4}
+    role_rank = {"viewer": 1, "auditor": 2, "credential_rotator": 3, "operator": 4, "admin": 5}
     mappings = db.query(DirectoryRoleMapping).filter(
         DirectoryRoleMapping.provider == provider,
         DirectoryRoleMapping.is_active == True,
@@ -944,19 +952,43 @@ def log_audit_event(
     target_name: Optional[str] = None,
     details: Optional[str] = None,
     ip_address: Optional[str] = None,
+    *,
+    commit: bool = True,
+    before: Optional[dict] = None,
+    after: Optional[dict] = None,
 ) -> None:
+    """
+    Records an audit event.
+
+    commit=False adds the row to the caller's transaction instead of committing on its own: call it before the
+    caller's own db.commit(), so the change and its audit record are saved together or not at all.
+    before/after are the old and new values of what changed; the differences are stored with the event (large
+    or possibly secret fields as a hash only).
+    The client address comes from the current request when ip_address is not given.
+    """
+    from app import audit
     from app.models import AuditLog
+
+    if before is not None or after is not None:
+        changes = audit.describe_changes(before, after)
+        if changes:
+            details = ((details + " | ") if details else "") + "changes=" + json.dumps(changes, ensure_ascii=False, default=str)
     entry = AuditLog(
+        timestamp=datetime.now(timezone.utc),
         actor=principal.username if principal else "system",
         actor_role=principal.role if principal else "system",
+        actor_id=principal.id if principal else None,
+        auth_method=principal.auth_method if principal else None,
         action=action,
         target_type=target_type,
         target_name=target_name,
         details=details,
-        ip_address=ip_address,
+        ip_address=ip_address or audit.request_client_ip.get(),
     )
     db.add(entry)
-    db.commit()
+    audit.mark_audit_pending(db)
+    if commit:
+        db.commit()
 
 
 def wrap_env_master_key_with_dpapi() -> str:

@@ -172,6 +172,9 @@ class Settings:
     # Default log retention (overridable per Client Folder and per Job; 0 = keep unlimited)
     LOG_RETENTION_DAYS: int = max(0, int(os.getenv("LOG_RETENTION_DAYS", "30")))
     LOG_RETENTION_MAX_RUNS_PER_JOB: int = max(0, int(os.getenv("LOG_RETENTION_MAX_RUNS_PER_JOB", "200")))
+    # The run ledger is the permanent "this run happened" record (no output). It is kept much longer than run
+    # logs so a full audit period can be evidenced. 0 = keep for ever.
+    RUN_LEDGER_RETENTION_DAYS: int = max(0, int(os.getenv("RUN_LEDGER_RETENTION_DAYS", "800")))
 
     # SMTP / Job Error Email Alerting Settings
     SMTP_ENABLED: bool = os.getenv("SMTP_ENABLED", "true").lower() in ("true", "1", "yes")
