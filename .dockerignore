@@ -1,0 +1,28 @@
+# Keeps secrets, local data and bulky tooling out of the Docker build context.
+# The image only needs app/, scripts/, requirements.txt and constraints.txt (see gcp/Dockerfile).
+.git
+.claude
+.vscode
+.venv
+venv
+node_modules
+dist
+logs
+temp
+temp_incoming
+temp_archive
+**/__pycache__
+**/*.pyc
+
+# Secrets and local state: never send these to a build
+.env
+**/.env
+*.key
+**/*.key
+*.crt
+*.pfx
+certs
+*.db
+*.db-wal
+*.db-shm
+.initial_admin_password.txt

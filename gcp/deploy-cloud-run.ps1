@@ -87,7 +87,7 @@ Write-Host "Building Docker image with Cloud Build..." -ForegroundColor Yellow
 $ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Push-Location $ProjectRoot
 try {
-    gcloud builds submit --tag $ImageName -f gcp/Dockerfile .
+    gcloud builds submit --config gcp/cloudbuild.build.yaml --substitutions "_IMAGE=$ImageName" --project=$ProjectId .
 } finally {
     Pop-Location
 }
