@@ -35,6 +35,7 @@ OFFLINE = [
     "test_audit_trail.py",
     "test_scheduler_reliability.py",
     "test_segregation_of_duties.py",
+    "test_transport_security.py",
 ]
 LIVE = [
     "battery_tests.py",

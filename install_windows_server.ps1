@@ -197,3 +197,10 @@ if (-not $SkipServiceRegistration) {
 Write-Host "============================================================" -ForegroundColor Green
 Write-Host " Installation Complete! Dashboard: http://localhost:$Port" -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Green
+$EnvNow = if (Test-Path "$ProjectDir\.env") { Get-Content "$ProjectDir\.env" -Raw } else { "" }
+if ($EnvNow -notmatch "(?m)^SSL_CERTFILE=\S" -and $EnvNow -notmatch "(?m)^TLS_TERMINATED_BY_PROXY=true" -and $EnvNow -notmatch "(?m)^ALLOW_INSECURE_HTTP=true") {
+    Write-Host ""
+    Write-Host " NEXT STEP - HTTPS: until HTTPS is on, the console answers on THIS SERVER ONLY (http://localhost:$Port)." -ForegroundColor Yellow
+    Write-Host " Scheduled jobs run normally. To let other machines connect, run:  .\enable_https_windows.ps1" -ForegroundColor Yellow
+    Write-Host " (or put an HTTPS proxy in front and set TLS_TERMINATED_BY_PROXY=true in .env)." -ForegroundColor Yellow
+}

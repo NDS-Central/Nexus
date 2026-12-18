@@ -27,6 +27,7 @@ from app.version import APP_VERSION, RELEASE_DATE, VERSION_HISTORY
 from app.api.runs import _assert_run_scope as assert_run_scope
 from app.api.jobs import router as jobs_router
 from app.api.runs import router as runs_router
+from app.transport import external_scheme_is_https, transport_notice
 from app.api.job_changes import router as job_changes_router
 from app.api.customers import router as customers_router
 from app.api.queues import router as queues_router
@@ -124,7 +125,8 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
-        is_https = scope.get("scheme") == "https"
+        # HTTPS as the browser sees it: this process terminates TLS, or a declared proxy in front does.
+        is_https = external_scheme_is_https(scope.get("scheme"))
 
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
@@ -301,6 +303,7 @@ def get_system_status(
 
     return SystemStatusResponse(
         app_name=settings.APP_NAME,
+        transport_notice=transport_notice(),
         app_version=APP_VERSION,
         release_date=RELEASE_DATE,
         version_history=VERSION_HISTORY,

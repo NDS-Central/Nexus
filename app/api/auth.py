@@ -1,4 +1,5 @@
 import json
+import logging
 import secrets
 from datetime import datetime
 from typing import List, Optional
@@ -87,6 +88,7 @@ def _assert_username_free(db: Session, username: str, provider_label: str) -> No
             ),
         )
 agent_router = APIRouter(prefix="/api/agent", tags=["Remote Execution Worker Agent"])
+logger = logging.getLogger("nexus.agent")
 
 
 @router.post("/login", response_model=LoginResponse)
@@ -734,9 +736,25 @@ async def execute_remote_agent_task(
     if not settings.agent_endpoint_enabled:
         # Indistinguishable from a missing route so scanners learn nothing.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
-    supplied_secret = request.headers.get("X-Agent-Secret", "")
-    if not supplied_secret or not secrets.compare_digest(supplied_secret, settings.AGENT_SHARED_SECRET):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid X-Agent-Secret.")
+    from app import transport
+    from app.audit import sha256_text
+    from app.database import get_db_context
+
+    caller = request.client.host if request.client else None
+    ok, how = transport.verify_agent_request(settings.AGENT_SHARED_SECRET, request.headers, await request.body())
+    if not ok:
+        with get_db_context() as audit_db:
+            log_audit_event(audit_db, None, "AGENT_AUTH_FAILED", "agent", caller, f"Rejected agent request: {how}", caller, commit=False)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Agent request rejected.")
+    if how == "legacy-header":
+        logger.warning("Agent request from %s used the older X-Agent-Secret header. Upgrade the primary server so requests are signed.", caller)
+
+    what = req.script_path or f"inline {req.script_type} script (sha256 {(sha256_text(req.script_content) or '')[:16]})"
+    with get_db_context() as audit_db:
+        log_audit_event(
+            audit_db, None, "AGENT_EXECUTE_STARTED", "agent", what[:200],
+            f"Requested by primary at {caller}; auth={how}; timeout={req.timeout_seconds}s", caller, commit=False,
+        )
 
     res = await run_script(
         script_type=req.script_type,
@@ -748,6 +766,12 @@ async def execute_remote_agent_task(
         timeout_seconds=req.timeout_seconds,
         execution_mode="local",
     )
+    with get_db_context() as audit_db:
+        log_audit_event(
+            audit_db, None, "AGENT_EXECUTE_FINISHED", "agent", what[:200],
+            f"status={res.status}; exit_code={res.exit_code}; duration={res.duration_seconds}s; ran as {res.executed_as_user or '?'}",
+            caller, commit=False,
+        )
     return {
         "exit_code": res.exit_code,
         "stdout": res.stdout,

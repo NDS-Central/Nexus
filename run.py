@@ -35,31 +35,37 @@ import uvicorn
 from app.config import settings
 
 if __name__ == "__main__":
-    ssl_cert = settings.SSL_CERTFILE or None
-    ssl_key = settings.SSL_KEYFILE or None
-    if ssl_cert and not os.path.isabs(ssl_cert):
-        ssl_cert = os.path.join(PROJECT_ROOT, ssl_cert)
-    if ssl_key and not os.path.isabs(ssl_key):
-        ssl_key = os.path.join(PROJECT_ROOT, ssl_key)
-    use_https = bool(ssl_cert and ssl_key and os.path.exists(ssl_cert) and os.path.exists(ssl_key))
-    scheme = "https" if use_https else "http"
+    from app.transport import plan_listener, publish_notice
+
+    # HTTPS when a certificate is configured. Without one the console is offered to this machine only, unless
+    # an HTTPS proxy is declared or plain HTTP is explicitly allowed (see app/transport.py).
+    plan = plan_listener(PROJECT_ROOT)
+    publish_notice(plan)
+    startup_log = logging.getLogger("nexus.startup")
+    if plan.level == "error":
+        startup_log.error(plan.notice)
+    elif plan.level == "warning":
+        startup_log.warning(plan.notice)
 
     print("=" * 60)
     print(f" Starting {settings.APP_NAME}")
     print(f" Project Dir : {PROJECT_ROOT}")
     print(f" Environment : {settings.APP_ENV}")
     print(f" Database    : {'PostgreSQL' if settings.is_postgres else 'SQLite'}")
-    print(f" Listening on: {scheme}://{settings.HOST}:{settings.PORT}")
-    print(f" Docs available at: {scheme}://{settings.HOST}:{settings.PORT}/docs")
+    print(f" Listening on: {plan.scheme}://{plan.host}:{settings.PORT}")
+    print(f" Docs available at: {plan.scheme}://{plan.host}:{settings.PORT}/docs")
+    if plan.level != "ok":
+        print("-" * 60)
+        print(f" {'WARNING' if plan.level == 'warning' else 'ATTENTION'}: {plan.notice}")
     print("=" * 60)
 
     uvicorn.run(
         "app.main:app",
         app_dir=PROJECT_ROOT,
-        host=settings.HOST,
+        host=plan.host,
         port=settings.PORT,
         reload=settings.DEBUG,
         log_level="info" if not settings.DEBUG else "debug",
-        ssl_certfile=ssl_cert if use_https else None,
-        ssl_keyfile=ssl_key if use_https else None,
+        ssl_certfile=plan.ssl_certfile,
+        ssl_keyfile=plan.ssl_keyfile,
     )

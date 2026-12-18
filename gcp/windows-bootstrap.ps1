@@ -164,5 +164,9 @@ Start-ScheduledTask -TaskName "CloudJobScheduler"
 
 Write-Host "=========================================================="
 Write-Host "   Bootstrap completed! Service running on Port 8080     "
+Write-Host "   Until HTTPS is on, the console answers on this VM only "
+Write-Host "   (http://localhost:8080). Run enable_https_windows.ps1  "
+Write-Host "   in the install folder, then restart the CloudJobScheduler"
+Write-Host "   scheduled task, to let other machines connect.         "
 Write-Host "=========================================================="
 Stop-Transcript

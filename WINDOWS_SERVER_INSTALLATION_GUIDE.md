@@ -14,7 +14,7 @@
    - [Step 4: Configure Production .env, PostgreSQL & Master Encryption Key](#step-4-configure-production-env-postgresql--master-encryption-key)
    - [Step 5: Open Windows Defender Firewall Port](#step-5-open-windows-defender-firewall-port)
    - [Step 6: Register as a Persistent Windows Service (Auto-Start on Boot)](#step-6-register-as-a-persistent-windows-service-auto-start-on-boot)
-4. [Optional: HTTPS / SSL Termination with IIS Reverse Proxy](#4-optional-https--ssl-termination-with-iis-reverse-proxy)
+4. [HTTPS (required for access from other machines)](#4-https-required-for-access-from-other-machines)
 5. [Post-Installation Verification, Backups & Upgrades](#5-post-installation-verification-backups--upgrades)
 
 ---
@@ -26,7 +26,7 @@ Running **NexusOrchestrator** directly on Windows Server provides native access 
 ```
   [Corporate Browser / API Client]
                  │
-                 ▼  HTTPS :443 (IIS Reverse Proxy) or HTTP :8080
+                 ▼  HTTPS :8080 (built in) or HTTPS :443 (IIS Reverse Proxy)
   ┌──────────────────────────────────────────────────────────────────┐
   │            WINDOWS SERVER 2019 / 2022 / 2025 HOST                │
   │                                                                  │
@@ -96,7 +96,7 @@ Verify that all of the following prerequisites exist **prior to starting deploym
   - Requires zero external database installation; automatically creates `C:\NexusOrchestrator\scheduler.db`.
 
 ### E. Network & Firewall Clearances
-- [ ] **Inbound TCP `8080`** (direct dashboard/API) or **Inbound TCP `443`** (when using IIS Reverse Proxy with SSL).
+- [ ] **Inbound TCP `8080`** (dashboard/API over HTTPS, see section 4) or **Inbound TCP `443`** (when using IIS Reverse Proxy with SSL).
 - [ ] **Outbound TCP `5432`** to PostgreSQL host (if database is on a separate server).
 - [ ] **Outbound TCP `21` / `22` / `990`** to partner FTP/FTPS/SFTP servers (if running internal FTP polling jobs).
 - [ ] **Outbound TCP `5985` / `5986`** (WinRM) or **`22`** (SSH) to target internal servers (if dispatching remote server jobs).
@@ -178,9 +178,10 @@ python -m venv .venv
    HOST=0.0.0.0
    PORT=8080
    DEBUG=false
+   # HTTPS: section 4 adds SSL_CERTFILE / SSL_KEYFILE. Until then the console answers on this server only.
 
-   # PostgreSQL Production Connection String:
-   DATABASE_URL=postgresql+psycopg2://scheduler_app:YourStrongDbPassword!@postgres-host.corp.local:5432/scheduler_db
+   # PostgreSQL Production Connection String (sslmode=require encrypts the connection to the database server):
+   DATABASE_URL=postgresql+psycopg2://scheduler_app:YourStrongDbPassword!@postgres-host.corp.local:5432/scheduler_db?sslmode=require
 
    # Security & RBAC Enforcement:
    ENCRYPTION_MASTER_KEY=<PASTE_GENERATED_FERNET_KEY>
@@ -190,7 +191,9 @@ python -m venv .venv
    # .initial_admin_password.txt in the install folder; it is not written to the service log). No operator/viewer accounts are seeded; create them in Users.
    DEFAULT_ADMIN_PASSWORD=<SET_INITIAL_ADMIN_PASSWORD>
    # Only if this server runs jobs for a primary scheduler (or dispatches to agents). The agent endpoint is
-   # DISABLED unless AGENT_MODE_ENABLED=true and the secret is >=16 chars (use secrets.token_urlsafe(32)):
+   # DISABLED unless AGENT_MODE_ENABLED=true and the secret is >=16 chars (use secrets.token_urlsafe(32)).
+   # Agents must have HTTPS on (section 4): the primary contacts them over https:// and verifies the certificate.
+   # On the primary, AGENT_SECRETS=host1=secretA;host2=secretB gives each agent its own secret.
    AGENT_MODE_ENABLED=false
    AGENT_SHARED_SECRET=<SET_SHARED_AGENT_SECRET>
 
@@ -210,7 +213,7 @@ python -m venv .venv
 ---
 
 ### Step 5: Open Windows Defender Firewall Port
-Allow inbound corporate network traffic to reach port `8080` (skip if binding `HOST=127.0.0.1` behind local IIS Reverse Proxy on port `443`):
+Allow inbound corporate network traffic to reach port `8080` (skip if binding `HOST=127.0.0.1` behind local IIS Reverse Proxy on port `443`). The port only answers other machines once HTTPS is on (section 4):
 ```powershell
 New-NetFirewallRule `
   -DisplayName "NexusOrchestrator Web & API (TCP 8080)" `
@@ -263,7 +266,34 @@ Start-ScheduledTask -TaskName "NexusOrchestrator"
 
 ---
 
-## 4. Optional: HTTPS / SSL Termination with IIS Reverse Proxy
+## 4. HTTPS (required for access from other machines)
+
+The console carries passwords, session tokens and vault secrets, so NexusOrchestrator only answers other machines over HTTPS. **Until one of the options below is in place, the service listens on `127.0.0.1` only**: scheduled jobs run normally and you can open `http://localhost:8080` on the server itself, where a red *Connection security* banner (and `logs\nexus_server.log`) explains what to do.
+
+### Option A: HTTPS built into the service (recommended, about one minute)
+
+Run as Administrator in the install folder:
+```powershell
+.\enable_https_windows.ps1
+```
+The script:
+1. Uses a trusted certificate from the server's certificate store (`Cert:\LocalMachine\My`) if one with an exportable key matches the server name; otherwise it creates a self-signed certificate valid for 397 days that covers the host name, FQDN and IP addresses. Run the script again to renew.
+2. Writes `certs\server.crt` and `certs\server.key`, restricts the folder to SYSTEM, Administrators and the installing account, and sets `SSL_CERTFILE` / `SSL_KEYFILE` in `.env`.
+3. Tells you to restart the service: run `.\restart_nexus.ps1` (or restart the Windows service). Users then browse to **`https://<SERVER_FQDN>:8080`**.
+
+With a self-signed certificate, browsers warn until the certificate is trusted (import `certs\server.crt` into *Trusted Root Certification Authorities* by Group Policy, or use a certificate from your corporate CA). Remote worker agents verify certificates: give agents a CA-issued certificate, or set `AGENT_CA_BUNDLE` on the primary to the PEM file that signed them.
+
+### Option B: IIS reverse proxy on port 443
+
+Use this for a friendly name on port 443 with a corporate certificate. Set `HOST=127.0.0.1` and `TLS_TERMINATED_BY_PROXY=true` in `.env` (the second setting tells the app that browsers arrive over HTTPS, so it sends the HSTS header).
+
+### Not recommended: plain HTTP
+
+`ALLOW_INSECURE_HTTP=true` in `.env` makes the service answer the network over plain HTTP, as versions before this one did. Passwords and session tokens then cross the network unencrypted, and the console shows a permanent warning. Use it only on an isolated lab network.
+
+> **Upgrading an existing install:** servers installed before this version served plain HTTP on port 8080. After upgrading they answer on `localhost` only until you run `enable_https_windows.ps1` (users then use `https://` instead of `http://`), configure Option B, or set `ALLOW_INSECURE_HTTP=true`. Scheduled jobs are not interrupted.
+
+### Option B steps
 
 To serve NexusOrchestrator on **`https://scheduler.yourcompany.com` (Port 443)** using a corporate TLS certificate:
 1. Install **IIS** on the Windows Server along with the **IIS URL Rewrite** and **Application Request Routing (ARR)** modules.
@@ -280,13 +310,15 @@ To serve NexusOrchestrator on **`https://scheduler.yourcompany.com` (Port 443)**
 
 ### Verify Service Health
 ```powershell
-Invoke-RestMethod -Uri "http://localhost:8080/health"
+Invoke-RestMethod -Uri "http://localhost:8080/health"    # before HTTPS is on
+# After enable_https_windows.ps1 (use the server's name so the certificate matches):
+# Invoke-RestMethod -Uri "https://<SERVER_FQDN>:8080/health"
 ```
 Expected response:
 ```json
 {"status": "ok", "app": "NexusOrchestrator", "version": "2.4.0"}
 ```
-Then open **`http://<SERVER_HOSTNAME>:8080`**, sign in with `admin` (the password you set in `DEFAULT_ADMIN_PASSWORD`, or the random one saved to `.initial_admin_password.txt` in the install folder on first start; delete that file afterwards), create your other users under **Vault & Access Control**, and generate a `credential_rotator` API key if connecting external AD password rotation.
+Then open **`https://<SERVER_FQDN>:8080`** (or `http://localhost:8080` on the server itself if HTTPS is not on yet, section 4), sign in with `admin` (the password you set in `DEFAULT_ADMIN_PASSWORD`, or the random one saved to `.initial_admin_password.txt` in the install folder on first start; delete that file afterwards), create your other users under **Vault & Access Control**, and generate a `credential_rotator` API key if connecting external AD password rotation.
 
 ### Backup Checklist
 1. **Encryption Master Key:** Store `ENCRYPTION_MASTER_KEY` (from `.env` or `.master.key`) in your enterprise secret vault — without it, encrypted credentials in the DB cannot be decrypted during disaster recovery.

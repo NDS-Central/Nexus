@@ -61,6 +61,10 @@
     <div id="license-banner" role="status" class="hidden px-4 py-2 text-xs font-semibold text-center"></div>
 
     <main id="main-content" tabindex="-1" class="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+        <!-- Shown when the server started without HTTPS to the network (app/transport.py) -->
+        <div id="transport-notice" role="alert" class="hidden mb-4 bg-rose-950/70 border border-rose-600/70 rounded-xl p-3 text-xs text-rose-100">
+            <i aria-hidden="true" class="fa-solid fa-lock-open mr-1.5 text-rose-300"></i><b>Connection security:</b> <span id="transport-notice-text"></span>
+        </div>
         <!-- Active Maintenance / Blackout Window Banner -->
         <div id="active-maintenance-banner" class="hidden bg-amber-950/80 border border-amber-500/70 rounded-xl px-4 py-2.5 text-xs text-amber-200 flex items-center justify-between flex-wrap gap-2 shadow">
             <div class="flex items-center space-x-2">
