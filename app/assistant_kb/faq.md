@@ -124,10 +124,31 @@ An **admin** creates users in **Vault & Access Control** (Scheduler Access Contr
 
 • **credential_rotator:** only the password-rotation API; meant for automation.
 
+• **job_author:** creates and edits jobs, queues, customers, holidays and variables, but cannot run jobs.
+
+• **job_runner:** runs, pauses and stops existing jobs, but cannot change them.
+
+• **job_approver:** reviews and approves or rejects other people's job changes; cannot write or run jobs.
+
+The last three split what **operator** combines, so writing, approving and running a job can be given to different people (see “How do I see who changed a job, and require a second person to approve changes?”).
+
 **Domain users:** choose provider `active_directory` with no password; they sign in as `DOMAIN\\user`. You can also map AD groups to roles under SSO mappings. **Automation:** create an API key on the same screen and send it as an `X-API-Key` header.
 
 
 **Is sign-in on?** Yes by default on a production install: the Windows installer and the cloud deploy scripts set `AUTH_REQUIRED=true`, and it is also the default whenever `APP_ENV=production`. If `.env` says `AUTH_REQUIRED=false`, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.
+
+## [security] How do I see who changed a job, and require a second person to approve changes?
+
+**Version history (always on).** Every create, edit, restore and delete of a job is kept as a numbered version with the complete definition, who made the change, when, and a SHA-256 fingerprint of the script. On the **Jobs** tab click the **history** button (clock icon) on a job to list its versions, view exactly what changed (scripts are shown line by line) and **Restore** an earlier version. A restore is itself a new version; nothing is ever removed, and the history of a deleted job is kept. Every run records the version it used. Via API: `GET /api/job-changes/jobs/{id}/versions`.
+
+
+**Approval by a second person (optional).** Set `JOB_CHANGE_APPROVAL_REQUIRED=true` in `.env` and restart. From then on creating, editing, restoring or deleting a job does **not** take effect: it is saved as a **change request**, and a banner on the Jobs tab shows how many are waiting. A different person with the `approve_jobs` permission (roles **admin** and **job_approver**) opens **Review changes**, sees the before and after, and clicks **Approve and apply** or **Reject**. Nobody can approve their own request, administrators included, and the attempt is audited. The person who made a request can withdraw it. If the job changes while a request is waiting, the request is set aside and must be submitted again. The version history then shows both the author and the approver.
+
+
+**Separating duties.** Give authors the **job_author** role (change, not run), operators-on-shift the **job_runner** role (run, not change) and reviewers **job_approver**. The existing **operator** role still does both writing and running; it cannot approve.
+
+
+**Limits to know.** The setting is in `.env` on purpose so it cannot be switched off from the console. Approval covers the job definition; pausing and resuming a job, and changes to Client Folders, variables, queues and script files on disk, are not held for approval (they are audited). You need at least two people who can sign in, one of them able to approve; with sign-in switched off everyone is the same user and nothing can be approved.
 
 ## [security] What is the first-run admin password, and what happens after repeated failed sign-ins?
 

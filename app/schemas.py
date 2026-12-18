@@ -156,7 +156,7 @@ class UserCreate(BaseModel):
     @classmethod
     def validate_role(cls, v: str) -> str:
         v = v.lower().strip()
-        allowed = {"admin", "operator", "viewer", "auditor", "credential_rotator"}
+        allowed = {"admin", "operator", "viewer", "auditor", "credential_rotator", "job_runner", "job_author", "job_approver"}
         if v not in allowed:
             raise ValueError(f"role must be one of {allowed}")
         return v
@@ -218,7 +218,7 @@ class DirectoryRoleMappingCreate(BaseModel):
     @classmethod
     def validate_map_role(cls, v: str) -> str:
         v = v.lower().strip()
-        allowed = {"admin", "operator", "viewer", "auditor", "credential_rotator"}
+        allowed = {"admin", "operator", "viewer", "auditor", "credential_rotator", "job_runner", "job_author", "job_approver"}
         if v not in allowed:
             raise ValueError(f"role must be one of {allowed}")
         return v
@@ -1004,6 +1004,7 @@ class JobRunResponse(BaseModel):
 
 class JobResponse(JobBase):
     id: int
+    version: Optional[int] = None
     created_at: datetime
     updated_at: datetime
     last_run_at: Optional[datetime] = None

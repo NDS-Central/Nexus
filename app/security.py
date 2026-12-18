@@ -493,6 +493,7 @@ ROLE_PERMISSIONS: dict[str, Set[str]] = {
         "manage_users",
         "view_audit",
         "purge_run_history",
+        "approve_jobs",
     },
     "operator": {
         "view",
@@ -503,6 +504,28 @@ ROLE_PERMISSIONS: dict[str, Set[str]] = {
         "manage_holidays",
         "manage_variables",
         "use_credentials",
+    },
+    # The three roles below split what "operator" combines, so that writing a job, approving it and running it
+    # can be given to different people.
+    # Runs, pauses and stops existing jobs; cannot change them.
+    "job_runner": {
+        "view",
+        "operate",
+    },
+    # Writes and changes jobs and their supporting records; cannot run them.
+    "job_author": {
+        "view",
+        "manage_jobs",
+        "manage_customers",
+        "manage_queues",
+        "manage_holidays",
+        "manage_variables",
+        "use_credentials",
+    },
+    # Reviews and approves (or rejects) other people's job changes; cannot write or run jobs.
+    "job_approver": {
+        "view",
+        "approve_jobs",
     },
     "credential_rotator": {
         "rotate_passwords",
@@ -668,7 +691,8 @@ def resolve_directory_role_and_scope(
     """
     from app.models import DirectoryRoleMapping
 
-    role_rank = {"viewer": 1, "auditor": 2, "credential_rotator": 3, "operator": 4, "admin": 5}
+    role_rank = {"viewer": 1, "auditor": 2, "credential_rotator": 3, "job_runner": 4, "job_approver": 5,
+                 "job_author": 6, "operator": 7, "admin": 8}
     mappings = db.query(DirectoryRoleMapping).filter(
         DirectoryRoleMapping.provider == provider,
         DirectoryRoleMapping.is_active == True,

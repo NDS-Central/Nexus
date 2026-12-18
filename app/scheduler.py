@@ -1280,6 +1280,7 @@ class JobSchedulerEngine:
                 retry_attempt=retry_attempt,
                 triggered_by=triggered_by,
                 definition_sha256=job_definition_sha256(job),
+                job_version=job.version,
                 not_before=not_before,
             )
             db.add(run_record)

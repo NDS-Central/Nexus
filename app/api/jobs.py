@@ -1,11 +1,14 @@
 import json
 from typing import Dict, List, Optional, Set
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session, defer
 
 from app.database import get_db
-from app.models import Job, JobRun, Customer, BatchQueue
+from app.config import settings
+from app.job_versions import JOB_COLUMNS, author_of, changed_fields, job_snapshot, record_revision, supersede_pending
+from app.models import Job, JobRun, Customer, BatchQueue, JobChangeRequest
 from app.notifications import (
     resolve_alert_recipients, resolve_sms_recipients,
     send_test_alert_email_for_job, send_test_alert_sms_for_job
@@ -17,7 +20,7 @@ from app.audit import snapshot_columns
 from app.security import Principal, require_permission, log_audit_event
 
 # Bookkeeping columns the scheduler changes on its own; not part of a job's definition.
-_JOB_AUDIT_SKIP = ("id", "created_at", "updated_at", "next_run_at", "last_run_at", "last_status")
+_JOB_AUDIT_SKIP = ("id", "created_at", "updated_at", "next_run_at", "last_run_at", "last_status", "version")
 
 _JOB_REQUIRED_COLUMNS = tuple(c.name for c in Job.__table__.columns if not c.nullable and c.name != "id")
 
@@ -262,6 +265,150 @@ def list_jobs(
     return [_enrich_job_response(db, job, ctx) for job in jobs]
 
 
+def approval_required() -> bool:
+    return bool(settings.JOB_CHANGE_APPROVAL_REQUIRED)
+
+
+def apply_job_create(db: Session, job_data: dict, scope_principal: Optional[Principal]) -> Job:
+    """
+    Validates and adds a new job to the session (no commit). scope_principal is the person whose Client Folder
+    scope limits the change; None when an already-checked change request is being applied on approval.
+    """
+    existing = db.query(Job).filter(Job.name == job_data.get("name")).first()
+    if existing:
+        raise HTTPException(status_code=400, detail=f"A job with name '{job_data.get('name')}' already exists.")
+
+    if job_data.get("customer_id") is None:
+        generic_cust = db.query(Customer).filter(Customer.code == "GENERIC").first()
+        if generic_cust:
+            job_data["customer_id"] = generic_cust.id
+
+    if scope_principal is not None:
+        _assert_job_scope(scope_principal, job_data.get("customer_id"))
+        _assert_credentials_usable(db, scope_principal, None, job_data.get("run_as_credential_id"), job_data.get("credential_ids"))
+    _validate_no_dag_cycle(db, None, job_data.get("on_success_job_ids"), job_data.get("on_failure_job_ids"))
+    if scope_principal is not None:
+        _assert_dag_targets_in_scope(db, scope_principal, None, job_data.get("on_success_job_ids"), job_data.get("on_failure_job_ids"))
+
+    job = Job(**{k: v for k, v in job_data.items() if k in JOB_COLUMNS})
+    job.version = 1
+    db.add(job)
+    db.flush()
+
+    if job.is_enabled and job.schedule_type in ("cron", "interval", "daily"):
+        job.next_run_at = calculate_job_next_run(db, job)
+    return job
+
+
+def apply_job_update(db: Session, job: Job, update_data: dict, scope_principal: Optional[Principal]) -> None:
+    """Validates and applies field changes to a job in the session (no commit). See apply_job_create."""
+    if scope_principal is not None:
+        if "customer_id" in update_data:
+            _assert_job_scope(scope_principal, update_data["customer_id"])
+        if "run_as_credential_id" in update_data or "credential_ids" in update_data:
+            _assert_credentials_usable(db, scope_principal, job.id, update_data.get("run_as_credential_id"), update_data.get("credential_ids"))
+
+    next_succ = update_data.get("on_success_job_ids", job.on_success_job_ids)
+    next_fail = update_data.get("on_failure_job_ids", job.on_failure_job_ids)
+    _validate_no_dag_cycle(db, job.id, next_succ, next_fail)
+    if scope_principal is not None:
+        _assert_dag_targets_in_scope(db, scope_principal, job.id, next_succ, next_fail)
+
+    if "name" in update_data and update_data["name"] != job.name:
+        existing = db.query(Job).filter(Job.name == update_data["name"]).first()
+        if existing:
+            raise HTTPException(status_code=400, detail=f"Job name '{update_data['name']}' already exists.")
+
+    if "schedule_type" in update_data or "schedule_value" in update_data:
+        merged_type = update_data.get("schedule_type", job.schedule_type)
+        merged_value = update_data.get("schedule_value", job.schedule_value)
+        if merged_type is not None:
+            merged_type = merged_type.lower().strip()
+            if merged_type not in {"cron", "interval", "daily", "file_watch", "manual"}:
+                raise HTTPException(status_code=422, detail="schedule_type must be one of cron, interval, daily, file_watch, manual.")
+            update_data["schedule_type"] = merged_type
+        sched_err = validate_schedule(merged_type, merged_value)
+        if sched_err:
+            raise HTTPException(status_code=422, detail=sched_err)
+
+    # An explicit null for a column that cannot be empty means "leave it as it is", not "clear it".
+    for required in _JOB_REQUIRED_COLUMNS:
+        if required in update_data and update_data[required] is None:
+            del update_data[required]
+
+    for field, value in update_data.items():
+        if field in JOB_COLUMNS and field not in ("id", "version"):
+            setattr(job, field, value)
+
+    if job.is_enabled and job.schedule_type in ("cron", "interval", "daily"):
+        job.next_run_at = calculate_job_next_run(db, job)
+    else:
+        job.next_run_at = None
+
+
+def submit_change_request(
+    db: Session, principal: Principal, kind: str, *, job_id: Optional[int], job_name: Optional[str],
+    customer_id: Optional[int], base_version: Optional[int], payload: Optional[dict], note: Optional[str] = None,
+) -> JSONResponse:
+    """Saves a job change for a second person to approve, instead of applying it."""
+    who = author_of(principal)
+    req = JobChangeRequest(
+        kind=kind, job_id=job_id, job_name=job_name, customer_id=customer_id, base_version=base_version,
+        payload=json.dumps(payload, ensure_ascii=False, default=str) if payload is not None else None,
+        status="pending", requested_by=who["username"][:120], requested_by_id=who["id"],
+        requested_auth_method=who["auth_method"], note=note,
+    )
+    db.add(req)
+    db.flush()
+    log_audit_event(
+        db, principal, "JOB_CHANGE_REQUESTED", "job", job_name,
+        f"Change request #{req.id} ({kind}) submitted for approval"
+        + (f"; fields: {', '.join(sorted(payload))}" if kind == "update" and payload else ""),
+        commit=False,
+    )
+    db.commit()
+    return JSONResponse(status_code=202, content={
+        "pending_approval": True,
+        "change_request_id": req.id,
+        "kind": kind,
+        "job_id": job_id,
+        "job_name": job_name,
+        "message": "Saved as a change request. It takes effect when a different person with approval rights approves it.",
+    })
+
+
+def commit_job_update(
+    db: Session, principal: Principal, job: Job, update_data: dict, *, action: str = "updated", note: Optional[str] = None,
+):
+    """Applies an edit (or a restore of an earlier version) directly, or turns it into a change request."""
+    before_values = job_snapshot(job)
+    job_id, job_name, customer_id, base_version = job.id, job.name, job.customer_id, job.version or 1
+    apply_job_update(db, job, update_data, principal)
+    after_values = job_snapshot(job)
+    fields = changed_fields(before_values, after_values)
+
+    if approval_required():
+        db.rollback()  # the edit above was only a validation run
+        if not fields:
+            return _enrich_job_response(db, db.query(Job).filter(Job.id == job_id).first())
+        return submit_change_request(
+            db, principal, "update", job_id=job_id, job_name=job_name, customer_id=customer_id,
+            base_version=base_version, payload={k: after_values.get(k) for k in fields}, note=note,
+        )
+
+    if fields:
+        record_revision(db, job, action, before=before_values, author=author_of(principal), note=note)
+        supersede_pending(db, job.id)
+    log_audit_event(
+        db, principal, "JOB_RESTORED" if action == "restored" else "JOB_UPDATED", "job", job.name,
+        (f"{note}; " if note else "") + f"Updated job ID {job.id} to version {job.version}; fields sent: {', '.join(update_data.keys())}",
+        commit=False, before=before_values, after=after_values,
+    )
+    db.commit()
+    db.refresh(job)
+    return _enrich_job_response(db, job)
+
+
 @router.post("", response_model=JobResponse, status_code=201)
 def create_job(
     job_in: JobCreate,
@@ -269,28 +416,22 @@ def create_job(
     principal: Principal = Depends(require_permission("manage_jobs")),
     db: Session = Depends(get_db),
 ):
-    existing = db.query(Job).filter(Job.name == job_in.name).first()
-    if existing:
-        raise HTTPException(status_code=400, detail=f"A job with name '{job_in.name}' already exists.")
-
     job_data = job_in.model_dump()
-    if job_data.get("customer_id") is None:
-        generic_cust = db.query(Customer).filter(Customer.code == "GENERIC").first()
-        if generic_cust:
-            job_data["customer_id"] = generic_cust.id
+    job = apply_job_create(db, job_data, principal)
 
-    _assert_job_scope(principal, job_data.get("customer_id"))
-    _assert_credentials_usable(db, principal, None, job_data.get("run_as_credential_id"), job_data.get("credential_ids"))
-    _validate_no_dag_cycle(db, None, job_data.get("on_success_job_ids"), job_data.get("on_failure_job_ids"))
-    _assert_dag_targets_in_scope(db, principal, None, job_data.get("on_success_job_ids"), job_data.get("on_failure_job_ids"))
+    if approval_required():
+        db.rollback()  # the insert above was only a validation run
+        waiting = db.query(JobChangeRequest).filter(
+            JobChangeRequest.kind == "create", JobChangeRequest.status == "pending", JobChangeRequest.job_name == job_data["name"],
+        ).first()
+        if waiting:
+            raise HTTPException(status_code=400, detail=f"A new job named '{job_data['name']}' is already waiting for approval (change request #{waiting.id}).")
+        return submit_change_request(
+            db, principal, "create", job_id=None, job_name=job_data["name"], customer_id=job_data.get("customer_id"),
+            base_version=None, payload=job_data,
+        )
 
-    job = Job(**job_data)
-    db.add(job)
-    db.flush()
-
-    if job.is_enabled and job.schedule_type in ("cron", "interval", "daily"):
-        job.next_run_at = calculate_job_next_run(db, job)
-
+    record_revision(db, job, "created", before=None, author=author_of(principal))
     log_audit_event(
         db, principal, "JOB_CREATED", "job", job.name,
         f"Created {job.script_type} job ID {job.id} (schedule={job.schedule_type})",
@@ -327,56 +468,7 @@ def update_job(
         raise HTTPException(status_code=404, detail="Job not found")
     _assert_job_scope(principal, job.customer_id)
 
-    before_values = snapshot_columns(job, _JOB_AUDIT_SKIP)
-    update_data = job_in.model_dump(exclude_unset=True)
-    if "customer_id" in update_data:
-        _assert_job_scope(principal, update_data["customer_id"])
-    if "run_as_credential_id" in update_data or "credential_ids" in update_data:
-        _assert_credentials_usable(db, principal, job.id, update_data.get("run_as_credential_id"), update_data.get("credential_ids"))
-
-    next_succ = update_data.get("on_success_job_ids", job.on_success_job_ids)
-    next_fail = update_data.get("on_failure_job_ids", job.on_failure_job_ids)
-    _validate_no_dag_cycle(db, job.id, next_succ, next_fail)
-    _assert_dag_targets_in_scope(db, principal, job.id, next_succ, next_fail)
-
-    if "name" in update_data and update_data["name"] != job.name:
-        existing = db.query(Job).filter(Job.name == update_data["name"]).first()
-        if existing:
-            raise HTTPException(status_code=400, detail=f"Job name '{update_data['name']}' already exists.")
-
-    if "schedule_type" in update_data or "schedule_value" in update_data:
-        merged_type = update_data.get("schedule_type", job.schedule_type)
-        merged_value = update_data.get("schedule_value", job.schedule_value)
-        if merged_type is not None:
-            merged_type = merged_type.lower().strip()
-            if merged_type not in {"cron", "interval", "daily", "file_watch", "manual"}:
-                raise HTTPException(status_code=422, detail=f"schedule_type must be one of cron, interval, daily, file_watch, manual.")
-            update_data["schedule_type"] = merged_type
-        sched_err = validate_schedule(merged_type, merged_value)
-        if sched_err:
-            raise HTTPException(status_code=422, detail=sched_err)
-
-    # An explicit null for a column that cannot be empty means "leave it as it is", not "clear it".
-    for required in _JOB_REQUIRED_COLUMNS:
-        if required in update_data and update_data[required] is None:
-            del update_data[required]
-
-    for field, value in update_data.items():
-        setattr(job, field, value)
-
-    if job.is_enabled and job.schedule_type in ("cron", "interval", "daily"):
-        job.next_run_at = calculate_job_next_run(db, job)
-    else:
-        job.next_run_at = None
-
-    log_audit_event(
-        db, principal, "JOB_UPDATED", "job", job.name,
-        f"Updated job ID {job.id}; fields sent: {', '.join(update_data.keys())}",
-        commit=False, before=before_values, after=snapshot_columns(job, _JOB_AUDIT_SKIP),
-    )
-    db.commit()
-    db.refresh(job)
-    return _enrich_job_response(db, job)
+    return commit_job_update(db, principal, job, job_in.model_dump(exclude_unset=True))
 
 
 @router.delete("/{job_id}", status_code=204)
@@ -391,7 +483,15 @@ def delete_job(
         raise HTTPException(status_code=404, detail="Job not found")
     _assert_job_scope(principal, job.customer_id)
 
+    if approval_required():
+        return submit_change_request(
+            db, principal, "delete", job_id=job.id, job_name=job.name, customer_id=job.customer_id,
+            base_version=job.version or 1, payload=None,
+        )
+
     run_count = db.query(func.count(JobRun.id)).filter(JobRun.job_id == job_id).scalar() or 0
+    record_revision(db, job, "deleted", before=job_snapshot(job), author=author_of(principal))
+    supersede_pending(db, job.id)
     log_audit_event(
         db, principal, "JOB_DELETED", "job", job.name,
         f"Deleted job ID {job_id} and its {run_count} run log(s); the run ledger keeps the record that they ran",

@@ -242,6 +242,18 @@ def warn_on_known_default_accounts() -> None:
         logger.debug("Default-account check skipped: %s", exc)
 
 
+def _backfill_job_revisions() -> None:
+    """One-time catch-up after upgrading: every existing job gets a starting row in its version history."""
+    from app.job_versions import backfill_baselines
+    try:
+        with get_db_context() as db:
+            count = backfill_baselines(db)
+        if count:
+            logger.info(f"Job version history: recorded a starting version for {count} existing job(s).")
+    except Exception as exc:
+        logger.error(f"Job version history catch-up failed: {exc}")
+
+
 def _backfill_run_ledger() -> None:
     """
     One-time catch-up after upgrading: runs that finished before the ledger existed get a ledger row, and audit
@@ -380,6 +392,7 @@ def init_db() -> None:
             ("ledger_id", "INTEGER"),
             ("not_before", "TIMESTAMP"),
             ("recovery_pending", "BOOLEAN DEFAULT FALSE"),
+            ("job_version", "INTEGER"),
         ]
 
         audit_columns = [
@@ -430,6 +443,7 @@ def init_db() -> None:
 
         _seed_defaults()
         _backfill_run_ledger()
+        _backfill_job_revisions()
         _upgrade_legacy_vault_encryption()
         logger.info("Database tables, migrations, and enterprise defaults verified successfully.")
     except Exception as e:
