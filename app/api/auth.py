@@ -1,6 +1,6 @@
 import json
 import secrets
-from typing import List
+from typing import List, Optional
 from urllib.parse import urlencode
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -26,6 +26,31 @@ from app.security import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["RBAC & Access Control"])
+
+
+def _revoke_unmapped_directory_user(db: Session, user: User, provider_label: str, client_ip: Optional[str]) -> None:
+    """
+    A directory account whose role came from a Directory Role Mapping, and that no mapping matches any more
+    (the person left the mapped group, or the mapping was removed), must lose access: without this, the role
+    stored at an earlier sign-in would be reused for ever. The account is disabled, which also ends its live
+    sessions, and the event is audited. An administrator can re-enable it deliberately.
+    """
+    old_role = user.role
+    user.is_active = False
+    db.commit()
+    log_audit_event(
+        db, None, f"{provider_label}_LOGIN_DENIED_MAPPING_REMOVED", "user", user.username,
+        f"No active {provider_label} Role Mapping matches this account any more; it previously held role "
+        f"'{old_role}' through a mapping. Account disabled.",
+        client_ip,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            f"'{user.username}' is no longer mapped to a NexusOrchestrator role, so the account has been disabled. "
+            "Ask an admin to restore the directory mapping and re-enable the account."
+        ),
+    )
 
 OIDC_STATE_COOKIE = "nexus_oidc_state"
 
@@ -113,6 +138,9 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
         if user and not user.is_active:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is disabled.")
 
+        if user and not mapped and user.directory_provisioned:
+            _revoke_unmapped_directory_user(db, user, "AD", client_ip)
+
         if not user:
             _assert_username_free(db, canonical_uname, "AD")
             mapped_role, mapped_scope = mapped  # type: ignore[misc]
@@ -124,6 +152,7 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
                 auth_provider="active_directory",
                 allowed_customer_ids=json.dumps(mapped_scope) if mapped_scope else None,
                 is_active=True,
+                directory_provisioned=True,
             )
             db.add(user)
             db.commit()
@@ -132,6 +161,7 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
             mapped_role, mapped_scope = mapped
             user.role = mapped_role
             user.allowed_customer_ids = json.dumps(mapped_scope) if mapped_scope else None
+            user.directory_provisioned = True
             if display_name and not user.full_name:
                 user.full_name = display_name
             db.commit()
@@ -335,12 +365,22 @@ def update_user(
     if "role" in updates and updates["role"]:
         updates["role"] = updates["role"].lower().strip()
 
+    # Re-enabling a directory account that was disabled is an administrator's explicit decision to keep it, so
+    # it stops being tied to a mapping until a mapping matches it again at sign-in.
+    kept_by_admin = bool(updates.get("is_active")) and not u.is_active and u.directory_provisioned
     for k, v in updates.items():
         setattr(u, k, v)
+    if kept_by_admin:
+        u.directory_provisioned = False
     db.commit()
     db.refresh(u)
 
-    log_audit_event(db, principal, "USER_UPDATED", "user", u.username, f"Role={u.role}, Active={u.is_active}", None)
+    log_audit_event(
+        db, principal, "USER_UPDATED", "user", u.username,
+        f"Role={u.role}, Active={u.is_active}"
+        + (" (re-enabled by an administrator; no longer tied to a directory mapping)" if kept_by_admin else ""),
+        None,
+    )
     return UserResponse.model_validate(u)
 
 
@@ -553,6 +593,8 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
         raise HTTPException(status_code=403, detail=f"OIDC user '{email_or_upn}' has no mapped NexusOrchestrator role.")
     if user and not user.is_active:
         raise HTTPException(status_code=403, detail="User account is disabled.")
+    if user and not mapped and user.directory_provisioned:
+        _revoke_unmapped_directory_user(db, user, "OIDC", request.client.host if request.client else None)
     if not user and mapped:
         _assert_username_free(db, str(email_or_upn), "OIDC")
         m_role, m_scope = mapped
@@ -564,6 +606,7 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
             auth_provider="oidc",
             allowed_customer_ids=json.dumps(m_scope) if m_scope else None,
             is_active=True,
+            directory_provisioned=True,
         )
         db.add(user)
         db.commit()
@@ -572,6 +615,7 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
         m_role, m_scope = mapped
         user.role = m_role
         user.allowed_customer_ids = json.dumps(m_scope) if m_scope else None
+        user.directory_provisioned = True
         db.commit()
 
     assert user is not None

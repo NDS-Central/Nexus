@@ -15,6 +15,8 @@ from app.script_check import check_script_syntax
 from app.scheduler import scheduler_engine, calculate_job_next_run, resolve_job_log_retention
 from app.security import Principal, require_permission, log_audit_event
 
+_JOB_REQUIRED_COLUMNS = tuple(c.name for c in Job.__table__.columns if not c.nullable and c.name != "id")
+
 router = APIRouter(prefix="/api/jobs", tags=["Jobs"])
 
 
@@ -349,6 +351,11 @@ def update_job(
         sched_err = validate_schedule(merged_type, merged_value)
         if sched_err:
             raise HTTPException(status_code=422, detail=sched_err)
+
+    # An explicit null for a column that cannot be empty means "leave it as it is", not "clear it".
+    for required in _JOB_REQUIRED_COLUMNS:
+        if required in update_data and update_data[required] is None:
+            del update_data[required]
 
     for field, value in update_data.items():
         setattr(job, field, value)

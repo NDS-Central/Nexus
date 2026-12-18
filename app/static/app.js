@@ -789,7 +789,7 @@ function renderJobsTable(jobs) {
             dayTags += `<span class="px-1.5 py-0.2 rounded bg-slate-700 text-slate-200 text-[10px] font-mono mr-1">${escapeHtml(dLabel)}</span>`;
         }
         if (job.holiday_calendar_id && job.holiday_behavior !== 'ignore') {
-            dayTags += `<span class="px-1.5 py-0.2 rounded bg-rose-950 text-rose-300 border border-rose-800 text-[10px]" title="Holiday Calendar Active (${job.holiday_behavior})"><i aria-hidden="true" class="fa-solid fa-calendar-xmark mr-0.5"></i>Hol</span>`;
+            dayTags += `<span class="px-1.5 py-0.2 rounded bg-rose-950 text-rose-300 border border-rose-800 text-[10px]" title="Holiday Calendar Active (${escapeHtml(job.holiday_behavior)})"><i aria-hidden="true" class="fa-solid fa-calendar-xmark mr-0.5"></i>Hol</span>`;
         }
 
         const nextRun = job.next_run_at
@@ -827,7 +827,7 @@ function renderJobsTable(jobs) {
                     </div>
                 </td>
                 <td class="px-3 py-2.5 ${dimCls}">
-                    <span class="px-2 py-0.5 rounded border text-[10px] font-medium uppercase ${badgeClass}">${job.script_type}</span>
+                    <span class="px-2 py-0.5 rounded border text-[10px] font-medium uppercase ${badgeClass}">${escapeHtml(job.script_type)}</span>
                     <div class="text-[11px] mt-1 font-mono truncate max-w-[170px] ${isRemote ? 'text-amber-300' : 'text-slate-400'}" title="${escapeHtml(serverStr)}">
                         <i aria-hidden="true" class="fa-solid ${isRemote ? 'fa-network-wired' : 'fa-desktop'} mr-1 text-[10px]"></i>${escapeHtml(serverStr)}
                     </div>

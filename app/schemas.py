@@ -198,6 +198,7 @@ class UserResponse(BaseModel):
     auth_provider: str = "local"
     allowed_customer_ids: Optional[str] = None
     is_active: bool
+    directory_provisioned: bool = False
     created_at: datetime
 
     class Config:
@@ -649,6 +650,75 @@ class CustomerResponse(BaseModel):
 # ==============================================================================
 # JOB & JOB RUN SCHEMAS
 # ==============================================================================
+JOB_SCRIPT_TYPES = frozenset({"powershell", "batch", "python", "bash", "perl", "shell"})
+JOB_EXECUTION_MODES = frozenset({"local", "remote_winrm", "remote_ssh", "remote_agent"})
+JOB_HOLIDAY_BEHAVIORS = frozenset({"ignore", "skip", "next_business_day"})
+JOB_MISFIRE_POLICIES = frozenset({"run_once_immediately", "run_within_grace", "skip_and_log"})
+JOB_WATCH_ACTIONS = frozenset({"none", "archive", "delete"})
+
+_BLANK_IS_ERROR = object()
+
+
+def _one_of(value, allowed: frozenset, field: str, blank=_BLANK_IS_ERROR):
+    """Normalizes a fixed-choice job field. None means 'not supplied' and passes through."""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        if blank is _BLANK_IS_ERROR:
+            raise ValueError(f"{field} must be one of: {', '.join(sorted(allowed))}")
+        return blank
+    if text not in allowed:
+        raise ValueError(f"{field} must be one of: {', '.join(sorted(allowed))}")
+    return text
+
+
+class _JobInputRules(BaseModel):
+    """
+    Rules for job fields that arrive from a client, shared by JobCreate and JobUpdate so an update cannot store
+    a value that creation would have refused. They are deliberately not on JobBase: JobResponse derives from it,
+    and reading back an older row that holds an unexpected value must not fail.
+    """
+
+    @field_validator("script_type", check_fields=False)
+    @classmethod
+    def _rule_script_type(cls, v):
+        return _one_of(v, JOB_SCRIPT_TYPES, "script_type")
+
+    @field_validator("execution_mode", check_fields=False)
+    @classmethod
+    def _rule_execution_mode(cls, v):
+        return _one_of(v, JOB_EXECUTION_MODES, "execution_mode", blank=None)
+
+    @field_validator("holiday_behavior", check_fields=False)
+    @classmethod
+    def _rule_holiday_behavior(cls, v):
+        return _one_of(v, JOB_HOLIDAY_BEHAVIORS, "holiday_behavior")
+
+    @field_validator("misfire_policy", check_fields=False)
+    @classmethod
+    def _rule_misfire_policy(cls, v):
+        return _one_of(v, JOB_MISFIRE_POLICIES, "misfire_policy")
+
+    @field_validator("watch_action", check_fields=False)
+    @classmethod
+    def _rule_watch_action(cls, v):
+        return _one_of(v, JOB_WATCH_ACTIONS, "watch_action", blank="none")
+
+    @field_validator("environment_vars", check_fields=False)
+    @classmethod
+    def _rule_environment_vars(cls, v):
+        if v is None or not str(v).strip():
+            return None
+        try:
+            parsed = json.loads(v)
+        except (TypeError, ValueError):
+            raise ValueError("environment_vars must be a JSON object of name/value pairs")
+        if not isinstance(parsed, dict):
+            raise ValueError("environment_vars must be a JSON object of name/value pairs")
+        return v
+
+
 class JobBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=100, description="Unique job identifier name")
     description: Optional[str] = Field(None, description="Optional description of the job")
@@ -786,12 +856,12 @@ class JobBase(BaseModel):
         return v
 
 
-class JobCreate(JobBase):
+class JobCreate(_JobInputRules, JobBase):
     pass
 
 
-class JobUpdate(BaseModel):
-    name: Optional[str] = None
+class JobUpdate(_JobInputRules):
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
     description: Optional[str] = None
     customer_id: Optional[int] = None
     queue_id: Optional[int] = None
@@ -812,15 +882,15 @@ class JobUpdate(BaseModel):
     holiday_calendar_id: Optional[int] = None
     holiday_behavior: Optional[str] = None
     misfire_policy: Optional[str] = None
-    misfire_grace_seconds: Optional[int] = None
+    misfire_grace_seconds: Optional[int] = Field(None, ge=60, le=604800)
     watch_folder: Optional[str] = None
     watch_pattern: Optional[str] = None
     watch_action: Optional[str] = None
     archive_folder: Optional[str] = None
-    timeout_seconds: Optional[int] = None
+    timeout_seconds: Optional[int] = Field(None, ge=1, le=86400)
     is_enabled: Optional[bool] = None
-    max_retries: Optional[int] = None
-    retry_delay_seconds: Optional[int] = None
+    max_retries: Optional[int] = Field(None, ge=0, le=10)
+    retry_delay_seconds: Optional[int] = Field(None, ge=1, le=3600)
     alert_email: Optional[str] = None
     alert_sms: Optional[str] = None
     log_retention_days: Optional[int] = Field(None, ge=0, le=3650)

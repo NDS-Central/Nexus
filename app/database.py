@@ -292,6 +292,7 @@ def init_db() -> None:
         user_columns = [
             ("auth_provider", "VARCHAR(30) DEFAULT 'local'"),
             ("allowed_customer_ids", "TEXT"),
+            ("directory_provisioned", "BOOLEAN NOT NULL DEFAULT FALSE"),
         ]
 
         apikey_columns = [
