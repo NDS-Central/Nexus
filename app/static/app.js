@@ -2641,7 +2641,96 @@ function closeModal() {
     document.getElementById('job-modal').classList.add('hidden');
 }
 
+// ---- Script syntax check (inline scripts) ----------------------------------
+async function requestSyntaxCheck() {
+    const res = await apiFetch('/api/jobs/check-syntax', {
+        method: 'POST',
+        body: JSON.stringify({
+            script_type: document.getElementById('form-script-type').value,
+            script_content: document.getElementById('form-script-content').value
+        })
+    });
+    if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try { const e = await res.json(); detail = typeof e.detail === 'string' ? e.detail : detail; } catch (e) {}
+        throw new Error(detail);
+    }
+    return res.json();
+}
+
+function syntaxIssueText(issue) {
+    const where = issue.line ? `Line ${issue.line}${issue.column ? ', col ' + issue.column : ''}: ` : '';
+    return where + issue.message;
+}
+
+function clearSyntaxCheckResult() {
+    const box = document.getElementById('syntax-check-result');
+    if (!box) return;
+    box.classList.add('hidden');
+    box.innerHTML = '';
+}
+
+function renderSyntaxCheckResult(result) {
+    const box = document.getElementById('syntax-check-result');
+    if (!box) return;
+    const looks = {
+        ok: ['border-emerald-700 bg-emerald-950/40 text-emerald-200', 'fa-circle-check', 'No syntax errors found'],
+        errors: ['border-rose-700 bg-rose-950/40 text-rose-200', 'fa-circle-xmark', 'Syntax errors found'],
+        warnings: ['border-amber-700 bg-amber-950/40 text-amber-200', 'fa-triangle-exclamation', 'Possible problems found'],
+        unavailable: ['border-slate-600 bg-slate-900 text-slate-300', 'fa-circle-info', 'Not checked']
+    };
+    const [classes, icon, title] = looks[result.status] || looks.unavailable;
+    const remote = (document.getElementById('form-exec-mode')?.value || '').startsWith('remote')
+        ? ['This job runs on a remote server, which may have a different interpreter version than the one used for this check.'] : [];
+    const issues = (result.issues || []).map(i =>
+        `<li><button type="button" class="text-left underline decoration-dotted hover:brightness-125" onclick="goToScriptLine(${Number(i.line) || 0}, ${Number(i.column) || 0})">${escapeHtml(syntaxIssueText(i))}</button></li>`).join('');
+    const notes = [...(result.notes || []), ...remote].map(n => `<div class="mt-1 opacity-80">${escapeHtml(n)}</div>`).join('');
+    box.className = `mt-2 rounded-lg border px-3 py-2 text-xs ${classes}`;
+    box.innerHTML = `<div class="font-semibold"><i aria-hidden="true" class="fa-solid ${icon} mr-1"></i>${title}</div>`
+        + (issues ? `<ul class="mt-1 space-y-0.5 font-mono">${issues}</ul>` : '')
+        + (result.checker && result.checker !== 'none' ? `<div class="mt-1 opacity-70">Checked with: ${escapeHtml(result.checker)}</div>` : '')
+        + notes;
+}
+
+// Puts the cursor on the reported line (and column) in the script box.
+function goToScriptLine(line, column) {
+    const area = document.getElementById('form-script-content');
+    if (!area || !line) return;
+    const lines = area.value.split('\n');
+    let pos = 0;
+    for (let i = 0; i < Math.min(line - 1, lines.length); i++) pos += lines[i].length + 1;
+    const lineLen = (lines[line - 1] || '').length;
+    const start = pos + Math.min(Math.max((column || 1) - 1, 0), lineLen);
+    area.focus();
+    area.setSelectionRange(column ? start : pos, pos + lineLen);
+    const lineHeight = parseFloat(getComputedStyle(area).lineHeight) || 18;
+    area.scrollTop = Math.max(0, (line - 3) * lineHeight);
+}
+
+async function checkScriptSyntax() {
+    const btn = document.getElementById('btn-check-syntax');
+    if (!document.getElementById('form-script-content').value.trim()) {
+        renderSyntaxCheckResult({ status: 'errors', checker: 'none', issues: [{ message: 'The script is empty.' }], notes: [] });
+        return;
+    }
+    btn.disabled = true;
+    btn.classList.add('opacity-60');
+    try {
+        const result = await requestSyntaxCheck();
+        renderSyntaxCheckResult(result);
+        if (typeof announce === 'function') {
+            announce(result.status === 'ok' ? 'No syntax errors found.' : `Syntax check: ${(result.issues || []).length} item(s) to review.`);
+        }
+    } catch (e) {
+        renderSyntaxCheckResult({ status: 'unavailable', checker: 'none', issues: [], notes: ['The syntax check could not be run: ' + e.message] });
+    } finally {
+        btn.disabled = false;
+        btn.classList.remove('opacity-60');
+    }
+}
+
 function toggleScriptSource() {
+    clearSyntaxCheckResult();  // also runs whenever the job form is opened or loaded
     const source = document.querySelector('input[name="script_source"]:checked').value;
     document.getElementById('source-file-block').classList.toggle('hidden', source !== 'file');
     document.getElementById('source-inline-block').classList.toggle('hidden', source === 'file');
@@ -2653,6 +2742,7 @@ function toggleArchiveAction() {
 }
 
 function updateScriptSourceLabels() {
+    clearSyntaxCheckResult();  // a result for the previous script type no longer applies
     const type = document.getElementById('form-script-type').value;
     const pathInput = document.getElementById('form-script-path');
     if (type === 'powershell') pathInput.placeholder = 'e.g. sample_winscp_ftp_poll.ps1 or D:\\Jobs\\sync.ps1';
@@ -2785,14 +2875,34 @@ async function handleFormSubmit(e) {
         return;
     }
 
+    // Parse the inline script before saving. Only definite syntax errors interrupt the save,
+    // and the user may still save anyway; a check that cannot run never blocks saving.
+    if (source === 'inline') {
+        try {
+            const check = await requestSyntaxCheck();
+            renderSyntaxCheckResult(check);
+            if (check.status === 'errors') {
+                const shown = (check.issues || []).slice(0, 8).map(i => '  • ' + syntaxIssueText(i)).join('\n');
+                const more = (check.issues || []).length > 8 ? `\n  (and ${(check.issues || []).length - 8} more)` : '';
+                if (!confirm(`The script has syntax errors and will fail when it runs:\n\n${shown}${more}\n\nSave it anyway?`)) return;
+            }
+        } catch (e) { /* check unavailable: save as before */ }
+    }
+
     const res = await apiFetch(jobId ? `/api/jobs/${jobId}` : '/api/jobs', {
         method: jobId ? 'PUT' : 'POST',
         body: JSON.stringify(payload)
     });
 
     if (!res.ok) {
-        const err = await res.json();
-        alert('Error saving job: ' + (err.detail || JSON.stringify(err)));
+        let detail = `HTTP ${res.status}`;
+        try {
+            const err = await res.json();
+            // Validation errors arrive as a list of {msg}; show the messages, not "[object Object]".
+            detail = Array.isArray(err.detail) ? err.detail.map(d => d.msg || JSON.stringify(d)).join('; ')
+                : (typeof err.detail === 'string' ? err.detail : JSON.stringify(err));
+        } catch (e) {}
+        alert('Error saving job: ' + detail);
         return;
     }
 

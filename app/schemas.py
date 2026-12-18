@@ -865,6 +865,11 @@ class JobUpdate(BaseModel):
         return v
 
 
+class ScriptSyntaxCheckRequest(BaseModel):
+    script_type: str = Field(..., description="powershell, batch, python, bash, perl or shell")
+    script_content: str = Field("", max_length=2_000_000, description="The script text to parse (it is never executed)")
+
+
 class TriggerJobRequest(BaseModel):
     runtime_params: Optional[Dict[str, Any]] = Field(None, description="Interactive parameter values entered at run time")
 
