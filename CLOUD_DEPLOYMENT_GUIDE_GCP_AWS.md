@@ -61,7 +61,9 @@ The Cloud Job Scheduler is designed with **zero proprietary cloud lock-in**. It 
 
 ### 1.1 Run exactly ONE instance (it does not scale out)
 
-The scheduler fires cron schedules and folder watches from inside the app process, and the job "claim" step is in-process too. There is no leader election and no shared database lock. **If two copies run against the same database, every schedule and every file arrival fires twice.**
+The scheduler fires cron schedules and folder watches from inside the app process. Only one process may do that against a database, and the app enforces it: the scheduler holds a lease row in the database (`system_state`, key `scheduler_leader`) and renews it every few seconds. A second copy pointed at the same database stays on **standby**: it serves the console and API but starts nothing, and takes over once the lease has gone unrenewed for `SCHEDULER_LEASE_TTL_SECONDS` (default 60). `GET /health` reports `"scheduler": "active"` or `"standby"`. Each queued run is also claimed with a conditional database update, so a run cannot be started twice.
+
+**Still deploy exactly one instance.** The lease is a safety net against an accidental second copy (a scale-out, an overlapping deploy, a second server started by mistake), not a way to run several schedulers: a standby does not share the load, and jobs running on an instance that dies are stopped and recorded as failed, then retried according to each job's retry setting.
 
 | Goal | What to do |
 | :--- | :--- |

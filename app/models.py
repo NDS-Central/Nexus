@@ -504,5 +504,11 @@ class JobRun(Base):
     # The run_ledger row that records this run. The link goes this way round because a run id is not unique
     # over time: SQLite hands out the id of a deleted run again.
     ledger_id = Column(Integer, nullable=True)
+    # A queued run is not started before this time (used for the delay before a retry, so a pending retry is a
+    # row in the database and survives a restart).
+    not_before = Column(DateTime(timezone=True), nullable=True)
+    # Set when a run was cut short by a server shutdown: the alert / retry / on-failure chain for it has not
+    # been carried out yet and is applied at the next start.
+    recovery_pending = Column(Boolean, default=False, nullable=True)
 
     job = relationship("Job", back_populates="runs")

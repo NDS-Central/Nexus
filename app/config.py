@@ -154,6 +154,11 @@ class Settings:
     # Scheduler & Execution Log Retention settings
     SCHEDULER_CHECK_INTERVAL_SECONDS: int = int(os.getenv("SCHEDULER_CHECK_INTERVAL_SECONDS", "5"))
     MAX_CONCURRENT_JOBS: int = int(os.getenv("MAX_CONCURRENT_JOBS", "10"))
+    # Only one process may schedule against a database. The scheduler holds a lease row and renews it; any other
+    # process stays on standby (web console and API only) and takes over after the lease has gone unrenewed for
+    # this many seconds. Turn the lock off only for a throwaway test setup.
+    SCHEDULER_SINGLE_INSTANCE_LOCK: bool = os.getenv("SCHEDULER_SINGLE_INSTANCE_LOCK", "true").lower() == "true"
+    SCHEDULER_LEASE_TTL_SECONDS: int = max(10, int(os.getenv("SCHEDULER_LEASE_TTL_SECONDS", "60")))
     DEFAULT_JOB_TIMEOUT_SECONDS: int = int(os.getenv("DEFAULT_JOB_TIMEOUT_SECONDS", "3600"))
     # Browser security headers (CSP, nosniff, no framing, referrer policy; HSTS on https).
     # Turn off only if a reverse proxy in front already sets them.

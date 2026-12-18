@@ -209,8 +209,10 @@ async def test_shutdown_stops_jobs():
     await engine.stop()
     took = time.monotonic() - t0
     runs = runs_of(job_id)
-    check("shutdown: the running script is stopped and recorded as cancelled", runs and runs[0][0] == "cancelled" and took < 15, f"{runs} {took:.1f}s")
-    check("shutdown: the reason is recorded", "server shutdown" in runs[0][3], runs[0][3])
+    # A run the server itself stopped is an interrupted failure (so alerts and retries apply at the next start),
+    # not a cancellation: nobody asked for it to be cancelled.
+    check("shutdown: the running script is stopped and recorded as an interrupted failure", runs and runs[0][0] == "failed" and took < 15, f"{runs} {took:.1f}s")
+    check("shutdown: the reason is recorded", "Interrupted" in runs[0][3], runs[0][3])
     await asyncio.sleep(9)
     check("shutdown: the script's process really died", not marker.exists())
 

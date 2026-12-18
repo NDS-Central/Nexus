@@ -996,7 +996,7 @@
                         <div class="font-bold text-blue-300 flex items-center"><i aria-hidden="true" class="fa-brands fa-google mr-2"></i> Google Cloud Platform (Cloud Run / GCE + Cloud SQL)</div>
                         <p class="text-slate-400">Prerequisites: Billing project, <code>gcloud</code> CLI, Cloud Run/SQL/Artifact Registry APIs enabled.</p>
                         <pre tabindex="0" role="region" aria-label="Code example 2" class="bg-black/80 p-2.5 rounded font-mono text-[11px] text-emerald-400 overflow-x-auto">gcloud builds submit --tag REGION-docker.pkg.dev/PROJ/repo/nexus:latest -f gcp/Dockerfile .
-gcloud run deploy nexus-orchestrator --image ... --min-instances 1 --add-cloudsql-instances CONN</pre>
+gcloud run deploy nexus-orchestrator --image ... --min-instances 1 --max-instances 1 --no-cpu-throttling --add-cloudsql-instances CONN</pre>
                     </div>
                     <div class="bg-slate-900/80 border border-amber-500/40 rounded-xl p-4 space-y-2">
                         <div class="font-bold text-amber-300 flex items-center"><i aria-hidden="true" class="fa-brands fa-aws mr-2"></i> Amazon Web Services (ECS Fargate / EC2 + RDS PostgreSQL)</div>
