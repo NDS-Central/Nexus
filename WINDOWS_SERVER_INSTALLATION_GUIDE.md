@@ -186,8 +186,8 @@ python -m venv .venv
    ENCRYPTION_MASTER_KEY=<PASTE_GENERATED_FERNET_KEY>
    AUTH_REQUIRED=true
    AUTH_SECRET_KEY=<PASTE_GENERATED_AUTH_SECRET>
-   # Leave blank to have a random admin password generated on first start (printed once to the console and
-   # saved to .initial_admin_password.txt). No operator/viewer accounts are seeded; create them in Users.
+   # Leave blank to have a random admin password generated on first start (saved to
+   # .initial_admin_password.txt in the install folder; it is not written to the service log). No operator/viewer accounts are seeded; create them in Users.
    DEFAULT_ADMIN_PASSWORD=<SET_INITIAL_ADMIN_PASSWORD>
    # Only if this server runs jobs for a primary scheduler (or dispatches to agents). The agent endpoint is
    # DISABLED unless AGENT_MODE_ENABLED=true and the secret is >=16 chars (use secrets.token_urlsafe(32)):
@@ -286,7 +286,7 @@ Expected response:
 ```json
 {"status": "ok", "app": "NexusOrchestrator", "version": "2.4.0"}
 ```
-Then open **`http://<SERVER_HOSTNAME>:8080`**, sign in with `admin` (the password you set in `DEFAULT_ADMIN_PASSWORD`, or the random one printed on first start and saved to `.initial_admin_password.txt`; delete that file afterwards), create your other users under **Vault & Access Control**, and generate a `credential_rotator` API key if connecting external AD password rotation.
+Then open **`http://<SERVER_HOSTNAME>:8080`**, sign in with `admin` (the password you set in `DEFAULT_ADMIN_PASSWORD`, or the random one saved to `.initial_admin_password.txt` in the install folder on first start; delete that file afterwards), create your other users under **Vault & Access Control**, and generate a `credential_rotator` API key if connecting external AD password rotation.
 
 ### Backup Checklist
 1. **Encryption Master Key:** Store `ENCRYPTION_MASTER_KEY` (from `.env` or `.master.key`) in your enterprise secret vault — without it, encrypted credentials in the DB cannot be decrypted during disaster recovery.

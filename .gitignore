@@ -53,3 +53,6 @@ Desktop.ini
 .coverage
 htmlcov/
 .initial_admin_password.txt
+
+# UI stylesheet build tooling (npm ci)
+node_modules/

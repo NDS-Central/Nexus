@@ -10,7 +10,8 @@ from app.notifications import (
     resolve_alert_recipients, resolve_sms_recipients,
     send_test_alert_email_for_job, send_test_alert_sms_for_job
 )
-from app.schemas import JobCreate, JobUpdate, JobResponse, JobRunResponse, TriggerJobRequest, validate_schedule
+from app.schemas import JobCreate, JobUpdate, JobResponse, JobRunResponse, ScriptSyntaxCheckRequest, TriggerJobRequest, validate_schedule
+from app.script_check import check_script_syntax
 from app.scheduler import scheduler_engine, calculate_job_next_run, resolve_job_log_retention
 from app.security import Principal, require_permission, log_audit_event
 
@@ -390,6 +391,16 @@ def delete_job(
         request.client.host if request.client else None
     )
     return None
+
+
+@router.post("/check-syntax")
+def check_syntax(
+    body: ScriptSyntaxCheckRequest,
+    principal: Principal = Depends(require_permission("manage_jobs")),
+):
+    """Parses an inline script and reports syntax errors. The script is never executed.
+    (A plain `def`, so the parser subprocess runs in a worker thread, not on the event loop.)"""
+    return check_script_syntax(body.script_type, body.script_content)
 
 
 @router.post("/{job_id}/run")

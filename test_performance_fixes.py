@@ -229,8 +229,23 @@ def test_security_headers():
     page = client.get("/")
     csp = page.headers.get("content-security-policy", "")
     check("page has a content security policy", "default-src 'self'" in csp and "frame-ancestors 'none'" in csp and "object-src 'none'" in csp, csp)
-    check("policy allows only the two pinned CDNs", "https://cdn.tailwindcss.com" in csp and "https://cdnjs.cloudflare.com" in csp
-          and csp.count("https://") == 3, csp)
+    check("no outside host may serve scripts", "script-src 'self' 'unsafe-inline';" in csp, csp)
+    check("only outside host is the Font Awesome CDN (styles and fonts)", "https://cdnjs.cloudflare.com" in csp
+          and csp.count("https://") == 2 and "tailwindcss.com" not in csp, csp)
+    check("page loads no script from another site", '<script src="http' not in page.text and "cdn.tailwindcss.com" not in page.text)
+    check("page uses the local Tailwind stylesheet, after style.css",
+          0 < page.text.find("/static/style.css") < page.text.find("/static/tailwind.css"))
+    css = client.get("/static/tailwind.css")
+    check("local Tailwind stylesheet is served", css.status_code == 200 and "text/css" in css.headers.get("content-type", "")
+          and css.text.startswith("/* tailwindcss 3.4.17 |"), css.text[:80])
+    check("stylesheet has classes used only from JavaScript", ".border-rose-700" in css.text and ".bg-emerald-950\\/40" in css.text)
+    import hashlib
+    static = Path(__file__).resolve().parent / "app" / "static"
+    digest = hashlib.sha256()
+    for name in ("index.html", "app.js"):  # same files, same order as tailwind.config.js "content"
+        digest.update(static.joinpath(name).read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8"))
+    check("Tailwind stylesheet is up to date with index.html and app.js (if not: npm ci, then npm run build:css)",
+          f"sources {digest.hexdigest()} */" in css.text.split("\n", 1)[0], css.text.split("\n", 1)[0])
     check("nosniff header", page.headers.get("x-content-type-options") == "nosniff")
     check("framing denied", page.headers.get("x-frame-options") == "DENY")
     check("referrer policy", page.headers.get("referrer-policy") == "same-origin")

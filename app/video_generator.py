@@ -82,11 +82,12 @@ SCENES: List[Dict[str, Any]] = [
             "Chapter One: Multi-Language Disk Scripts and Self-Service FTP Polling. "
             "Nexus Orchestrator executes PowerShell, Windows Batch, Python, Bash, Perl, and POSIX Shell scripts directly from disk or network shares, "
             "storing zero code inside the database. "
-            "Built-in PowerShell and WinSCP integration polls remote FTP and SFTP sites internally using AES 256 GCM Vault credentials."
+            "Built-in PowerShell and WinSCP integration polls remote FTP and SFTP sites internally using AES 256 GCM Vault credentials. "
+            "For scripts typed straight into a job, the Check Syntax button finds typing mistakes before the job is saved, without running anything."
         ),
         "bullets": [
             "Keep .ps1, .bat, .py, .sh, and .pl scripts on local disk or UNC network shares",
-            "Auto-detects PowerShell, Python, Git/MSYS2 Bash (with CRLF fix) & Perl runtimes",
+            "Check Syntax catches typos in inline scripts before a job is saved or run",
             "Self-service WinSCP FTP/FTPS/SFTP polling without external MFT team bottlenecks",
             "Vault secrets inject into process memory and auto-redact from console logs",
         ],
@@ -100,6 +101,7 @@ SCENES: List[Dict[str, Any]] = [
             ("plain",  "----------------------------------------------------------"),
             ("ok",     "[STDOUT] Connected via WinSCP SFTP to sftp.partner.com:22"),
             ("ok",     "[STDOUT] Downloaded 3 partner files -> Exit Code 0"),
+            ("ok",     "✓ Check Syntax: No syntax errors found (nothing was run)"),
         ],
     },
     {

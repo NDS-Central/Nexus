@@ -90,12 +90,13 @@ if settings.CORS_ALLOWED_ORIGINS:
         allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Require-Auth"],
     )
 
-# The UI uses inline event handlers and the Tailwind browser build, so scripts and styles
-# must allow 'unsafe-inline'. The policy still stops the page loading code from, or sending
-# data to, any host other than this server and the two pinned CDNs, and forbids framing.
+# The UI uses inline event handlers and inline style attributes, so scripts and styles must
+# allow 'unsafe-inline'. The policy still stops the page loading scripts from any other host
+# (the only outside resource is the integrity-pinned Font Awesome stylesheet and its fonts),
+# stops it sending data anywhere but this server, and forbids framing.
 _CONTENT_SECURITY_POLICY = "; ".join([
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com",
+    "script-src 'self' 'unsafe-inline'",
     "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com",
     "font-src 'self' data: https://cdnjs.cloudflare.com",
     "img-src 'self' data: blob:",
