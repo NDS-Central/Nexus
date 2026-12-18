@@ -1,8 +1,22 @@
-version: '3.8'
+# ==============================================================================
+# NexusOrchestrator + PostgreSQL on one Docker host (local evaluation, or a small
+# single-server install).
+#
+# Before the first start, create gcp/.env from gcp/.env.example and fill in the
+# four values (the example file shows how to generate them). Compose refuses to
+# start while any of them is missing.
+#
+#   cd gcp
+#   cp .env.example .env        # then edit .env
+#   docker compose up -d --build
+#
+# Sign in at http://localhost:8080 as "admin" with NEXUS_ADMIN_PASSWORD.
+# Run exactly one scheduler container: a second one would run every job twice.
+# ==============================================================================
 
 services:
   # ============================================================================
-  # PostgreSQL Database Service
+  # PostgreSQL Database Service (reachable only from the scheduler container)
   # ============================================================================
   postgres:
     image: postgres:16-alpine
@@ -10,10 +24,10 @@ services:
     restart: always
     environment:
       POSTGRES_USER: scheduler_user
-      POSTGRES_PASSWORD: scheduler_password_change_me
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in gcp/.env (see gcp/.env.example)}
       POSTGRES_DB: scheduler_db
-    ports:
-      - "5432:5432"
+    # No "ports:" on purpose: the database is not published on the host. To inspect it:
+    #   docker compose exec postgres psql -U scheduler_user scheduler_db
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -35,13 +49,25 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      - DATABASE_URL=postgresql+psycopg2://scheduler_user:scheduler_password_change_me@postgres:5432/scheduler_db
-      - APP_NAME=Cloud Job Scheduler
-      - APP_ENV=production
-      - PORT=8080
-      - SCHEDULER_CHECK_INTERVAL_SECONDS=5
+      APP_NAME: Cloud Job Scheduler
+      APP_ENV: production
+      AUTH_REQUIRED: "true"
+      PORT: "8080"
+      SCHEDULER_CHECK_INTERVAL_SECONDS: "5"
+      # POSTGRES_PASSWORD goes into a URL, so use letters and digits only (the example generates hex).
+      DATABASE_URL: postgresql+psycopg2://scheduler_user:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in gcp/.env}@postgres:5432/scheduler_db
+      # Encrypts every stored credential. It must stay the same for the life of the database:
+      # if it changes or is lost, stored credentials cannot be read. Keep a copy somewhere safe.
+      ENCRYPTION_MASTER_KEY: ${NEXUS_MASTER_KEY:?Set NEXUS_MASTER_KEY in gcp/.env (see gcp/.env.example)}
+      # Signs session tokens. Without a fixed value everyone is signed out whenever the container is recreated.
+      AUTH_SECRET_KEY: ${NEXUS_AUTH_KEY:?Set NEXUS_AUTH_KEY in gcp/.env (see gcp/.env.example)}
+      # Password of the first "admin" account. Used only while the database has no users.
+      DEFAULT_ADMIN_PASSWORD: ${NEXUS_ADMIN_PASSWORD:?Set NEXUS_ADMIN_PASSWORD in gcp/.env (10+ characters)}
     ports:
-      - "8080:8080"
+      # Published on this machine only by default, because the console is plain HTTP and can run
+      # scripts. To reach it from other machines set NEXUS_BIND=0.0.0.0 in gcp/.env, and put HTTPS
+      # (a reverse proxy) in front of it first.
+      - "${NEXUS_BIND:-127.0.0.1}:8080:8080"
     volumes:
       - ../scripts:/app/scripts
 

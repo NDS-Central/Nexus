@@ -139,8 +139,13 @@ To run both PostgreSQL and the Job Scheduler locally in Docker before cloud depl
 
 ```bash
 cd gcp
-docker-compose up -d
+cp .env.example .env      # then fill in the four values; the file shows how to generate them
+docker compose up -d --build
 ```
 
-- Open `http://localhost:8080` to access the Dashboard.
-- PostgreSQL database is automatically created, initialized, and persisted on port `5432`.
+- Compose refuses to start until `gcp/.env` holds a database password, the vault master key, the session signing key and the first admin password. `gcp/.env` is ignored by git.
+- Open `http://localhost:8080` and sign in as `admin` with the `NEXUS_ADMIN_PASSWORD` you set.
+- The console is published on this machine only (`127.0.0.1`). Set `NEXUS_BIND=0.0.0.0` in `gcp/.env` to allow other machines, after putting HTTPS in front of it.
+- PostgreSQL is created and persisted in the `pgdata` volume. It is not published on the host; use `docker compose exec postgres psql -U scheduler_user scheduler_db` to inspect it.
+- Keep a copy of `NEXUS_MASTER_KEY`: stored credentials cannot be read without it.
+- Run one `scheduler` container only.
