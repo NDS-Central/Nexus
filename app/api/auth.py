@@ -1,7 +1,7 @@
 import json
 import logging
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Optional
 from urllib.parse import urlencode
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
@@ -14,15 +14,16 @@ from app import audit
 from app.config import settings
 from app.database import get_db
 from app.executor import run_script
-from app.models import User, ApiKey, AuditLog, SystemState, DirectoryRoleMapping
+from app.models import User, ApiKey, AuditLog, SystemState, DirectoryRoleMapping, utcnow
 from app.schemas import (
     LoginRequest, LoginResponse, UserCreate, UserUpdate, UserResponse,
     DirectoryRoleMappingCreate, DirectoryRoleMappingResponse,
     ApiKeyCreate, ApiKeyCreatedResponse, ApiKeyResponse, AuditLogResponse,
-    RemoteAgentExecuteRequest
+    RemoteAgentExecuteRequest, PasswordChangeRequest
 )
 from app.security import (
-    Principal, ROLE_PERMISSIONS, get_current_principal, require_permission,
+    Principal, ROLE_PERMISSIONS, get_current_principal, require_permission, require_global_permission,
+    validate_new_password, create_ws_ticket, _as_utc,
     hash_password, password_needs_rehash, verify_password, create_access_token, generate_api_key,
     is_auth_enforced, log_audit_event, vault_crypto, wrap_env_master_key_with_dpapi,
     authenticate_active_directory, resolve_directory_role_and_scope, IS_WINDOWS, login_throttle
@@ -102,7 +103,12 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
 
     wait = login_throttle.retry_after(client_ip, uname_raw)
     if wait:
-        log_audit_event(db, None, "LOGIN_THROTTLED", "user", uname_raw, f"Too many failed sign-ins; locked for {wait}s", client_ip)
+        if login_throttle.first_report(client_ip, uname_raw):
+            log_audit_event(
+                db, None, "LOGIN_THROTTLED", "user", uname_raw,
+                f"Too many failed sign-ins; locked for {wait}s (further attempts during this lockout are not listed)",
+                client_ip,
+            )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Too many failed sign-in attempts. Try again in {wait} seconds.",
@@ -172,7 +178,7 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
             db.commit()
             db.refresh(user)
 
-        token = create_access_token(user.id, user.username, user.role)
+        token = create_access_token(user.id, user.username, user.role, token_version=user.token_version)
         perms = sorted(list(ROLE_PERMISSIONS.get(user.role, set())))
         scope_list = user.get_allowed_customer_ids_list()
         log_audit_event(
@@ -211,7 +217,7 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
         user.password_hash = hash_password(req.password)
         db.commit()
 
-    token = create_access_token(user.id, user.username, user.role)
+    token = create_access_token(user.id, user.username, user.role, token_version=user.token_version)
     perms = sorted(list(ROLE_PERMISSIONS.get(user.role, set())))
     scope_list = user.get_allowed_customer_ids_list()
 
@@ -232,7 +238,79 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
         auth_provider=user.auth_provider or "local",
         allowed_customer_ids=scope_list,
         permissions=perms,
+        must_change_password=bool(user.must_change_password),
     )
+
+
+def _end_sessions(user: User) -> None:
+    """Every session token already issued to this account stops working."""
+    user.token_version = int(user.token_version or 0) + 1
+
+
+@router.post("/logout", status_code=204)
+def logout(
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    """Signs the account out on the server: the session token (and any other session of the same account)
+    stops working at once, instead of staying usable until it expires."""
+    if principal.auth_method == "bearer" and principal.id is not None:
+        user = db.query(User).filter(User.id == principal.id).first()
+        if user:
+            _end_sessions(user)
+            log_audit_event(db, principal, "LOGOUT", "user", user.username, "Signed out; sessions ended", commit=False)
+            db.commit()
+    return None
+
+
+@router.post("/change-password")
+def change_own_password(
+    body: PasswordChangeRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    """Lets a signed-in local account choose a new password. Other sessions of the account end; this one
+    continues with the new token that is returned."""
+    user = db.query(User).filter(User.id == principal.id).first() if principal.auth_method == "bearer" else None
+    if not user or (user.auth_provider or "local") != "local":
+        raise HTTPException(
+            status_code=400,
+            detail="Only a signed-in local account has a password here. Directory accounts change theirs in the directory.",
+        )
+    if not verify_password(body.current_password, user.password_hash):
+        log_audit_event(db, principal, "PASSWORD_CHANGE_FAILED", "user", user.username, "Current password was wrong")
+        raise HTTPException(status_code=403, detail="The current password is not correct.")
+    if body.new_password == body.current_password:
+        raise HTTPException(status_code=400, detail="The new password must differ from the current one.")
+    try:
+        validate_new_password(body.new_password, user.username)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    user.password_hash = hash_password(body.new_password)
+    user.must_change_password = False
+    user.password_changed_at = utcnow()
+    _end_sessions(user)
+    log_audit_event(db, principal, "PASSWORD_CHANGED", "user", user.username, "Changed own password", commit=False)
+    db.commit()
+    db.refresh(user)
+    return {
+        "access_token": create_access_token(user.id, user.username, user.role, token_version=user.token_version),
+        "token_type": "bearer",
+    }
+
+
+@router.post("/ws-ticket")
+def issue_ws_ticket(
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    """A one-time, 30-second ticket the page uses to open a live-output stream, so the session token never
+    appears in an address."""
+    user = db.query(User).filter(User.id == principal.id).first() if principal.auth_method == "bearer" else None
+    if not user:
+        raise HTTPException(status_code=400, detail="Tickets are for signed-in sessions. API clients send the X-API-Key header.")
+    return {"ticket": create_ws_ticket(user.id, user.username, user.token_version)}
 
 
 @router.get("/me")
@@ -241,7 +319,13 @@ def get_me(
     db: Session = Depends(get_db),
 ):
     perms = sorted(list(ROLE_PERMISSIONS.get(principal.role, set())))
+    me = db.query(User).filter(User.id == principal.id).first() if principal.auth_method == "bearer" else None
     return {
+        "must_change_password": bool(me and me.must_change_password),
+        "password_min_length": settings.PASSWORD_MIN_LENGTH,
+        "api_key_default_days": settings.API_KEY_DEFAULT_DAYS,
+        "api_key_max_days": settings.API_KEY_MAX_DAYS,
+        "api_key_allow_admin_role": settings.API_KEY_ALLOW_ADMIN_ROLE,
         "username": principal.username,
         "role": principal.role,
         "auth_method": principal.auth_method,
@@ -262,7 +346,7 @@ def get_me(
 @router.post("/dpapi-wrap-key")
 def protect_env_key_with_dpapi(
     request: Request,
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     """Wraps a plaintext ENCRYPTION_MASTER_KEY in .env on Windows Server using Machine-Bound Windows DPAPI."""
@@ -283,7 +367,7 @@ def protect_env_key_with_dpapi(
 def set_strict_auth_mode(
     enabled: bool = Body(..., embed=True),
     request: Request = None,
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     row = db.query(SystemState).filter(SystemState.key == "strict_auth_mode").first()
@@ -302,9 +386,30 @@ def set_strict_auth_mode(
     return {"strict_auth_mode": is_auth_enforced(db)}
 
 
+def _is_full_admin(u: User) -> bool:
+    """An active administrator who is not limited to particular Client Folders."""
+    return bool(u.is_active) and u.role == "admin" and not (u.allowed_customer_ids or "").strip()
+
+
+def _refuse_if_last_admin(db: Session, u: User, what: str) -> None:
+    """Someone must always be able to manage users: the last active, unrestricted administrator cannot be
+    removed, disabled, demoted or limited to some Client Folders."""
+    others = [
+        x for x in db.query(User).filter(User.role == "admin", User.is_active == True, User.id != u.id).all()
+        if _is_full_admin(x)
+    ]
+    if not others:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{u.username}' is the last active administrator with access to everything, so it cannot be "
+                   f"{what}. Make another account a full administrator first.",
+        )
+
+
 @router.get("/users", response_model=List[UserResponse])
 def list_users(
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     users = db.query(User).order_by(User.id.asc()).all()
@@ -315,7 +420,7 @@ def list_users(
 def create_user(
     u_in: UserCreate,
     request: Request,
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     uname = u_in.username.strip()
@@ -324,8 +429,10 @@ def create_user(
 
     provider = (u_in.auth_provider or "local").lower().strip()
     if provider == "local":
-        if not u_in.password or len(u_in.password) < 6:
-            raise HTTPException(status_code=400, detail="Local users require a password of at least 6 characters.")
+        try:
+            validate_new_password(u_in.password, uname)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Local users need a password. {exc}")
         pw_hash = hash_password(u_in.password)
     else:
         pw_hash = f"external_{provider}${secrets.token_hex(16)}"
@@ -338,6 +445,9 @@ def create_user(
         auth_provider=provider,
         allowed_customer_ids=u_in.allowed_customer_ids,
         is_active=u_in.is_active,
+        # The administrator knows this first password, so the person replaces it at first sign-in.
+        must_change_password=(provider == "local" and u_in.must_change_password is not False),
+        password_changed_at=utcnow() if provider == "local" else None,
     )
     db.add(u)
     db.commit()
@@ -355,7 +465,7 @@ def create_user(
 def update_user(
     user_id: int,
     u_in: UserUpdate,
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     u = db.query(User).filter(User.id == user_id).first()
@@ -363,12 +473,30 @@ def update_user(
         raise HTTPException(status_code=404, detail="User not found.")
 
     updates = u_in.model_dump(exclude_unset=True)
+    for required in ("role", "auth_provider", "is_active"):
+        if required in updates and updates[required] is None:
+            updates.pop(required)
+    force_change = updates.pop("must_change_password", None)
+    was_full_admin = _is_full_admin(u)
+    before = {"role": u.role, "is_active": u.is_active, "allowed_customer_ids": u.allowed_customer_ids,
+              "auth_provider": u.auth_provider}
+    password_reset = False
     if "password" in updates:
         pw = updates.pop("password")
         if pw:
+            if (updates.get("auth_provider") or u.auth_provider or "local") != "local":
+                raise HTTPException(status_code=400, detail="Only local accounts have a password here.")
+            try:
+                validate_new_password(pw, u.username)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
             u.password_hash = hash_password(pw)
-    if "role" in updates and updates["role"]:
-        updates["role"] = updates["role"].lower().strip()
+            u.password_changed_at = utcnow()
+            # Someone else now knows this password, so the account holder must replace it.
+            u.must_change_password = principal.id != u.id or principal.auth_method != "bearer"
+            password_reset = True
+    if force_change is not None and (u.auth_provider or "local") == "local":
+        u.must_change_password = bool(force_change)
 
     # Re-enabling a directory account that was disabled is an administrator's explicit decision to keep it, so
     # it stops being tied to a mapping until a mapping matches it again at sign-in.
@@ -377,29 +505,39 @@ def update_user(
         setattr(u, k, v)
     if kept_by_admin:
         u.directory_provisioned = False
-    db.commit()
-    db.refresh(u)
+    if was_full_admin and not _is_full_admin(u):
+        _refuse_if_last_admin(db, u, "changed in this way")
+    after = {"role": u.role, "is_active": u.is_active, "allowed_customer_ids": u.allowed_customer_ids,
+             "auth_provider": u.auth_provider}
+    # A changed password, role, folder restriction or status takes effect now, not when old sessions expire.
+    if password_reset or after != before:
+        _end_sessions(u)
 
     log_audit_event(
         db, principal, "USER_UPDATED", "user", u.username,
         f"Role={u.role}, Active={u.is_active}"
+        + (" (password reset; must be changed at next sign-in)" if password_reset else "")
         + (" (re-enabled by an administrator; no longer tied to a directory mapping)" if kept_by_admin else ""),
-        None,
+        None, commit=False, before=before, after=after,
     )
+    db.commit()
+    db.refresh(u)
     return UserResponse.model_validate(u)
 
 
 @router.delete("/users/{user_id}", status_code=204)
 def delete_user(
     user_id: int,
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     u = db.query(User).filter(User.id == user_id).first()
     if not u:
         raise HTTPException(status_code=404, detail="User not found.")
-    if u.username == "admin":
-        raise HTTPException(status_code=400, detail="Primary admin account cannot be deleted.")
+    if principal.auth_method == "bearer" and principal.id == u.id:
+        raise HTTPException(status_code=400, detail="You cannot delete the account you are signed in with.")
+    if _is_full_admin(u):
+        _refuse_if_last_admin(db, u, "deleted")
     uname = u.username
     db.delete(u)
     db.commit()
@@ -409,7 +547,7 @@ def delete_user(
 
 @router.get("/api-keys", response_model=List[ApiKeyResponse])
 def list_api_keys(
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     keys = db.query(ApiKey).order_by(ApiKey.id.desc()).all()
@@ -419,26 +557,42 @@ def list_api_keys(
 @router.post("/api-keys", response_model=ApiKeyCreatedResponse, status_code=201)
 def create_api_key_endpoint(
     k_in: ApiKeyCreate,
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
-    if db.query(ApiKey).filter(ApiKey.name == k_in.name.strip()).first():
-        raise HTTPException(status_code=400, detail=f"API Key name '{k_in.name}' already exists.")
+    existing = db.query(ApiKey).filter(ApiKey.name == k_in.name.strip()).first()
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"API Key name '{k_in.name}' already exists"
+                   + (" (as a revoked key, kept for the record). Choose another name." if not existing.is_active else "."),
+        )
+    _check_api_key_role(k_in.role)
 
     raw_key, prefix, k_hash = generate_api_key()
     rec = ApiKey(
         name=k_in.name.strip(),
         key_prefix=prefix,
         key_hash=k_hash,
-        role=k_in.role.lower().strip(),
+        role=k_in.role,
         allowed_customer_ids=k_in.allowed_customer_ids,
         is_active=True,
+        expires_at=_api_key_expiry(k_in.expires_in_days),
+        created_by=principal.username,
     )
     db.add(rec)
+    log_audit_event(
+        db, principal, "API_KEY_CREATED", "api_key", rec.name,
+        f"Role='{rec.role}', scope={rec.allowed_customer_ids or 'ALL'}, "
+        f"expires={rec.expires_at.isoformat() if rec.expires_at else 'never'}",
+        None, commit=False,
+    )
     db.commit()
     db.refresh(rec)
+    return _created_key_response(rec, raw_key)
 
-    log_audit_event(db, principal, "API_KEY_CREATED", "api_key", rec.name, f"Role='{rec.role}'", None)
+
+def _created_key_response(rec: ApiKey, raw_key: str) -> ApiKeyCreatedResponse:
     return ApiKeyCreatedResponse(
         id=rec.id,
         name=rec.name,
@@ -447,22 +601,79 @@ def create_api_key_endpoint(
         role=rec.role,
         allowed_customer_ids=rec.allowed_customer_ids,
         created_at=rec.created_at,
+        expires_at=rec.expires_at,
     )
+
+
+def _check_api_key_role(role: str) -> None:
+    if role == "admin" and not settings.API_KEY_ALLOW_ADMIN_ROLE:
+        raise HTTPException(
+            status_code=400,
+            detail="API keys cannot carry the admin role: a key is a long-lived secret held by a program. Give it "
+                   "the narrowest role that does the job, or set API_KEY_ALLOW_ADMIN_ROLE=true in .env to allow it.",
+        )
+
+
+def _api_key_expiry(days: Optional[int]) -> Optional[datetime]:
+    """When a new or rotated key stops working. None (never) is possible only when API_KEY_MAX_DAYS=0."""
+    limit = settings.API_KEY_MAX_DAYS
+    if days is None:
+        days = settings.API_KEY_DEFAULT_DAYS if not limit else min(settings.API_KEY_DEFAULT_DAYS, limit)
+    if days == 0:
+        if limit:
+            raise HTTPException(
+                status_code=400,
+                detail=f"API keys must expire (at most {limit} days). Set API_KEY_MAX_DAYS=0 in .env to allow keys that never expire.",
+            )
+        return None
+    if limit and days > limit:
+        raise HTTPException(status_code=400, detail=f"API keys can last at most {limit} days (API_KEY_MAX_DAYS).")
+    return utcnow() + timedelta(days=days)
+
+
+@router.post("/api-keys/{key_id}/rotate", response_model=ApiKeyCreatedResponse)
+def rotate_api_key(
+    key_id: int,
+    expires_in_days: Optional[int] = Body(None, embed=True, ge=0, le=3650),
+    principal: Principal = Depends(require_global_permission("manage_users")),
+    db: Session = Depends(get_db),
+):
+    """Replaces a key's secret and restarts its lifetime. The old secret stops working at once; the name, role
+    and Client Folder restriction stay, so whatever uses the key only needs the new value."""
+    rec = db.query(ApiKey).filter(ApiKey.id == key_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="API Key not found.")
+    if not rec.is_active:
+        raise HTTPException(status_code=400, detail="A revoked API key cannot be rotated. Create a new key.")
+    _check_api_key_role(rec.role)
+    raw_key, prefix, k_hash = generate_api_key()
+    rec.key_prefix, rec.key_hash = prefix, k_hash
+    rec.expires_at = _api_key_expiry(expires_in_days)
+    log_audit_event(
+        db, principal, "API_KEY_ROTATED", "api_key", rec.name,
+        f"New secret issued; expires={rec.expires_at.isoformat() if rec.expires_at else 'never'}", None, commit=False,
+    )
+    db.commit()
+    db.refresh(rec)
+    return _created_key_response(rec, raw_key)
 
 
 @router.delete("/api-keys/{key_id}", status_code=204)
 def revoke_api_key(
     key_id: int,
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     rec = db.query(ApiKey).filter(ApiKey.id == key_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="API Key not found.")
-    k_name = rec.name
-    db.delete(rec)
-    db.commit()
-    log_audit_event(db, principal, "API_KEY_REVOKED", "api_key", k_name, None, None)
+    if rec.is_active:
+        # Kept, not deleted: the record of who held the key and when it ended stays with the audit trail.
+        rec.is_active = False
+        rec.revoked_at = utcnow()
+        rec.revoked_by = principal.username
+        log_audit_event(db, principal, "API_KEY_REVOKED", "api_key", rec.name, f"Role='{rec.role}'", None, commit=False)
+        db.commit()
     return None
 
 
@@ -479,7 +690,7 @@ def get_sso_config():
 
 @router.get("/sso/mappings", response_model=List[DirectoryRoleMappingResponse])
 def list_sso_mappings(
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     rows = db.query(DirectoryRoleMapping).order_by(DirectoryRoleMapping.id.asc()).all()
@@ -490,7 +701,7 @@ def list_sso_mappings(
 def create_sso_mapping(
     m_in: DirectoryRoleMappingCreate,
     request: Request,
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     rec = DirectoryRoleMapping(
@@ -517,7 +728,7 @@ def create_sso_mapping(
 @router.delete("/sso/mappings/{mapping_id}", status_code=204)
 def delete_sso_mapping(
     mapping_id: int,
-    principal: Principal = Depends(require_permission("manage_users")),
+    principal: Principal = Depends(require_global_permission("manage_users")),
     db: Session = Depends(get_db),
 ):
     rec = db.query(DirectoryRoleMapping).filter(DirectoryRoleMapping.id == mapping_id).first()
@@ -629,7 +840,7 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
         db.commit()
 
     assert user is not None
-    session_tok = create_access_token(user.id, user.username, user.role)
+    session_tok = create_access_token(user.id, user.username, user.role, token_version=user.token_version)
     oidc_scope = user.get_allowed_customer_ids_list()
     log_audit_event(
         db,
@@ -665,7 +876,7 @@ def list_audit_logs(
     from_ts: Optional[datetime] = Query(None, alias="from", description="Earliest timestamp (ISO 8601, UTC)"),
     to_ts: Optional[datetime] = Query(None, alias="to", description="Latest timestamp (ISO 8601, UTC)"),
     export: Optional[str] = Query(None, alias="format", description="'csv' downloads every matching row"),
-    principal: Principal = Depends(require_permission("view_audit")),
+    principal: Principal = Depends(require_global_permission("view_audit")),
     db: Session = Depends(get_db),
 ):
     """
@@ -710,7 +921,7 @@ def list_audit_logs(
 
 @router.get("/audit-logs/verify")
 def verify_audit_logs(
-    principal: Principal = Depends(require_permission("view_audit")),
+    principal: Principal = Depends(require_global_permission("view_audit")),
 ):
     """Recomputes the audit trail's hash chain and reports whether any row was edited or removed."""
     result = audit.verify_audit_chain()
@@ -725,7 +936,7 @@ def verify_audit_logs(
 
 
 @router.get("/isolation-report")
-def get_isolation_report(principal: Principal = Depends(require_permission("manage_users"))):
+def get_isolation_report(principal: Principal = Depends(require_global_permission("manage_users"))):
     """How well jobs are kept away from the server's own account and files on this host, with what to fix.
     (A plain `def`: the folder-permission checks run commands, so this stays off the event loop.)"""
     from app.isolation import isolation_report

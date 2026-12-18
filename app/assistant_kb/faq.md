@@ -155,6 +155,22 @@ A job is code written by whoever may edit jobs. If it runs under the scheduler's
 
 All four settings are off by default so that an upgrade changes nothing until you choose to. **Limits:** running a job as another account exists only on Windows; on Linux or in a container, local jobs share the server's account, so run them on a separate worker (remote agent, SSH or WinRM). A job can always use the credentials attached to it, so attach only what it needs.
 
+## [security] How do passwords, sign-out, sessions and API keys behave?
+
+**Passwords (local accounts):** at least 12 characters (`PASSWORD_MIN_LENGTH`), the same rule when an account is created, reset or changed. When an administrator sets or resets a password, the person must choose their own at the next sign-in; until then nothing else works. Anyone signed in with a local account can change their password from the user button in the top bar (**Change my password**). Directory (AD / OIDC) accounts change theirs in the directory.
+
+
+**Sessions:** a sign-in lasts 12 hours (`SESSION_LIFETIME_HOURS`). **Sign Out** ends the session on the server, not just in the browser, and ends that account's sessions in other browsers too. Changing an account's password, role, Client Folder restriction or active status also ends its sessions at once.
+
+
+**The last administrator:** the last active administrator who can see every Client Folder cannot be deleted, disabled, demoted or restricted, so the console can always be managed. The built-in `admin` account can be disabled or removed once another full administrator exists.
+
+
+**API keys:** a new key expires after 90 days unless you enter another number of days (at most 365; `API_KEY_DEFAULT_DAYS`, `API_KEY_MAX_DAYS`). **Rotate** gives a key a new secret and a fresh lifetime while keeping its name, role and restriction; the old secret stops working immediately. **Revoke** stops a key for good; it stays in the list, greyed out, as a record, and its name cannot be reused. Keys cannot carry the admin role unless `API_KEY_ALLOW_ADMIN_ROLE=true`. Send a key in the `X-API-Key` header only; keys and session tokens are not accepted in a web address. Keys created before this version keep working and have no expiry until rotated.
+
+
+**Client Folder restrictions:** people limited to particular Client Folders cannot manage users, API keys, directory mappings or read the audit trail, and can only reach the credentials their own folders' jobs use. With directory mappings, the folders come from the rules that grant the person's highest role; a lower role's wider reach does not widen it.
+
 ## [security] Why can I only open the console on the server itself (localhost), and how do I turn on HTTPS?
 
 The console carries passwords, session tokens and revealed vault secrets, so it is offered to other machines **only over HTTPS**. If the server has no certificate and no HTTPS proxy is declared, it listens on `127.0.0.1` only: it still runs every scheduled job and you can open it on the server itself at `http://localhost:8080`, where a red **Connection security** banner explains this. The same message is written to `logs/nexus_server.log` at startup.

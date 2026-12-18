@@ -10,6 +10,7 @@ import platform
 import secrets
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from typing import List, Optional, Set, Tuple
@@ -434,13 +435,40 @@ def hash_api_key(raw_key: str) -> str:
     return hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
 
 
-def create_access_token(user_id: int, username: str, role: str, expires_hours: int = 24) -> str:
+def validate_new_password(password: Optional[str], username: str = "") -> None:
+    """The one password rule for local accounts, used when an account is created and whenever its password is
+    set, reset or changed. Raises ValueError with a message that can be shown to the person."""
+    from app.config import INSECURE_ADMIN_PASSWORDS
+    pw = password or ""
+    if len(pw) < settings.PASSWORD_MIN_LENGTH:
+        raise ValueError(f"The password must be at least {settings.PASSWORD_MIN_LENGTH} characters long.")
+    if len(pw) > 256:
+        raise ValueError("The password must be at most 256 characters long.")
+    if pw.strip().lower() in INSECURE_ADMIN_PASSWORDS or (username and pw.strip().lower() == username.strip().lower()):
+        raise ValueError("Choose a password that is not a well-known default or the same as the username.")
+
+
+def _sign_payload(payload: dict) -> str:
+    payload_b64 = base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).decode("utf-8").rstrip("=")
+    sig = hmac.new(
+        settings.AUTH_SECRET_KEY.encode("utf-8"),
+        payload_b64.encode("utf-8"),
+        hashlib.sha512,
+    ).hexdigest()
+    return f"{payload_b64}.{sig}"
+
+
+def create_access_token(user_id: int, username: str, role: str, expires_hours: Optional[int] = None,
+                        token_version: int = 0) -> str:
+    now = int(time.time())
     payload = {
         "sub": user_id,
         "username": username,
         "role": role,
         "alg": "HS512",
-        "exp": int(time.time()) + (expires_hours * 3600),
+        "ver": int(token_version or 0),
+        "iat": now,
+        "exp": now + ((expires_hours or settings.SESSION_LIFETIME_HOURS) * 3600),
     }
     payload_b64 = base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).decode("utf-8").rstrip("=")
     sig = hmac.new(
@@ -472,6 +500,41 @@ def verify_access_token(token: str) -> Optional[dict]:
         return payload
     except Exception:
         return None
+
+
+# --- Live-output (WebSocket) tickets -------------------------------------------------------------------------
+# A browser cannot send an Authorization header when it opens a WebSocket, and putting the session token in the
+# address would leave it in proxy and server logs. The page instead asks for a ticket: signed, good for one
+# connection and for half a minute, and useless for anything but opening a live-output stream.
+WS_TICKET_SECONDS = 30
+_used_ws_tickets: dict = {}
+_ws_ticket_lock = threading.Lock()
+
+
+def create_ws_ticket(user_id: int, username: str, token_version: int) -> str:
+    return _sign_payload({
+        "sub": user_id,
+        "username": username,
+        "ver": int(token_version or 0),
+        "aud": "ws",
+        "jti": secrets.token_urlsafe(12),
+        "exp": int(time.time()) + WS_TICKET_SECONDS,
+    })
+
+
+def redeem_ws_ticket(ticket: str) -> Optional[dict]:
+    """The ticket's contents if it is genuine, unexpired and has not been used before; otherwise None."""
+    payload = verify_access_token(ticket)
+    if not payload or payload.get("aud") != "ws" or not payload.get("jti"):
+        return None
+    now = time.time()
+    with _ws_ticket_lock:
+        for jti in [j for j, exp in _used_ws_tickets.items() if exp < now]:
+            _used_ws_tickets.pop(jti, None)
+        if payload["jti"] in _used_ws_tickets:
+            return None
+        _used_ws_tickets[payload["jti"]] = payload.get("exp", now) + 5
+    return payload
 
 
 # ==============================================================================
@@ -565,17 +628,32 @@ class Principal:
         return customer_id is not None and customer_id in self.allowed_customer_ids
 
 
-def _parse_scope_set(raw_json: Optional[str]) -> Optional[Set[int]]:
-    if not raw_json:
+def parse_scope(raw_json: Optional[str]) -> Optional[Set[int]]:
+    """
+    Reads a stored Client Folder restriction. Nothing stored (or an empty list) means "all folders"; a list of
+    folder ids means only those. Anything else - text that is not a list, or a list holding something that is
+    not a folder id - raises ValueError, so a damaged value is never read as "all folders".
+    """
+    if raw_json is None or not str(raw_json).strip():
         return None
+    parsed = json.loads(raw_json)
+    if not isinstance(parsed, list):
+        raise ValueError("a Client Folder restriction must be a list of folder ids")
+    ids: Set[int] = set()
+    for item in parsed:
+        if isinstance(item, bool) or not str(item).strip().isdigit():
+            raise ValueError(f"'{item}' is not a Client Folder id")
+        ids.add(int(str(item).strip()))
+    return ids or None
+
+
+def _parse_scope_set(raw_json: Optional[str]) -> Optional[Set[int]]:
+    """As parse_scope, but a damaged value gives access to no folder at all rather than failing the request."""
     try:
-        parsed = json.loads(raw_json)
-        if isinstance(parsed, list):
-            ids = {int(x) for x in parsed if str(x).isdigit()}
-            return ids if ids else None
-    except Exception:
-        pass
-    return None
+        return parse_scope(raw_json)
+    except Exception as exc:
+        logger.warning("Unreadable Client Folder restriction %r treated as 'no folders': %s", raw_json, exc)
+        return set()
 
 
 def authenticate_active_directory(
@@ -724,15 +802,29 @@ def resolve_directory_role_and_scope(
             return settings.AD_AUTO_PROVISION_DEFAULT_ROLE, None
         return None
 
-    best_role = max((r.role for r in matched_rules), key=lambda r: role_rank.get(r, 0))
-    unrestricted = any(not r.get_allowed_customer_ids_list() for r in matched_rules)
-    if unrestricted:
-        return best_role, None
-
-    merged_ids: Set[int] = set()
+    # A rule whose folder restriction cannot be read is ignored rather than read as "all folders".
+    usable: List[Tuple[DirectoryRoleMapping, Optional[Set[int]]]] = []
     for r in matched_rules:
-        merged_ids.update(r.get_allowed_customer_ids_list())
-    return best_role, sorted(merged_ids) if merged_ids else None
+        try:
+            usable.append((r, parse_scope(r.allowed_customer_ids)))
+        except Exception as exc:
+            logger.warning("Directory role mapping %s ('%s') ignored: unreadable Client Folder restriction (%s)",
+                           r.id, r.match_value, exc)
+    if not usable:
+        return None
+
+    # The role and the folders it applies to come from the same rules: only the rules that grant the highest
+    # matching role decide the folders. A lower role's wider reach (for example "viewer on every folder") must
+    # not turn "admin on one folder" into "admin on every folder".
+    best_rank = max(role_rank.get(r.role, 0) for r, _ in usable)
+    top = [(r, scope) for r, scope in usable if role_rank.get(r.role, 0) == best_rank]
+    best_role = top[0][0].role
+    if any(scope is None for _, scope in top):
+        return best_role, None
+    merged_ids: Set[int] = set()
+    for _, scope in top:
+        merged_ids.update(scope or set())
+    return best_role, sorted(merged_ids)
 
 
 def is_auth_enforced(db: Session) -> bool:
@@ -797,6 +889,48 @@ def _cross_origin_block_message(headers) -> str:
     )
 
 
+def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """SQLite hands timestamps back without a time zone; they are stored in UTC."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+# What an account that must first choose a new password may still call.
+_PASSWORD_CHANGE_PATHS = ("/api/auth/me", "/api/auth/change-password", "/api/auth/logout")
+
+
+def _principal_from_session(db: Session, payload: dict, request=None) -> Principal:
+    """Turns a verified session token (or live-output ticket) into the account it belongs to, as it is now."""
+    from app.models import User
+    user = db.query(User).filter(User.id == payload.get("sub"), User.is_active == True).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account disabled or not found.")
+    # The numeric id alone is not enough: a database can hand a deleted account's id to a new one.
+    if payload.get("username") != user.username:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session token.")
+    if int(payload.get("ver") or 0) != int(user.token_version or 0):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This session has ended (signed out, or the account's password or access changed). Sign in again.",
+        )
+    if user.must_change_password:
+        path = getattr(getattr(request, "url", None), "path", "")
+        if path not in _PASSWORD_CHANGE_PATHS:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Password change required: choose a new password before doing anything else.",
+            )
+    return Principal(
+        id=user.id,
+        username=user.username,
+        role=user.role,
+        auth_method="bearer",
+        auth_provider=user.auth_provider or "local",
+        allowed_customer_ids=_parse_scope_set(user.allowed_customer_ids),
+    )
+
+
 def get_current_principal(request: Request, db: Session = Depends(get_db)) -> Principal:
     from app.models import User, ApiKey, utcnow
 
@@ -807,8 +941,10 @@ def get_current_principal(request: Request, db: Session = Depends(get_db)) -> Pr
         key_rec = db.query(ApiKey).filter(ApiKey.key_hash == hashed, ApiKey.is_active == True).first()
         if not key_rec:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked API key.")
-        if key_rec.expires_at and key_rec.expires_at < utcnow():
+        if key_rec.expires_at and _as_utc(key_rec.expires_at) < utcnow():
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="API key has expired.")
+        if key_rec.role not in ROLE_PERMISSIONS:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="API key has an unknown role.")
         key_rec.last_used_at = utcnow()
         db.commit()
         return Principal(
@@ -825,19 +961,10 @@ def get_current_principal(request: Request, db: Session = Depends(get_db)) -> Pr
     if auth_header and auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
         payload = verify_access_token(token)
-        if not payload:
+        # A live-output ticket is not a session: it opens one stream and nothing else.
+        if not payload or payload.get("aud"):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session token.")
-        user = db.query(User).filter(User.id == payload.get("sub"), User.is_active == True).first()
-        if not user:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account disabled or not found.")
-        return Principal(
-            id=user.id,
-            username=user.username,
-            role=user.role,
-            auth_method="bearer",
-            auth_provider=user.auth_provider or "local",
-            allowed_customer_ids=_parse_scope_set(user.allowed_customer_ids),
-        )
+        return _principal_from_session(db, payload, request)
 
     # 3. Check if strict authentication is enforced
     force_header = request.headers.get("X-Require-Auth", "").lower() in ("true", "1", "yes")
@@ -879,16 +1006,24 @@ class _ConnectionCredentials:
 def authenticate_websocket(websocket, db: Session) -> Principal:
     """
     Authenticates a WebSocket handshake. Browsers cannot set headers on WebSocket, so besides the usual
-    Authorization / X-API-Key headers this accepts `?token=<session token>` or `?api_key=<key>`.
+    Authorization / X-API-Key headers this accepts `?ticket=<one-time ticket>` from POST /api/auth/ws-ticket.
+    Session tokens and API keys are not accepted in the address, where proxies and servers log them.
     Honors strict-auth mode exactly like REST (dev fallback only when auth is not enforced).
     Raises HTTPException (401) on failure.
     """
     headers = _CaseInsensitiveHeaders(websocket.headers.items())
     qp = websocket.query_params
-    if not headers.get("Authorization") and qp.get("token"):
-        headers["Authorization"] = f"Bearer {qp.get('token')}"
-    if not headers.get("X-API-Key") and qp.get("api_key"):
-        headers["X-API-Key"] = qp.get("api_key")
+    if qp.get("token") or qp.get("api_key"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session tokens and API keys are not accepted in the address. Use a ticket from "
+                   "POST /api/auth/ws-ticket, or send the Authorization / X-API-Key header.",
+        )
+    if qp.get("ticket"):
+        payload = redeem_ws_ticket(qp.get("ticket"))
+        if not payload:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid, expired or already used ticket.")
+        return _principal_from_session(db, payload, None)
     return get_current_principal(_ConnectionCredentials(headers), db)  # type: ignore[arg-type]
 
 
@@ -903,8 +1038,22 @@ class LoginThrottle:
 
     def __init__(self):
         self._failures: dict = {}
+        self._reported: dict = {}
         import threading
         self._lock = threading.Lock()
+
+    def first_report(self, ip: Optional[str], username: str) -> bool:
+        """True once per lockout for each (client, username): refused attempts during a lockout are written to
+        the audit trail once, not once per attempt, so they cannot be used to flood it."""
+        now = time.time()
+        key = (ip, username.lower()[:256])
+        with self._lock:
+            for k in [k for k, t in self._reported.items() if now - t > settings.LOGIN_LOCKOUT_SECONDS]:
+                self._reported.pop(k, None)
+            if key in self._reported:
+                return False
+            self._reported[key] = now
+            return True
 
     def _prune(self, now: float) -> None:
         window = settings.LOGIN_LOCKOUT_SECONDS
@@ -936,6 +1085,7 @@ class LoginThrottle:
     def reset(self, ip: Optional[str], username: str) -> None:
         with self._lock:
             self._failures.pop((ip, username.lower()), None)
+            self._reported.pop((ip, username.lower()[:256]), None)
 
 
 login_throttle = LoginThrottle()

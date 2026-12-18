@@ -608,7 +608,7 @@
                                 <option value="active_directory">Active Directory (SSO)</option>
                                 <option value="oidc">OIDC / Entra ID</option>
                             </select>
-                            <input type="password" id="u-form-password" required placeholder="Password (min 6)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
+                            <input type="password" id="u-form-password" required placeholder="Password (min 12)" minlength="8" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                             <select id="u-form-role" aria-label="User role" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="operator">operator</option>
                                 <option value="viewer">viewer</option><option value="auditor">auditor</option>
@@ -655,9 +655,12 @@
                             <input type="text" id="ak-form-name" required placeholder="Key Name (e.g. AD-Password-Rotator)" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                             <select id="ak-form-role" aria-label="API key role" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="credential_rotator">credential_rotator</option>
+                                <option value="job_runner">job_runner</option>
+                                <option value="viewer">viewer</option>
+                                <option value="auditor">auditor</option>
                                 <option value="operator">operator</option>
-                                <option value="admin">admin</option>
                             </select>
+                            <input type="number" id="ak-form-days" min="0" max="3650" placeholder="Days (90)" aria-label="Days until the key expires" title="Days until the key stops working. Leave empty for the default." class="w-24 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                             <button type="submit" class="bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg px-3 py-1.5 font-semibold">Generate Key</button>
                         </form>
                         <div id="new-apikey-banner" class="hidden bg-emerald-950/80 border border-emerald-600 rounded-lg p-2.5 text-xs text-emerald-200 font-mono break-all"></div>
@@ -1829,7 +1832,7 @@ cd C:\NexusOrchestrator
                 <button onclick="closeAuthModal()" class="text-slate-400 hover:text-white text-lg">&times;</button>
             </div>
             <div id="auth-session-info" class="bg-slate-900 border border-slate-700 rounded-lg p-3 space-y-1"></div>
-            <form onsubmit="handleLogin(event)" class="space-y-3">
+            <form id="login-form" onsubmit="handleLogin(event)" class="space-y-3">
                 <div>
                     <label class="block text-slate-300 mb-1">Authentication Method</label>
                     <select id="login-provider" onchange="onLoginProviderChange()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
@@ -1855,8 +1858,20 @@ cd C:\NexusOrchestrator
                     </a>
                 </div>
                 <div class="flex justify-between pt-2">
-                    <button type="button" onclick="handleLogout()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300">Clear Token</button>
+                    <button type="button" onclick="handleLogout()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300">Sign Out</button>
                     <button type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold">Sign In</button>
+                </div>
+            </form>
+            <form id="change-password-form" onsubmit="handleChangePassword(event)" class="hidden space-y-2 border-t border-slate-700 pt-3">
+                <div class="font-semibold text-slate-200">Change my password</div>
+                <div id="change-password-note" class="text-slate-400"></div>
+                <input type="password" id="cp-current" required autocomplete="current-password" aria-label="Current password" placeholder="Current password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                <input type="password" id="cp-new" required autocomplete="new-password" aria-label="New password" placeholder="New password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                <input type="password" id="cp-confirm" required autocomplete="new-password" aria-label="Repeat the new password" placeholder="Repeat the new password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                <div id="change-password-error" role="alert" class="text-rose-300"></div>
+                <div class="flex justify-between flex-row-reverse">
+                    <button type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold">Change Password</button>
+                    <button type="button" id="change-password-signout" onclick="handleLogout()" class="hidden px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300">Sign Out</button>
                 </div>
             </form>
         </div>

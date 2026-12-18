@@ -152,6 +152,15 @@ class Settings:
     # Login brute-force protection
     LOGIN_MAX_FAILURES: int = max(1, int(os.getenv("LOGIN_MAX_FAILURES", "5")))
     LOGIN_LOCKOUT_SECONDS: int = max(1, int(os.getenv("LOGIN_LOCKOUT_SECONDS", "900")))
+    # How long a sign-in lasts before the person must sign in again.
+    SESSION_LIFETIME_HOURS: int = max(1, int(os.getenv("SESSION_LIFETIME_HOURS", "12")))
+    # Shortest password accepted for a local account, when it is created, reset or changed.
+    PASSWORD_MIN_LENGTH: int = max(8, int(os.getenv("PASSWORD_MIN_LENGTH", "12")))
+    # API keys: lifetime given when none is asked for, the longest lifetime that may be asked for
+    # (0 = no limit, which also allows keys that never expire), and whether a key may carry the admin role.
+    API_KEY_DEFAULT_DAYS: int = max(1, int(os.getenv("API_KEY_DEFAULT_DAYS", "90")))
+    API_KEY_MAX_DAYS: int = max(0, int(os.getenv("API_KEY_MAX_DAYS", "365")))
+    API_KEY_ALLOW_ADMIN_ROLE: bool = os.getenv("API_KEY_ALLOW_ADMIN_ROLE", "false").lower() in ("true", "1", "yes")
 
     # Active Directory (Windows Domain / LDAP) & Entra ID / OIDC Single Sign-On
     AD_AUTH_ENABLED: bool = os.getenv("AD_AUTH_ENABLED", "true").lower() in ("true", "1", "yes")
@@ -223,7 +232,12 @@ class Settings:
     SMTP_CREDENTIAL_NAME: str = os.getenv("SMTP_CREDENTIAL_NAME", "").strip()
     SMTP_USE_TLS: bool = os.getenv("SMTP_USE_TLS", "false").lower() in ("true", "1", "yes")
     SMTP_USE_SSL: bool = os.getenv("SMTP_USE_SSL", "false").lower() in ("true", "1", "yes")
-    SMTP_VERIFY_CERT: bool = os.getenv("SMTP_VERIFY_CERT", "false").lower() in ("true", "1", "yes")
+    # The mail server's certificate is checked by default. For an internal certificate authority point
+    # SMTP_CA_BUNDLE at its PEM file rather than turning the check off.
+    SMTP_VERIFY_CERT: bool = os.getenv("SMTP_VERIFY_CERT", "true").lower() in ("true", "1", "yes")
+    SMTP_CA_BUNDLE: str = os.getenv("SMTP_CA_BUNDLE", "").strip()
+    # A mail login is sent only over an encrypted connection unless this is set.
+    SMTP_ALLOW_PLAINTEXT_AUTH: bool = os.getenv("SMTP_ALLOW_PLAINTEXT_AUTH", "false").lower() in ("true", "1", "yes")
     SMTP_TIMEOUT_SECONDS: int = int(os.getenv("SMTP_TIMEOUT_SECONDS", "15"))
     SMTP_FALLBACK_TO: str = os.getenv("SMTP_FALLBACK_TO", "").strip()
     SMTP_ALERT_ON_EACH_RETRY: bool = os.getenv("SMTP_ALERT_ON_EACH_RETRY", "false").lower() in ("true", "1", "yes")
@@ -238,6 +252,8 @@ class Settings:
     SMS_TWILIO_FROM: str = os.getenv("SMS_TWILIO_FROM", "").strip()
     SMS_WEBHOOK_URL: str = os.getenv("SMS_WEBHOOK_URL", "").strip()
     SMS_WEBHOOK_TOKEN: str = os.getenv("SMS_WEBHOOK_TOKEN", "")
+    SMS_WEBHOOK_VERIFY_CERT: bool = os.getenv("SMS_WEBHOOK_VERIFY_CERT", "true").lower() in ("true", "1", "yes")
+    SMS_WEBHOOK_CA_BUNDLE: str = os.getenv("SMS_WEBHOOK_CA_BUNDLE", "").strip()
     SMS_GATEWAY_DOMAIN: str = os.getenv("SMS_GATEWAY_DOMAIN", "").strip()
     # Optional: name of a Credential in the Encrypted Vault storing SMS API credentials (default 'SMS_GATEWAY')
     SMS_CREDENTIAL_NAME: str = os.getenv("SMS_CREDENTIAL_NAME", "").strip()

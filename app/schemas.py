@@ -91,20 +91,32 @@ def normalize_sms_list(raw: Optional[str]) -> Optional[str]:
 
 
 def _normalize_id_list_json(val: Optional[Union[str, List[int]]]) -> Optional[str]:
+    """
+    A Client Folder restriction as stored: None (or an empty list) means every folder, otherwise a JSON list of
+    folder ids. Anything that is not a list of ids is refused; it used to be read as "every folder", which
+    turned a typing mistake into unrestricted access.
+    """
     if val is None:
         return None
-    if isinstance(val, list):
-        cleaned = [int(x) for x in val if str(x).isdigit()]
-        return json.dumps(cleaned) if cleaned else None
     if isinstance(val, str):
         s = val.strip()
-        if not s or s == "[]":
+        if not s:
             return None
-        parsed = json.loads(s)
-        if isinstance(parsed, list):
-            cleaned = [int(x) for x in parsed if str(x).isdigit()]
-            return json.dumps(cleaned) if cleaned else None
-    return None
+        try:
+            val = json.loads(s)
+        except ValueError:
+            raise ValueError("Client Folder restriction must be a list of folder ids, e.g. [1, 2]")
+        if val is None:
+            return None
+    if not isinstance(val, list):
+        raise ValueError("Client Folder restriction must be a list of folder ids, e.g. [1, 2]")
+    cleaned: List[int] = []
+    for item in val:
+        if isinstance(item, bool) or not str(item).strip().isdigit():
+            raise ValueError(f"'{item}' is not a Client Folder id")
+        if int(str(item).strip()) not in cleaned:
+            cleaned.append(int(str(item).strip()))
+    return json.dumps(cleaned) if cleaned else None
 
 
 def _normalize_hhmm(raw: Optional[str]) -> Optional[str]:
@@ -125,9 +137,27 @@ def _normalize_hhmm(raw: Optional[str]) -> Optional[str]:
 # ==============================================================================
 # AUTHENTICATION, SSO, USERS, API KEYS & AUDIT SCHEMAS
 # ==============================================================================
+ROLE_NAMES = {"admin", "operator", "viewer", "auditor", "credential_rotator", "job_runner", "job_author", "job_approver"}
+AUTH_PROVIDERS = {"local", "active_directory", "oidc"}
+
+
+def _check_role(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    v = v.lower().strip()
+    if v not in ROLE_NAMES:
+        raise ValueError(f"role must be one of {sorted(ROLE_NAMES)}")
+    return v
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(..., max_length=1024)
+    new_password: str = Field(..., max_length=1024)
+
+
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., min_length=1, max_length=256)
+    password: str = Field(..., max_length=1024)
     auth_provider: str = Field("local", description="'local' or 'active_directory'")
     domain: Optional[str] = Field(None, description="Optional Active Directory domain (e.g. 'NELNET')")
 
@@ -141,6 +171,7 @@ class LoginResponse(BaseModel):
     auth_provider: str = "local"
     allowed_customer_ids: List[int] = []
     permissions: List[str]
+    must_change_password: bool = False
 
 
 class UserCreate(BaseModel):
@@ -151,6 +182,7 @@ class UserCreate(BaseModel):
     auth_provider: str = Field("local", description="'local', 'active_directory', or 'oidc'")
     allowed_customer_ids: Optional[Union[str, List[int]]] = Field(None, description="Optional Client Folder ID scope (empty/None = All Folders)")
     is_active: bool = True
+    must_change_password: Optional[bool] = Field(None, description="Local accounts must choose a new password at first sign-in unless this is false")
 
     @field_validator("role")
     @classmethod
@@ -183,6 +215,22 @@ class UserUpdate(BaseModel):
     auth_provider: Optional[str] = None
     allowed_customer_ids: Optional[Union[str, List[int]]] = None
     is_active: Optional[bool] = None
+    must_change_password: Optional[bool] = None
+
+    @field_validator("role")
+    @classmethod
+    def validate_user_update_role(cls, v):
+        return _check_role(v)
+
+    @field_validator("auth_provider")
+    @classmethod
+    def validate_user_update_provider(cls, v):
+        if v is None:
+            return None
+        v = v.lower().strip()
+        if v not in AUTH_PROVIDERS:
+            raise ValueError(f"auth_provider must be one of {sorted(AUTH_PROVIDERS)}")
+        return v
 
     @field_validator("allowed_customer_ids")
     @classmethod
@@ -199,6 +247,7 @@ class UserResponse(BaseModel):
     allowed_customer_ids: Optional[str] = None
     is_active: bool
     directory_provisioned: bool = False
+    must_change_password: bool = False
     created_at: datetime
 
     class Config:
@@ -254,8 +303,17 @@ class DirectoryRoleMappingResponse(BaseModel):
 
 class ApiKeyCreate(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
-    role: str = Field("credential_rotator", description="'admin', 'operator', 'viewer', 'credential_rotator'")
+    role: str = Field("credential_rotator", description="Any role; 'admin' only when API_KEY_ALLOW_ADMIN_ROLE is set")
     allowed_customer_ids: Optional[Union[str, List[int]]] = None
+    expires_in_days: Optional[int] = Field(
+        None, ge=0, le=3650,
+        description="Days until the key stops working. Omitted = API_KEY_DEFAULT_DAYS; 0 = never (only when API_KEY_MAX_DAYS=0)",
+    )
+
+    @field_validator("role")
+    @classmethod
+    def validate_ak_role(cls, v: str) -> str:
+        return _check_role(v)
 
     @field_validator("allowed_customer_ids")
     @classmethod
@@ -271,6 +329,7 @@ class ApiKeyCreatedResponse(BaseModel):
     role: str
     allowed_customer_ids: Optional[str] = None
     created_at: datetime
+    expires_at: Optional[datetime] = None
 
 
 class ApiKeyResponse(BaseModel):
@@ -282,6 +341,10 @@ class ApiKeyResponse(BaseModel):
     is_active: bool
     last_used_at: Optional[datetime] = None
     created_at: datetime
+    expires_at: Optional[datetime] = None
+    created_by: Optional[str] = None
+    revoked_at: Optional[datetime] = None
+    revoked_by: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -531,6 +594,26 @@ class MaintenanceWindowUpdate(BaseModel):
     @classmethod
     def validate_mw_upd_times(cls, v: Optional[str]) -> Optional[str]:
         return _normalize_hhmm(v)
+
+    @field_validator("window_type")
+    @classmethod
+    def validate_mw_upd_type(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        v = v.lower().strip()
+        if v not in {"weekly", "one_time"}:
+            raise ValueError("window_type must be 'weekly' or 'one_time'")
+        return v
+
+    @field_validator("behavior")
+    @classmethod
+    def validate_mw_upd_behavior(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        v = v.lower().strip()
+        if v not in {"hold", "skip"}:
+            raise ValueError("behavior must be 'hold' or 'skip'")
+        return v
 
 
 class MaintenanceWindowResponse(BaseModel):

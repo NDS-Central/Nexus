@@ -56,6 +56,12 @@ class User(Base):
     allowed_customer_ids = Column(Text, nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    # Raised whenever this account's sessions must end (sign-out, password change, role or scope change,
+    # deactivation). A session token carries the value it was issued with and stops working when they differ.
+    token_version = Column(Integer, default=0, nullable=False)
+    # Set when an administrator sets or resets the password: the person must choose their own at next sign-in.
+    must_change_password = Column(Boolean, default=False, nullable=False)
+    password_changed_at = Column(DateTime(timezone=True), nullable=True)
 
     def get_allowed_customer_ids_list(self) -> list[int]:
         if not self.allowed_customer_ids:
@@ -84,6 +90,10 @@ class ApiKey(Base):
     expires_at = Column(DateTime(timezone=True), nullable=True)
     last_used_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_by = Column(String(120), nullable=True)
+    # A revoked key is kept (is_active=False) so the record of who held it and when it ended is not lost.
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_by = Column(String(120), nullable=True)
 
 
 class AuditLog(Base):

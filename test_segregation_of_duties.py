@@ -166,7 +166,7 @@ def test_roles(client, admin):
     check("roles: job_approver can neither change nor run", not ({"manage_jobs", "operate"} & ROLE_PERMISSIONS["job_approver"]))
 
     for role in ("job_runner", "job_author", "job_approver"):
-        r = client.post("/api/auth/users", json={"username": f"api-{role}", "password": PW, "role": role}, headers=admin)
+        r = client.post("/api/auth/users", json={"username": f"api-{role}", "password": PW, "role": role, "must_change_password": False}, headers=admin)
         check(f"roles: an administrator can create a {role} user", r.status_code in (200, 201), r.text[:200])
 
     runner, author = login(client, "api-job_runner"), login(client, "api-job_author")

@@ -481,7 +481,7 @@ try {
         [Paragraph("POST /api/jobs/{id}/test-alert-email", table_cell_code), Paragraph("Verify Job -> Client email routing and send test SMTP alert", table_cell_style)],
         [Paragraph("POST /api/jobs/{id}/test-alert-sms", table_cell_code), Paragraph("Verify Job -> Client SMS routing and send test text message", table_cell_style)],
         [Paragraph("GET /api/runs", table_cell_code), Paragraph("Query execution history with status and job filters. Output is left out unless <code>include_output=true</code>; use <code>GET /api/runs/{id}</code> for one run's full log", table_cell_style)],
-        [Paragraph("GET /api/runs/{id}/live", table_cell_code), Paragraph("Live streaming stdout/stderr tail snapshot (plus SSE /stream &amp; /ws/runs/{id}; the WebSocket requires sign-in, pass the token as ?token=)", table_cell_style)],
+        [Paragraph("GET /api/runs/{id}/live", table_cell_code), Paragraph("Live streaming stdout/stderr tail snapshot (plus SSE /stream &amp; /ws/runs/{id}; the WebSocket requires sign-in: a one-time ticket from POST /api/auth/ws-ticket passed as ?ticket=, or the Authorization / X-API-Key header)", table_cell_style)],
         [Paragraph("POST /api/runs/{id}/cancel", table_cell_code), Paragraph("Terminate active OS process tree or cancel queued run immediately", table_cell_style)],
         [Paragraph("POST /api/runs/prune", table_cell_code), Paragraph("Enforce Job -> Client -> System log retention (days &amp; max iterations) now", table_cell_style)],
         [Paragraph("GET / POST /api/maintenance", table_cell_code), Paragraph("Manage Weekly &amp; One-Time Maintenance / Patching Blackout Windows", table_cell_style)],
