@@ -286,6 +286,8 @@ class Job(Base):
     __tablename__ = "jobs"
 
     id = Column(Integer, primary_key=True, index=True)
+    # Counts definition changes; each value has a row in job_revisions.
+    version = Column(Integer, default=1, nullable=True)
     name = Column(String(100), unique=True, nullable=False, index=True)
     description = Column(Text, nullable=True)
 
@@ -437,6 +439,54 @@ class Job(Base):
             return arg_source.split()
 
 
+class JobRevision(Base):
+    """
+    One immutable row per change to a job's definition: the complete definition after the change, who made it
+    and who approved it. No foreign key to jobs on purpose, so the history of a deleted job is kept.
+    """
+    __tablename__ = "job_revisions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    job_id = Column(Integer, nullable=False, index=True)
+    job_name = Column(String(100), nullable=True, index=True)
+    customer_id = Column(Integer, nullable=True, index=True)
+    version = Column(Integer, nullable=False)
+    action = Column(String(20), nullable=False)          # created / updated / restored / deleted / baseline
+    snapshot = Column(Text, nullable=False)              # JSON: every definition column after the change
+    changed_fields = Column(Text, nullable=True)         # JSON list
+    definition_sha256 = Column(String(64), nullable=True)
+    author = Column(String(120), nullable=False)
+    author_id = Column(Integer, nullable=True)
+    auth_method = Column(String(30), nullable=True)
+    approved_by = Column(String(120), nullable=True)
+    change_request_id = Column(Integer, nullable=True)
+    note = Column(String(500), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+
+class JobChangeRequest(Base):
+    """A job create / update / delete waiting for a second person's approval (JOB_CHANGE_APPROVAL_REQUIRED)."""
+    __tablename__ = "job_change_requests"
+
+    id = Column(Integer, primary_key=True, index=True)
+    kind = Column(String(10), nullable=False)            # create / update / delete
+    job_id = Column(Integer, nullable=True, index=True)  # empty for a create
+    job_name = Column(String(100), nullable=True)
+    customer_id = Column(Integer, nullable=True, index=True)
+    base_version = Column(Integer, nullable=True)        # the job's version the request was written against
+    payload = Column(Text, nullable=True)                # JSON: new job (create) or the fields to change (update)
+    status = Column(String(15), default="pending", nullable=False, index=True)  # pending/approved/rejected/withdrawn/superseded
+    requested_by = Column(String(120), nullable=False)
+    requested_by_id = Column(Integer, nullable=True)
+    requested_auth_method = Column(String(30), nullable=True)
+    requested_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    note = Column(String(500), nullable=True)
+    decided_by = Column(String(120), nullable=True)
+    decided_at = Column(DateTime(timezone=True), nullable=True)
+    decision_note = Column(String(500), nullable=True)
+    result_version = Column(Integer, nullable=True)
+
+
 class RunLedger(Base):
     """
     Permanent record that a run happened: one small row per finished run, with no output. It has no foreign key
@@ -504,6 +554,8 @@ class JobRun(Base):
     # The run_ledger row that records this run. The link goes this way round because a run id is not unique
     # over time: SQLite hands out the id of a deleted run again.
     ledger_id = Column(Integer, nullable=True)
+    # The job's version (job_revisions.version) this run executed.
+    job_version = Column(Integer, nullable=True)
     # A queued run is not started before this time (used for the delay before a retry, so a pending retry is a
     # row in the database and survives a restart).
     not_before = Column(DateTime(timezone=True), nullable=True)

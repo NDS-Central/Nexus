@@ -178,6 +178,7 @@ async function loadReferenceData() {
 }
 
 async function checkStatus() {
+    loadChangePolicy();
     try {
         const res = await apiFetch('/api/status');
         if (!res.ok) throw new Error('Status offline');
@@ -856,6 +857,9 @@ function renderJobsTable(jobs) {
                     <button onclick="editJob(${job.id})" title="Edit Job" class="px-2 py-1 rounded-lg bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-pen-to-square mr-1"></i>Edit
                     </button>
+                    <button onclick="openJobHistory(${job.id})" title="Version history (v${Number(job.version) || 1})" aria-label="Version history" class="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-cyan-200 text-xs transition">
+                        <i aria-hidden="true" class="fa-solid fa-clock-rotate-left"></i>
+                    </button>
                     <button onclick="deleteJob(${job.id}, ${jsArg(job.name)})" title="Delete Job" class="p-1.5 rounded-lg bg-rose-900/60 hover:bg-rose-700 text-rose-200 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-trash"></i>
                     </button>
@@ -990,9 +994,226 @@ async function deleteJob(jobId, name) {
         alert('Delete failed: ' + (err.detail || res.statusText));
         return;
     }
+    await notifyIfPendingApproval(res);
     loadReferenceData();
     loadJobs();
     checkStatus();
+}
+
+// =============================================================================
+// 2b. JOB VERSION HISTORY & CHANGE APPROVAL
+// =============================================================================
+let changePolicy = { approval_required: false, can_approve: false, pending_count: 0, pending_for_me_to_review: 0 };
+
+// When "changes need approval" is on, the server answers 202 and saves the change as a request instead.
+async function notifyIfPendingApproval(res) {
+    if (res.status !== 202) return false;
+    let body = {};
+    try { body = await res.json(); } catch (e) {}
+    alert(`Saved as change request #${body.change_request_id || '?'}.\n\nNothing has changed yet: it takes effect when a different person with approval rights approves it.`);
+    loadChangePolicy();
+    return true;
+}
+
+async function loadChangePolicy() {
+    const banner = document.getElementById('job-approval-banner');
+    if (!banner) return;
+    try {
+        const res = await apiFetch('/api/job-changes/policy');
+        if (!res.ok) { banner.classList.add('hidden'); return; }
+        changePolicy = await res.json();
+    } catch (e) { return; }
+    const n = changePolicy.pending_count || 0;
+    if (!n) { banner.classList.add('hidden'); return; }
+    const mine = changePolicy.pending_for_me_to_review || 0;
+    document.getElementById('job-approval-banner-text').textContent =
+        `${n} job change${n === 1 ? '' : 's'} waiting for approval` +
+        (changePolicy.can_approve ? ` (${mine} you can review)` : '') + '.';
+    banner.classList.remove('hidden');
+}
+
+function openJobChangesModal(title) {
+    document.getElementById('job-changes-title').textContent = title;
+    document.getElementById('job-changes-body').innerHTML = '<div class="py-6 text-center text-slate-400">Loading...</div>';
+    document.getElementById('job-changes-modal').classList.remove('hidden');
+}
+
+function closeJobChangesModal() {
+    document.getElementById('job-changes-modal').classList.add('hidden');
+}
+
+function changeValueText(value) {
+    if (value === null || value === undefined || value === '') return '(empty)';
+    return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+function renderFieldChanges(changes) {
+    if (!changes || !changes.length) return '<div class="text-slate-400">No differences to show.</div>';
+    return changes.map(c => {
+        let body;
+        if (c.line_diff && c.line_diff.length) {
+            body = '<pre tabindex="0" class="bg-black/70 rounded p-2 overflow-x-auto font-mono text-[11px] leading-snug">' + c.line_diff.map(line => {
+                const cls = line.startsWith('+') && !line.startsWith('+++') ? 'text-emerald-300'
+                    : line.startsWith('-') && !line.startsWith('---') ? 'text-rose-300'
+                    : line.startsWith('@@') ? 'text-cyan-400' : 'text-slate-400';
+                return `<span class="${cls}">${escapeHtml(line) || ' '}</span>`;
+            }).join('\n') + '</pre>';
+        } else {
+            body = `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div><div class="text-[10px] uppercase text-slate-400">Before</div><pre class="bg-black/60 rounded p-2 whitespace-pre-wrap break-all font-mono text-[11px] text-rose-200 max-h-40 overflow-y-auto">${escapeHtml(changeValueText(c.before))}</pre></div>
+                <div><div class="text-[10px] uppercase text-slate-400">After</div><pre class="bg-black/60 rounded p-2 whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-200 max-h-40 overflow-y-auto">${escapeHtml(changeValueText(c.after))}</pre></div>
+            </div>`;
+        }
+        return `<div class="border border-slate-700 rounded-lg p-2 space-y-1"><div class="font-semibold text-indigo-300 font-mono">${escapeHtml(c.field)}</div>${body}</div>`;
+    }).join('');
+}
+
+function changeWhen(value) {
+    return value ? escapeHtml(serverDate(value).toLocaleString()) : '';
+}
+
+async function changeErrorText(res) {
+    try {
+        const err = await res.json();
+        return typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail || err);
+    } catch (e) { return `HTTP ${res.status}`; }
+}
+
+// ---- Version history ------------------------------------------------------------
+async function openJobHistory(jobId) {
+    openJobChangesModal('Version history');
+    const body = document.getElementById('job-changes-body');
+    const res = await apiFetch(`/api/job-changes/jobs/${jobId}/versions`);
+    if (!res.ok) { body.innerHTML = `<div class="text-rose-300">${escapeHtml(await changeErrorText(res))}</div>`; return; }
+    const data = await res.json();
+    document.getElementById('job-changes-title').textContent = `Version history: ${data.job_name}`;
+    body.innerHTML = `
+        <div class="text-slate-400">Every change to this job is kept here with who made it${changePolicy.approval_required ? ' and who approved it' : ''}. Each run records the version it used.</div>
+        <table class="w-full text-left">
+            <thead class="text-[10px] uppercase text-slate-400 border-b border-slate-700"><tr>
+                <th scope="col" class="py-1.5 pr-2">Version</th><th scope="col" class="pr-2">When</th><th scope="col" class="pr-2">Change</th>
+                <th scope="col" class="pr-2">By</th><th scope="col" class="pr-2">Approved by</th><th scope="col" class="pr-2">Runs</th><th scope="col"></th>
+            </tr></thead>
+            <tbody class="divide-y divide-slate-700/60">
+            ${data.versions.map(v => `
+                <tr>
+                    <td class="py-1.5 pr-2 font-semibold text-white">v${v.version}${v.version === data.current_version ? ' <span class="text-[10px] text-emerald-300">(current)</span>' : ''}</td>
+                    <td class="pr-2 whitespace-nowrap">${changeWhen(v.created_at)}</td>
+                    <td class="pr-2">${escapeHtml(v.action)}${v.action === 'updated' || v.action === 'restored' ? `<div class="text-[10px] text-slate-400 font-mono">${escapeHtml((v.changed_fields || []).join(', '))}</div>` : ''}${v.note ? `<div class="text-[10px] text-slate-400">${escapeHtml(v.note)}</div>` : ''}</td>
+                    <td class="pr-2">${escapeHtml(v.author || '')}</td>
+                    <td class="pr-2">${escapeHtml(v.approved_by || '')}</td>
+                    <td class="pr-2">${v.runs || 0}</td>
+                    <td class="text-right whitespace-nowrap">
+                        <button type="button" onclick="viewJobVersion(${data.job_id}, ${v.version})" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">View</button>
+                        ${data.exists && v.version !== data.current_version && v.action !== 'deleted' ? `<button type="button" onclick="restoreJobVersion(${data.job_id}, ${v.version})" class="px-2 py-0.5 rounded bg-indigo-800 hover:bg-indigo-700 text-indigo-100 ml-1">Restore</button>` : ''}
+                    </td>
+                </tr>`).join('')}
+            </tbody>
+        </table>
+        <div id="job-version-detail"></div>`;
+}
+
+async function viewJobVersion(jobId, version) {
+    const box = document.getElementById('job-version-detail');
+    if (!box) return;
+    box.innerHTML = '<div class="py-3 text-slate-400">Loading...</div>';
+    const res = await apiFetch(`/api/job-changes/jobs/${jobId}/versions/${version}`);
+    if (!res.ok) { box.innerHTML = `<div class="text-rose-300">${escapeHtml(await changeErrorText(res))}</div>`; return; }
+    const v = await res.json();
+    box.innerHTML = `
+        <div class="border-t border-slate-700 pt-3 space-y-2">
+            <div class="font-semibold text-white">Version ${v.version}: what changed</div>
+            <div class="text-[10px] text-slate-400 font-mono break-all">Script fingerprint (SHA-256): ${escapeHtml(v.definition_sha256 || '')}</div>
+            ${v.action === 'deleted' ? '<div class="text-rose-300">The job was deleted. Its definition at that moment is below.</div>' : renderFieldChanges(v.changes)}
+            <details class="border border-slate-700 rounded-lg p-2"><summary class="cursor-pointer text-slate-300">Complete definition at this version</summary>
+                <pre tabindex="0" class="mt-2 bg-black/60 rounded p-2 whitespace-pre-wrap break-all font-mono text-[11px] text-slate-300 max-h-72 overflow-y-auto">${escapeHtml(JSON.stringify(v.snapshot, null, 2))}</pre>
+            </details>
+        </div>`;
+    box.scrollIntoView({ block: 'nearest' });
+}
+
+async function restoreJobVersion(jobId, version) {
+    if (!confirm(`Make version ${version} the current version of this job again?\n\nThis is recorded as a new version; nothing is removed from the history.`)) return;
+    const res = await apiFetch(`/api/job-changes/jobs/${jobId}/versions/${version}/restore`, { method: 'POST' });
+    if (!res.ok) { alert('Restore failed: ' + await changeErrorText(res)); return; }
+    await notifyIfPendingApproval(res);
+    await loadJobs();
+    openJobHistory(jobId);
+}
+
+// ---- Change requests (approval) -------------------------------------------------
+async function openChangeRequests() {
+    openJobChangesModal('Job changes waiting for approval');
+    const body = document.getElementById('job-changes-body');
+    const res = await apiFetch('/api/job-changes/requests?limit=100');
+    if (!res.ok) { body.innerHTML = `<div class="text-rose-300">${escapeHtml(await changeErrorText(res))}</div>`; return; }
+    const rows = await res.json();
+    const pending = rows.filter(r => r.status === 'pending');
+    const decided = rows.filter(r => r.status !== 'pending').slice(0, 25);
+    const row = r => `
+        <tr>
+            <td class="py-1.5 pr-2 font-semibold text-white">#${r.id}</td>
+            <td class="pr-2">${escapeHtml(r.kind)}</td>
+            <td class="pr-2">${escapeHtml(r.job_name || '')}${r.fields && r.fields.length ? `<div class="text-[10px] text-slate-400 font-mono">${escapeHtml(r.fields.join(', '))}</div>` : ''}</td>
+            <td class="pr-2">${escapeHtml(r.requested_by)}<div class="text-[10px] text-slate-400">${changeWhen(r.requested_at)}</div></td>
+            <td class="pr-2">${escapeHtml(r.status)}${r.decided_by ? `<div class="text-[10px] text-slate-400">${escapeHtml(r.decided_by)} ${changeWhen(r.decided_at)}</div>` : ''}</td>
+            <td class="text-right"><button type="button" onclick="viewChangeRequest(${r.id})" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">Review</button></td>
+        </tr>`;
+    const table = list => `<table class="w-full text-left"><thead class="text-[10px] uppercase text-slate-400 border-b border-slate-700"><tr>
+        <th scope="col" class="py-1.5 pr-2">Request</th><th scope="col" class="pr-2">Kind</th><th scope="col" class="pr-2">Job</th><th scope="col" class="pr-2">Requested by</th><th scope="col" class="pr-2">Status</th><th scope="col"></th>
+        </tr></thead><tbody class="divide-y divide-slate-700/60">${list.map(row).join('')}</tbody></table>`;
+    body.innerHTML = `
+        <div class="text-slate-400">${changePolicy.approval_required
+            ? 'Job changes take effect only after a different person with approval rights approves them. Nobody can approve their own change.'
+            : 'Approval of job changes is currently switched off; changes apply directly. Earlier requests are listed below.'}</div>
+        ${pending.length ? table(pending) : '<div class="py-3 text-slate-400">Nothing is waiting for approval.</div>'}
+        <div id="change-request-detail"></div>
+        ${decided.length ? `<details class="border border-slate-700 rounded-lg p-2"><summary class="cursor-pointer text-slate-300">Recently decided (${decided.length})</summary><div class="mt-2">${table(decided)}</div></details>` : ''}`;
+}
+
+async function viewChangeRequest(reqId) {
+    const box = document.getElementById('change-request-detail');
+    if (!box) return;
+    box.innerHTML = '<div class="py-3 text-slate-400">Loading...</div>';
+    const res = await apiFetch(`/api/job-changes/requests/${reqId}`);
+    if (!res.ok) { box.innerHTML = `<div class="text-rose-300">${escapeHtml(await changeErrorText(res))}</div>`; return; }
+    const r = await res.json();
+    const pending = r.status === 'pending';
+    const canApprove = pending && changePolicy.can_approve && !r.is_mine && !r.stale;
+    const canReject = pending && (changePolicy.can_approve || r.is_mine);
+    const what = r.kind === 'create' ? `create the new job "${r.job_name}"` : r.kind === 'delete' ? `delete the job "${r.job_name}"` : `change the job "${r.job_name}"`;
+    box.innerHTML = `
+        <div class="border-t border-slate-700 pt-3 space-y-2">
+            <div class="font-semibold text-white">Request #${r.id}: ${escapeHtml(r.requested_by)} asks to ${escapeHtml(what)}</div>
+            ${r.note ? `<div class="text-slate-400">${escapeHtml(r.note)}</div>` : ''}
+            ${r.stale ? '<div class="text-amber-300">The job has changed since this request was made, so it can no longer be approved. Reject it and ask for it to be submitted again.</div>' : ''}
+            ${pending && r.is_mine ? '<div class="text-amber-300">This is your own request. A different person must approve it; you can withdraw it.</div>' : ''}
+            ${r.decision_note ? `<div class="text-slate-400">Decision note: ${escapeHtml(r.decision_note)}</div>` : ''}
+            ${r.kind === 'delete' && pending ? '<div class="text-rose-300">Approving removes the job and its run logs. The definition being removed:</div>' : ''}
+            ${renderFieldChanges(r.changes)}
+            ${canApprove || canReject ? `
+            <div class="flex items-center gap-2 flex-wrap pt-1">
+                <label class="sr-only" for="change-decision-note">Note for the record (optional)</label>
+                <input id="change-decision-note" type="text" maxlength="500" placeholder="Note for the record (optional)" class="flex-1 min-w-[12rem] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
+                ${canApprove ? `<button type="button" onclick="decideChangeRequest(${r.id}, true)" class="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-medium">Approve and apply</button>` : ''}
+                ${canReject ? `<button type="button" onclick="decideChangeRequest(${r.id}, false)" class="px-3 py-1.5 rounded-lg bg-rose-800 hover:bg-rose-700 text-white font-medium">${r.is_mine ? 'Withdraw' : 'Reject'}</button>` : ''}
+            </div>` : ''}
+        </div>`;
+    box.scrollIntoView({ block: 'nearest' });
+}
+
+async function decideChangeRequest(reqId, approve) {
+    const noteEl = document.getElementById('change-decision-note');
+    const note = noteEl ? noteEl.value.trim() : '';
+    if (approve && !confirm('Approve this change and apply it to the live job now?')) return;
+    const res = await apiFetch(`/api/job-changes/requests/${reqId}/${approve ? 'approve' : 'reject'}`, {
+        method: 'POST', body: JSON.stringify({ note: note || null })
+    });
+    if (!res.ok) { alert((approve ? 'Approval' : 'Rejection') + ' failed: ' + await changeErrorText(res)); return; }
+    await loadChangePolicy();
+    await loadReferenceData();
+    await loadJobs();
+    openChangeRequests();
 }
 
 // =============================================================================
@@ -2993,6 +3214,7 @@ async function handleFormSubmit(e) {
     }
 
     closeModal();
+    await notifyIfPendingApproval(res);
     await loadReferenceData();
     await loadJobs();
     checkStatus();
@@ -3879,8 +4101,21 @@ const FAQ_ITEMS = [
         &bull; <b>viewer:</b> read-only (also required to open the PDF manual and overview video, which need sign-in).<br/>
         &bull; <b>auditor:</b> read-only like a viewer, plus the audit log: can filter it, export it as CSV, export the run ledger and verify that no entry was edited or removed. Cannot change anything.<br/>
         &bull; <b>credential_rotator:</b> only the password-rotation API; meant for automation.<br/>
+        &bull; <b>job_author:</b> creates and edits jobs, queues, customers, holidays and variables, but cannot run jobs.<br/>
+        &bull; <b>job_runner:</b> runs, pauses and stops existing jobs, but cannot change them.<br/>
+        &bull; <b>job_approver:</b> reviews and approves or rejects other people's job changes; cannot write or run jobs.<br/>
+        The last three split what <b>operator</b> combines, so writing, approving and running a job can be given to different people (see &ldquo;How do I see who changed a job, and require a second person to approve changes?&rdquo;).<br/>
         <b>Domain users:</b> choose provider <code>active_directory</code> with no password; they sign in as <code>DOMAIN\\user</code>. You can also map AD groups to roles under SSO mappings. <b>Automation:</b> create an API key on the same screen and send it as an <code>X-API-Key</code> header. <br/><br/>
         <b>Is sign-in on?</b> Yes by default on a production install: the Windows installer and the cloud deploy scripts set <code>AUTH_REQUIRED=true</code>, and it is also the default whenever <code>APP_ENV=production</code>. If <code>.env</code> says <code>AUTH_REQUIRED=false</code>, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.`
+    },
+    {
+        id: 'faq-job-versions-approval',
+        category: 'security',
+        question: 'How do I see who changed a job, and require a second person to approve changes?',
+        answer: `<b>Version history (always on).</b> Every create, edit, restore and delete of a job is kept as a numbered version with the complete definition, who made the change, when, and a SHA-256 fingerprint of the script. On the <b>Jobs</b> tab click the <b>history</b> button (clock icon) on a job to list its versions, view exactly what changed (scripts are shown line by line) and <b>Restore</b> an earlier version. A restore is itself a new version; nothing is ever removed, and the history of a deleted job is kept. Every run records the version it used. Via API: <code>GET /api/job-changes/jobs/{id}/versions</code>.<br/><br/>
+        <b>Approval by a second person (optional).</b> Set <code>JOB_CHANGE_APPROVAL_REQUIRED=true</code> in <code>.env</code> and restart. From then on creating, editing, restoring or deleting a job does <b>not</b> take effect: it is saved as a <b>change request</b>, and a banner on the Jobs tab shows how many are waiting. A <i>different</i> person with the <code>approve_jobs</code> permission (roles <b>admin</b> and <b>job_approver</b>) opens <b>Review changes</b>, sees the before and after, and clicks <b>Approve and apply</b> or <b>Reject</b>. Nobody can approve their own request, administrators included, and the attempt is audited. The person who made a request can withdraw it. If the job changes while a request is waiting, the request is set aside and must be submitted again. The version history then shows both the author and the approver.<br/><br/>
+        <b>Separating duties.</b> Give authors the <b>job_author</b> role (change, not run), operators-on-shift the <b>job_runner</b> role (run, not change) and reviewers <b>job_approver</b>. The existing <b>operator</b> role still does both writing and running; it cannot approve.<br/><br/>
+        <b>Limits to know.</b> The setting is in <code>.env</code> on purpose so it cannot be switched off from the console. Approval covers the job definition; pausing and resuming a job, and changes to Client Folders, variables, queues and script files on disk, are not held for approval (they are audited). You need at least two people who can sign in, one of them able to approve; with sign-in switched off everyone is the same user and nothing can be approved.`
     },
     {
         id: 'faq-signin-security',

@@ -156,6 +156,11 @@
         <!-- 1. JOBS & CUSTOMER FOLDERS VIEW -->
         <!-- ================================================================= -->
         <section id="view-jobs" class="space-y-4">
+            <!-- Job changes waiting for a second person's approval -->
+            <div id="job-approval-banner" class="hidden bg-amber-950/60 border border-amber-600/60 rounded-xl p-3 flex items-center justify-between flex-wrap gap-2 text-xs text-amber-100">
+                <div><i aria-hidden="true" class="fa-solid fa-user-check mr-1.5 text-amber-300"></i><span id="job-approval-banner-text"></span></div>
+                <button type="button" onclick="openChangeRequests()" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium">Review changes</button>
+            </div>
             <!-- Customer Folder Pills Bar -->
             <div class="bg-slate-800/70 border border-slate-700/80 rounded-xl p-3 flex items-center justify-between flex-wrap gap-2">
                 <div class="flex items-center flex-wrap gap-1.5 text-xs" id="customer-folder-pills">
@@ -594,6 +599,7 @@
                             <select id="u-form-role" aria-label="User role" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="operator">operator</option>
                                 <option value="viewer">viewer</option><option value="auditor">auditor</option>
+                                <option value="job_author">job_author</option><option value="job_runner">job_runner</option><option value="job_approver">job_approver</option>
                                 <option value="credential_rotator">credential_rotator</option>
                                 <option value="admin">admin</option>
                             </select>
@@ -621,6 +627,7 @@
                             <select id="sso-map-role" aria-label="Mapped role" class="sm:col-span-2 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="operator">operator</option>
                                 <option value="viewer">viewer</option><option value="auditor">auditor</option>
+                                <option value="job_author">job_author</option><option value="job_runner">job_runner</option><option value="job_approver">job_approver</option>
                                 <option value="admin">admin</option>
                             </select>
                             <div id="sso-map-scope" class="sm:col-span-2"></div>
@@ -1897,6 +1904,22 @@ cd C:\NexusOrchestrator
     </div>
 
     <!-- ===================================================================== -->
+    <!-- JOB VERSION HISTORY / CHANGE APPROVAL MODAL -->
+    <!-- ===================================================================== -->
+    <div id="job-changes-modal" role="dialog" aria-modal="true" aria-labelledby="job-changes-title" class="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-4xl w-full max-h-[88vh] flex flex-col shadow-2xl p-6 space-y-3">
+            <div class="flex items-center justify-between border-b border-slate-700 pb-3 gap-2">
+                <h3 id="job-changes-title" class="text-base font-bold text-white">Job changes</h3>
+                <button type="button" onclick="closeJobChangesModal()" aria-label="Close" class="text-slate-400 hover:text-white"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div id="job-changes-body" class="overflow-y-auto text-xs text-slate-300 space-y-3 pr-1"></div>
+            <div class="flex justify-end border-t border-slate-700 pt-3">
+                <button type="button" onclick="closeJobChangesModal()" class="px-4 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 text-xs font-medium">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===================================================================== -->
     <!-- ABOUT & VERSION MODAL -->
     <!-- ===================================================================== -->
     <div id="about-modal" class="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
@@ -1962,6 +1985,7 @@ cd C:\NexusOrchestrator
             <label class="block text-xs text-slate-300">Role
                 <select id="user-edit-role" class="mt-1 w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                     <option value="operator">operator</option><option value="viewer">viewer</option><option value="auditor">auditor</option>
+                                <option value="job_author">job_author</option><option value="job_runner">job_runner</option><option value="job_approver">job_approver</option>
                     <option value="credential_rotator">credential_rotator</option><option value="admin">admin</option>
                 </select>
             </label>

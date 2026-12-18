@@ -652,6 +652,9 @@ Invoke-RestMethod -Uri "http://localhost:8080/health" """
         [Paragraph("viewer", table_cell_code), Paragraph("Read-only, including the PDF manual and overview video", table_cell_style)],
         [Paragraph("auditor", table_cell_code), Paragraph("Read-only like a viewer, plus the audit log: filter, CSV export, run ledger export and integrity check. Cannot change anything", table_cell_style)],
         [Paragraph("credential_rotator", table_cell_code), Paragraph("Only the password-rotation API; intended for external automation", table_cell_style)],
+        [Paragraph("job_author", table_cell_code), Paragraph("Create and edit jobs, queues, customers, holidays and variables; cannot run jobs", table_cell_style)],
+        [Paragraph("job_runner", table_cell_code), Paragraph("Run, pause and stop existing jobs; cannot change them", table_cell_style)],
+        [Paragraph("job_approver", table_cell_code), Paragraph("Review and approve or reject other people's job changes; cannot write or run jobs", table_cell_style)],
     ]
     t_roles = Table(roles_data, colWidths=[1.6*inch, 5.4*inch])
     t_roles.setStyle(TableStyle([

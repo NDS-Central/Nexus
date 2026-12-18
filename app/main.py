@@ -27,6 +27,7 @@ from app.version import APP_VERSION, RELEASE_DATE, VERSION_HISTORY
 from app.api.runs import _assert_run_scope as assert_run_scope
 from app.api.jobs import router as jobs_router
 from app.api.runs import router as runs_router
+from app.api.job_changes import router as job_changes_router
 from app.api.customers import router as customers_router
 from app.api.queues import router as queues_router
 from app.api.holidays import router as holidays_router
@@ -176,6 +177,7 @@ app.add_middleware(ClientAddressMiddleware)
 # Include Enterprise API Routers
 app.include_router(jobs_router)
 app.include_router(runs_router)
+app.include_router(job_changes_router)
 app.include_router(customers_router)
 app.include_router(queues_router)
 app.include_router(holidays_router)

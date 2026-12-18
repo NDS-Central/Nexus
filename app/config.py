@@ -154,6 +154,10 @@ class Settings:
     # Scheduler & Execution Log Retention settings
     SCHEDULER_CHECK_INTERVAL_SECONDS: int = int(os.getenv("SCHEDULER_CHECK_INTERVAL_SECONDS", "5"))
     MAX_CONCURRENT_JOBS: int = int(os.getenv("MAX_CONCURRENT_JOBS", "10"))
+    # Segregation of duties: when true, creating, changing or deleting a job is saved as a change request and takes
+    # effect only after a different person with the approve_jobs permission approves it. Set in the environment
+    # on purpose, so it cannot be switched off from the console by the people it applies to.
+    JOB_CHANGE_APPROVAL_REQUIRED: bool = os.getenv("JOB_CHANGE_APPROVAL_REQUIRED", "false").lower() in ("true", "1", "yes")
     # Only one process may schedule against a database. The scheduler holds a lease row and renews it; any other
     # process stays on standby (web console and API only) and takes over after the lease has gone unrenewed for
     # this many seconds. Turn the lock off only for a throwaway test setup.
