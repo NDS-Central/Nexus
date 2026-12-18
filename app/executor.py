@@ -480,15 +480,19 @@ class ExecutionResult:
 # The server's own secrets (loaded from .env into os.environ). Job scripts must never inherit these: a script
 # that could read AUTH_SECRET_KEY could forge an administrator session, and ENCRYPTION_MASTER_KEY opens the vault.
 _SERVER_SECRET_ENV_NAMES = frozenset({
-    "ENCRYPTION_MASTER_KEY", "AUTH_SECRET_KEY", "AGENT_SHARED_SECRET", "DEFAULT_ADMIN_PASSWORD",
+    "ENCRYPTION_MASTER_KEY", "AUTH_SECRET_KEY", "AGENT_SHARED_SECRET", "AGENT_SECRETS", "DEFAULT_ADMIN_PASSWORD",
     "DATABASE_URL", "ANTHROPIC_API_KEY", "OIDC_CLIENT_SECRET",
     "SMTP_USERNAME", "SMTP_PASSWORD", "SMS_TWILIO_ACCOUNT_SID", "SMS_TWILIO_AUTH_TOKEN", "SMS_WEBHOOK_TOKEN",
 })
 
 
 def build_job_environment(overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """The scheduler's environment minus its own secrets, plus the job's variables/credentials (which win)."""
-    env = {k: v for k, v in os.environ.items() if k.upper() not in _SERVER_SECRET_ENV_NAMES}
+    """
+    What a job process starts with: the scheduler's environment minus its own secrets (or, with
+    JOB_ENV_MODE=allowlist, only a short list of system variables), plus the job's variables/credentials (which win).
+    """
+    from app.isolation import filter_server_environment
+    env = filter_server_environment(dict(os.environ), _SERVER_SECRET_ENV_NAMES)
     env.update(overrides or {})
     return env
 
@@ -524,6 +528,17 @@ def _redact_secrets(text: str, secrets_list: Optional[List[str]]) -> str:
 
 
 def resolve_disk_script_path(
+    script_path: str,
+    customer_script_folder: Optional[str] = None
+) -> Path:
+    """Where a script file is on disk, refused if it is outside the folders jobs may run scripts from (JOB_SCRIPT_ROOTS)."""
+    from app.isolation import assert_script_path_allowed
+    resolved = _locate_disk_script(script_path, customer_script_folder)
+    assert_script_path_allowed(resolved, customer_script_folder)
+    return resolved
+
+
+def _locate_disk_script(
     script_path: str,
     customer_script_folder: Optional[str] = None
 ) -> Path:
@@ -866,14 +881,8 @@ async def run_script(
             )
 
             # Check if real Windows Domain Account impersonation is requested
-            current_os_user = getpass.getuser().lower()
-            should_impersonate = (
-                IS_WINDOWS
-                and run_as is not None
-                and not run_as.simulate_only
-                and (run_as.domain or "").upper() not in ("SIMULATE", "TEST_SIMULATE")
-                and run_as.username.lower() != current_os_user
-            )
+            from app.isolation import will_impersonate
+            should_impersonate = will_impersonate(run_as)
 
             if should_impersonate and run_as is not None:
                 ps_exe = find_powershell_executable()

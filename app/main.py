@@ -46,6 +46,19 @@ logging.basicConfig(
 logger = logging.getLogger("scheduler.main")
 
 
+def _log_isolation_report() -> None:
+    try:
+        from app.isolation import isolation_report
+        report = isolation_report()
+        for item in report["items"]:
+            if item["level"] == "critical":
+                logger.error("JOB ISOLATION: %s. %s Fix: %s", item["title"], item["detail"], item["fix"])
+            elif item["level"] == "warning":
+                logger.warning("JOB ISOLATION: %s. %s Fix: %s", item["title"], item["detail"], item["fix"])
+    except Exception as exc:
+        logger.warning("Job isolation check could not run: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info(f"Starting {settings.APP_NAME} in {settings.APP_ENV} mode...")
@@ -60,7 +73,10 @@ async def lifespan(app: FastAPI):
             settings.HOST, settings.PORT,
         )
     scheduler_engine.start()
+    # Report, off the event loop, how well jobs are kept away from the server's own account and files.
+    isolation_task = asyncio.create_task(asyncio.to_thread(_log_isolation_report))
     yield
+    isolation_task.cancel()
     logger.info("Stopping scheduler engine...")
     await scheduler_engine.stop()
     logger.info("Scheduler shutdown complete.")

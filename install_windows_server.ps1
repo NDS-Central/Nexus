@@ -197,6 +197,11 @@ if (-not $SkipServiceRegistration) {
 Write-Host "============================================================" -ForegroundColor Green
 Write-Host " Installation Complete! Dashboard: http://localhost:$Port" -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Green
+Write-Host ""
+Write-Host " NEXT STEP - JOB ISOLATION: jobs currently run as the service account and the install folder has default" -ForegroundColor Yellow
+Write-Host " permissions. See 'Job isolation' in WINDOWS_SERVER_INSTALLATION_GUIDE.md (section 4a), starting with:" -ForegroundColor Yellow
+Write-Host "   .\scripts\lock_down_install_folder.ps1 -ServiceAccount '<service account>' -JobAccount '<job account>'" -ForegroundColor Yellow
+Write-Host " The console shows what is still open under Vault & Access Control > Job isolation." -ForegroundColor Yellow
 $EnvNow = if (Test-Path "$ProjectDir\.env") { Get-Content "$ProjectDir\.env" -Raw } else { "" }
 if ($EnvNow -notmatch "(?m)^SSL_CERTFILE=\S" -and $EnvNow -notmatch "(?m)^TLS_TERMINATED_BY_PROXY=true" -and $EnvNow -notmatch "(?m)^ALLOW_INSECURE_HTTP=true") {
     Write-Host ""

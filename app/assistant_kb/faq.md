@@ -137,6 +137,24 @@ The last three split what **operator** combines, so writing, approving and runni
 
 **Is sign-in on?** Yes by default on a production install: the Windows installer and the cloud deploy scripts set `AUTH_REQUIRED=true`, and it is also the default whenever `APP_ENV=production`. If `.env` says `AUTH_REQUIRED=false`, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.
 
+## [security] Can a job read the server's own passwords and keys, and how do I stop it?
+
+A job is code written by whoever may edit jobs. If it runs under the scheduler's own Windows account, or the install folder is readable by ordinary users, it can read `.env`, the vault master key, the sign-in signing key and the database. Administrators see the current state under **Vault & Access Control → Job isolation** (each item says what to do), and the same findings are logged at every start.
+
+
+**On a Windows server, in this order:**
+
+1. **Service account:** run the scheduler under its own account, not SYSTEM (`.\\setup_windows_startup.ps1 -ServiceAccount "CORP\\svc_nexus_orch" -ServicePassword "..."`).
+
+2. **Folder permissions:** as Administrator run `.\\scripts\\lock_down_install_folder.ps1 -ServiceAccount "CORP\\svc_nexus_orch" -JobAccount "CORP\\svc_nexus_jobs"`. Only Administrators, SYSTEM and the service account can then read the folder; the program files become read-only for the service; the job account gets only `scripts`, `temp` and the Python interpreter. Add `-WhatIf` to preview.
+
+3. **Job account:** store a low-privilege account in the Vault and set `JOB_DEFAULT_RUN_AS_CREDENTIAL=<its name>`. Local jobs that name no Run-As account then run as it.
+
+4. **Enforce:** `JOB_RUN_AS_REQUIRED=true` refuses any local job that would still run as the service (the run fails with the reason and the script is not started). `JOB_ENV_MODE=allowlist` passes jobs only standard system variables. `JOB_SCRIPT_ROOTS=D:\\Jobs;E:\\Scripts` limits script files to those folders.
+
+
+All four settings are off by default so that an upgrade changes nothing until you choose to. **Limits:** running a job as another account exists only on Windows; on Linux or in a container, local jobs share the server's account, so run them on a separate worker (remote agent, SSH or WinRM). A job can always use the credentials attached to it, so attach only what it needs.
+
 ## [security] Why can I only open the console on the server itself (localhost), and how do I turn on HTTPS?
 
 The console carries passwords, session tokens and revealed vault secrets, so it is offered to other machines **only over HTTPS**. If the server has no certificate and no HTTPS proxy is declared, it listens on `127.0.0.1` only: it still runs every scheduled job and you can open it on the server itself at `http://localhost:8080`, where a red **Connection security** banner explains this. The same message is written to `logs/nexus_server.log` at startup.
