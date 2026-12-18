@@ -91,9 +91,28 @@ if ($LASTEXITCODE -ne 0) {
         Remove-Item $SecretTmp -Force -ErrorAction SilentlyContinue
     }
 }
-$ProjectNumber = (gcloud projects describe $ProjectId --format="value(projectNumber)").Trim()
+# The VM runs as its own service account, never the project's default Compute Engine account: job scripts on
+# the VM can use whatever identity it has, and the default account is usually a project Editor.
+# This one may connect to Cloud SQL, read the database password secret, and write logs and metrics.
+$VmServiceAccount = "nexus-scheduler-vm@$ProjectId.iam.gserviceaccount.com"
+gcloud iam service-accounts describe $VmServiceAccount --project=$ProjectId 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Creating service account $VmServiceAccount..." -ForegroundColor Yellow
+    gcloud iam service-accounts create nexus-scheduler-vm `
+        --display-name="NexusOrchestrator Windows VM" `
+        --project=$ProjectId
+    if ($LASTEXITCODE -ne 0) { throw "Could not create service account $VmServiceAccount." }
+    Start-Sleep -Seconds 15  # a new service account takes a few seconds to become usable in IAM bindings
+}
+foreach ($Role in @("roles/cloudsql.client", "roles/logging.logWriter", "roles/monitoring.metricWriter")) {
+    gcloud projects add-iam-policy-binding $ProjectId `
+        --member="serviceAccount:$VmServiceAccount" `
+        --role=$Role `
+        --condition=None | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not grant $Role to $VmServiceAccount." }
+}
 gcloud secrets add-iam-policy-binding $DbPasswordSecret `
-    --member="serviceAccount:$ProjectNumber-compute@developer.gserviceaccount.com" `
+    --member="serviceAccount:$VmServiceAccount" `
     --role="roles/secretmanager.secretAccessor" `
     --project=$ProjectId | Out-Null
 
@@ -158,6 +177,8 @@ gcloud compute firewall-rules create allow-jobscheduler-8080 `
     --source-ranges=$AllowedSourceRanges `
     --target-tags=http-server 2>$null
 
+# --scopes=cloud-platform stays because Secret Manager has no narrower access scope. What the VM can actually
+# do is limited by the roles granted to its dedicated service account above, which is Google's recommended setup.
 Write-Host "[5/5] Provisioning Compute Engine Windows Server 2022 VM ($InstanceName)..." -ForegroundColor Yellow
 gcloud compute instances create $InstanceName `
     --project=$ProjectId `
@@ -168,6 +189,7 @@ gcloud compute instances create $InstanceName `
     --boot-disk-size=50GB `
     --boot-disk-type=pd-balanced `
     --tags=http-server,https-server `
+    --service-account=$VmServiceAccount `
     --scopes=cloud-platform `
     --metadata-from-file=windows-startup-script-ps1=$BootstrapTempFile `
     --metadata=cloud-sql-instance=$ConnectionName,db-password-secret=$DbPasswordSecret,db-name=$DbName,db-user=$DbUser

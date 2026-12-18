@@ -155,7 +155,7 @@ GCP_PROJECT_ID=company-jobscheduler-prod GCP_REGION=us-central1 ./gcp/deploy-clo
 
 The script is safe to re-run (it never replaces an existing secret or database). It:
 
-1. Enables the Cloud Run, Cloud SQL, Cloud Build and Secret Manager APIs.
+1. Enables the Cloud Run, Cloud SQL, Cloud Build, Secret Manager and Identity-Aware Proxy APIs.
 2. Creates the Cloud SQL instance `scheduler-postgres`, database `scheduler_db` and user `scheduler_user` with a random password, if they do not exist. **The default size is a pilot size** (`POSTGRES_15`, `db-f1-micro`); for production, create the instance yourself first at the size from section 1, or resize it afterwards.
 3. Builds the image from `gcp/Dockerfile` with Cloud Build. The container runs as an unprivileged user.
 4. Creates these Secret Manager secrets if missing, and lets the Cloud Run service account read them:
@@ -168,7 +168,7 @@ The script is safe to re-run (it never replaces an existing secret or database).
    | `scheduler-admin-password` | `DEFAULT_ADMIN_PASSWORD` | First `admin` sign-in. Used only while the database has no users |
    | `scheduler-db-password` | (not passed to the app) | Lets a re-run rebuild the database URL |
 
-5. Deploys one always-on instance: `--min-instances=1 --max-instances=1 --no-cpu-throttling`, with `APP_ENV=production` and `AUTH_REQUIRED=true`.
+5. Deploys one always-on instance behind Identity-Aware Proxy: `--no-allow-unauthenticated --iap --min-instances=1 --max-instances=1 --no-cpu-throttling`, with `APP_ENV=production` and `AUTH_REQUIRED=true`.
 
 **First sign-in:** user `admin`, password from:
 ```bash
@@ -177,8 +177,15 @@ gcloud secrets versions access latest --secret=scheduler-admin-password --projec
 Change it after signing in. The password is not written to Cloud Logging.
 
 Things to know:
-- **`--allow-unauthenticated`** only means Google does not put its own login in front of the URL; the application's sign-in still applies. To also limit who can reach the URL, use Cloud Run ingress settings or Identity-Aware Proxy.
-- **The runtime service account** defaults to the project's Compute Engine default account. Set `CLOUD_RUN_SERVICE_ACCOUNT` to use a dedicated one; it needs **Cloud SQL Client** (`roles/cloudsql.client`). The script grants it access to the secrets.
+- **The console sits behind Identity-Aware Proxy (IAP).** Only the Google accounts or groups you allow get as far as the application's own sign-in page, so people sign in twice: once with Google, once with their NexusOrchestrator account. Pass the people or groups to let through when you deploy (`IAP_ACCESS_MEMBERS="group:nexus-users@example.com"` for the Bash script, `-IapAccessMembers "group:nexus-users@example.com"` for PowerShell), or add them later:
+  ```bash
+  gcloud iap web add-iam-policy-binding --region=us-central1 --resource-type=cloud-run \
+    --service=cloud-job-scheduler --member=group:nexus-users@example.com --role=roles/iap.httpsResourceAccessor
+  ```
+  Until at least one member is added, nobody can open the console. Enabling IAP needs `roles/iap.admin`. If the project is not part of a Google organization, IAP must be switched on once in the Cloud Run console (Security tab) before the script can do it.
+- **Programs that call the API are also stopped by IAP.** A script or monitoring tool that uses a NexusOrchestrator API key against the Cloud Run URL must also present a Google identity that IAP allows (a service account added as a member). Plan for this before switching an existing public deployment.
+- **Opting out.** `ALLOW_PUBLIC=true` (Bash) or `-AllowPublic` (PowerShell) publishes the URL to the whole internet with only the application's password sign-in in front of it. Do not use it for production.
+- **The runtime service account** is a dedicated one, `nexus-scheduler@PROJECT_ID.iam.gserviceaccount.com`, which the script creates. It can connect to Cloud SQL and read the four secrets, nothing else. Job scripts run with this identity, so never use the project's default Compute Engine account, which is usually a project Editor. Set `CLOUD_RUN_SERVICE_ACCOUNT` to use an account you created yourself; it needs **Cloud SQL Client** (`roles/cloudsql.client`). Creating the account needs `roles/iam.serviceAccountAdmin`.
 - **The container's disk is temporary.** Script files, watched folders and uploads on it are lost when the instance is replaced. Keep scripts inline in the job (stored in the database), or send file work to a remote worker or the Windows VM option.
 - **CPU must stay allocated** (`--no-cpu-throttling`). With throttling, schedules stop firing between web requests.
 
@@ -204,8 +211,11 @@ openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' | gcloud secrets create sche
 openssl rand -hex 48 | tr -d '\n' | gcloud secrets create scheduler-auth-key --data-file=-
 openssl rand -hex 16 | tr -d '\n' | gcloud secrets create scheduler-admin-password --data-file=-
 
-# 3. Let the runtime service account read them and reach the database
-RUN_SA="$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')-compute@developer.gserviceaccount.com"
+# 3. Create a dedicated runtime service account (not the default Compute Engine one, which job scripts
+#    would inherit), then let it read the secrets and reach the database
+RUN_SA="nexus-scheduler@${PROJECT_ID}.iam.gserviceaccount.com"
+gcloud iam service-accounts create nexus-scheduler --display-name="NexusOrchestrator Cloud Run runtime"
+sleep 15   # a new service account takes a few seconds to become usable
 for S in scheduler-database-url scheduler-master-key scheduler-auth-key scheduler-admin-password; do
   gcloud secrets add-iam-policy-binding $S --member="serviceAccount:${RUN_SA}" --role="roles/secretmanager.secretAccessor"
 done
@@ -216,16 +226,24 @@ gcloud artifacts repositories create scheduler-repo --repository-format=docker -
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/scheduler-repo/jobscheduler:latest"
 gcloud builds submit --config gcp/cloudbuild.build.yaml --substitutions "_IMAGE=${IMAGE}" .
 
-# 5. Deploy: one always-on instance, sign-in required, secrets from Secret Manager
+# 5. Deploy: one always-on instance, behind Identity-Aware Proxy, secrets from Secret Manager
+gcloud services enable iap.googleapis.com
 gcloud run deploy jobscheduler-app \
   --image $IMAGE --region $REGION --platform managed \
-  --allow-unauthenticated \
+  --no-allow-unauthenticated --iap \
   --service-account "$RUN_SA" \
   --add-cloudsql-instances $INSTANCE_CONN \
   --set-env-vars "APP_ENV=production,AUTH_REQUIRED=true,PORT=8080" \
   --set-secrets "DATABASE_URL=scheduler-database-url:latest,ENCRYPTION_MASTER_KEY=scheduler-master-key:latest,AUTH_SECRET_KEY=scheduler-auth-key:latest,DEFAULT_ADMIN_PASSWORD=scheduler-admin-password:latest" \
   --min-instances 1 --max-instances 1 --no-cpu-throttling \
   --cpu 2 --memory 4Gi
+
+# 6. Let IAP call the service, then let your people through IAP
+PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
+gcloud run services add-iam-policy-binding jobscheduler-app --region $REGION \
+  --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com" --role="roles/run.invoker"
+gcloud iap web add-iam-policy-binding --region=$REGION --resource-type=cloud-run --service=jobscheduler-app \
+  --member="group:nexus-users@example.com" --role="roles/iap.httpsResourceAccessor"
 ```
 
 #### Continuous deployment with Cloud Build

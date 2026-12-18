@@ -97,9 +97,11 @@ These are the same steps the script performs. The four sensitive values go into 
    ```
    Back up `scheduler-master-key`: it encrypts every stored credential, and they cannot be recovered without it.
 
-4. **Let the Cloud Run service account read the secrets and reach the database**:
+4. **Create a dedicated service account for the service, and let it read the secrets and reach the database** (job scripts run with this identity, so do not use the default Compute Engine account):
    ```bash
-   RUN_SA="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')-compute@developer.gserviceaccount.com"
+   RUN_SA="nexus-scheduler@${PROJECT_ID}.iam.gserviceaccount.com"
+   gcloud iam service-accounts create nexus-scheduler --display-name="NexusOrchestrator Cloud Run runtime"
+   sleep 15   # a new service account takes a few seconds to become usable
    for S in scheduler-database-url scheduler-master-key scheduler-auth-key scheduler-admin-password; do
        gcloud secrets add-iam-policy-binding "$S" --member="serviceAccount:${RUN_SA}" --role="roles/secretmanager.secretAccessor"
    done
@@ -112,13 +114,14 @@ These are the same steps the script performs. The four sensitive values go into 
    gcloud builds submit --config gcp/cloudbuild.build.yaml --substitutions "_IMAGE=${IMAGE}" .
    ```
 
-6. **Deploy to Cloud Run**: one always-on instance, sign-in required, secrets from Secret Manager:
+6. **Deploy to Cloud Run**: one always-on instance, behind Identity-Aware Proxy, secrets from Secret Manager:
    ```bash
+   gcloud services enable iap.googleapis.com
    gcloud run deploy cloud-job-scheduler \
        --image "$IMAGE" \
        --region "$REGION" \
        --platform managed \
-       --allow-unauthenticated \
+       --no-allow-unauthenticated --iap \
        --service-account "$RUN_SA" \
        --add-cloudsql-instances "$INSTANCE_CONN" \
        --set-env-vars "APP_ENV=production,AUTH_REQUIRED=true" \
@@ -128,13 +131,22 @@ These are the same steps the script performs. The four sensitive values go into 
        --cpu 1
    ```
 
-7. **Sign in** as `admin` with the generated password, then change it:
+7. **Let Identity-Aware Proxy call the service, then let your people through it** (nobody can open the console until a member is added):
+   ```bash
+   PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+   gcloud run services add-iam-policy-binding cloud-job-scheduler --region "$REGION" \
+       --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com" --role="roles/run.invoker"
+   gcloud iap web add-iam-policy-binding --region="$REGION" --resource-type=cloud-run --service=cloud-job-scheduler \
+       --member="group:nexus-users@example.com" --role="roles/iap.httpsResourceAccessor"
+   ```
+
+8. **Sign in** as `admin` with the generated password, then change it:
    ```bash
    gcloud secrets versions access latest --secret=scheduler-admin-password
    ```
 
 Notes:
-- `--allow-unauthenticated` only means Google does not put its own login in front of the URL. The application's own sign-in still applies.
+- The console sits behind Identity-Aware Proxy: people sign in with Google first, then with their NexusOrchestrator account. Programs that call the API with an API key must also present a Google identity that IAP allows. The deploy scripts take the members to allow (`IAP_ACCESS_MEMBERS`, `-IapAccessMembers`) and have an explicit opt-out for a public URL (`ALLOW_PUBLIC=true`, `-AllowPublic`), which is not for production.
 - Keep exactly one instance with `--no-cpu-throttling`. The scheduler runs inside the web process: two instances run every job twice, and a throttled CPU stops schedules firing between web requests.
 - The container's disk is temporary. Keep scripts inline in the job, which stores them in the database.
 

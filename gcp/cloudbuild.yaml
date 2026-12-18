@@ -28,9 +28,16 @@ steps:
       - '$_REGION'
       - '--platform'
       - 'managed'
-      - '--allow-unauthenticated'
+      # Behind Identity-Aware Proxy, never open to the internet. Who gets through IAP is set once by
+      # gcp/deploy-cloud-run.sh / .ps1 (or "gcloud iap web add-iam-policy-binding"), not on every build.
+      - '--no-allow-unauthenticated'
+      - '--iap'
       - '--add-cloudsql-instances'
       - '$_CLOUD_SQL_INSTANCE'
+      # Dedicated least-privilege runtime account, created by gcp/deploy-cloud-run.sh / .ps1.
+      # Never the default Compute Engine account, which job scripts would inherit.
+      - '--service-account'
+      - '$_RUN_SERVICE_ACCOUNT'
       - '--set-env-vars'
       - 'APP_ENV=production,AUTH_REQUIRED=true'
       # These four secrets are created by gcp/deploy-cloud-run.sh / .ps1 (run one of them once first).
@@ -48,6 +55,7 @@ substitutions:
   _SERVICE_NAME: 'cloud-job-scheduler'
   _REGION: 'us-central1'
   _CLOUD_SQL_INSTANCE: '' # e.g. project:region:instance-name
+  _RUN_SERVICE_ACCOUNT: 'nexus-scheduler@$PROJECT_ID.iam.gserviceaccount.com'
 
 images:
   - '$_IMAGE_NAME:$COMMIT_SHA'
