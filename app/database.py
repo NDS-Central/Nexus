@@ -378,6 +378,8 @@ def init_db() -> None:
             ("triggered_by", "VARCHAR(120)"),
             ("definition_sha256", "VARCHAR(64)"),
             ("ledger_id", "INTEGER"),
+            ("not_before", "TIMESTAMP"),
+            ("recovery_pending", "BOOLEAN DEFAULT FALSE"),
         ]
 
         audit_columns = [

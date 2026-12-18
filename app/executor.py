@@ -189,6 +189,7 @@ def terminate_process_tree(process: Optional[asyncio.subprocess.Process]) -> Non
                 ["taskkill", "/F", "/T", "/PID", str(process.pid)],
                 capture_output=True,
                 check=False,
+                timeout=20,
             )
         elif not IS_WINDOWS and process.pid:
             try:

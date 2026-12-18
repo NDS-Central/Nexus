@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 from typing import Optional, Set, Dict, Tuple, List, Any
 from croniter import croniter
+from sqlalchemy import or_
 
 from app.config import settings
 from app.database import get_db_context
@@ -19,6 +20,7 @@ from app.models import (
 )
 from app.executor import run_script, RunAsAccount, cancel_live_run, get_live_run_snapshot
 from app.audit import job_definition_sha256, prune_run_ledger
+from app.leader import SchedulerLease
 from app.security import log_audit_event, vault_crypto
 from app.license_service import automatic_runs_blocked
 
@@ -35,8 +37,32 @@ DAY_NAME_TO_WEEKDAY = {
 }
 
 
+# How long one look at a watched folder may take before the scheduler stops waiting for it.
+FOLDER_SCAN_TIMEOUT_SECONDS = 30
+
+
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def scan_watch_folder(folder: str, pattern: str) -> List[Tuple[str, float]]:
+    """Files in a watched folder that match the pattern, as (full path, modified time). Runs on a worker thread."""
+    root = Path(folder)
+    if not root.exists() or not root.is_dir():
+        return []
+    found: List[Tuple[str, float]] = []
+    for entry in root.iterdir():
+        try:
+            if entry.is_file() and fnmatch.fnmatch(entry.name, pattern):
+                found.append((str(entry.resolve()), entry.stat().st_mtime))
+        except OSError:
+            continue  # the file went away between listing and reading it
+    return found
+
+
+def files_ready(paths: List[str]) -> List[str]:
+    """Which of these files have finished being written. Runs on a worker thread."""
+    return [p for p in paths if is_file_ready(Path(p))]
 
 
 def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -486,10 +512,28 @@ class JobSchedulerEngine:
         self._job_tasks: Set[asyncio.Task] = set()
         self._retry_tasks: Set[asyncio.Task] = set()
         self._active_run_ids: Set[int] = set()
+        # Single-scheduler lease (app/leader.py): the three loops run only while this process holds it.
+        self._lease: Optional[SchedulerLease] = None
+        self._leader_task: Optional[asyncio.Task] = None
+        self._is_leader: bool = False
+        self._stopping: bool = False
+        # Runs this process stopped itself (shutdown, or losing the lease), as opposed to an operator's Stop.
+        self._interrupted_run_ids: Set[int] = set()
+        self._scans_in_flight: Set[str] = set()
 
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def is_leader(self) -> bool:
+        return self._is_leader
+
+    @property
+    def role(self) -> str:
+        if not self._running:
+            return "stopped"
+        return "active" if self._is_leader else "standby"
 
     def get_queue_stats(self, queue_id: int) -> Tuple[int, int]:
         """Returns (active_running_count, waiting_queued_count) for a BatchQueue."""
@@ -508,18 +552,18 @@ class JobSchedulerEngine:
         if self._running:
             return
         self._running = True
+        self._stopping = False
         self._queue_wakeup = asyncio.Event()
+        self._lease = SchedulerLease()
+        self._leader_task = asyncio.create_task(self._leadership_loop())
+
+    def _start_loops(self) -> None:
         self._loop_task = asyncio.create_task(self._scheduler_loop())
         self._file_watcher_task = asyncio.create_task(self._file_watcher_loop())
         self._queue_dispatcher_task = asyncio.create_task(self._queue_dispatcher_loop())
         logger.info("NexusOrchestrator loops (Schedule, File Watcher, Batch Queue Dispatcher, Downtime Monitor) started.")
 
-    async def stop(self):
-        if not self._running:
-            return
-        self._running = False
-        if self._queue_wakeup:
-            self._queue_wakeup.set()
+    async def _stop_loops(self) -> None:
         for task in (self._loop_task, self._file_watcher_task, self._queue_dispatcher_task):
             if task:
                 task.cancel()
@@ -527,22 +571,86 @@ class JobSchedulerEngine:
                     await task
                 except asyncio.CancelledError:
                     pass
+        self._loop_task = self._file_watcher_task = self._queue_dispatcher_task = None
+
+    async def _leadership_loop(self) -> None:
+        """
+        Runs the scheduler loops only while this process holds the single-scheduler lease. Without the lease the
+        process is a standby: it serves the console and API and keeps trying to take over.
+        """
+        lease = self._lease
+        assert lease is not None
+        last_reason = None
+        while self._running:
+            if settings.SCHEDULER_SINGLE_INSTANCE_LOCK:
+                acquired, reason = await asyncio.to_thread(lease.try_acquire)
+            else:
+                acquired, reason = True, "single-instance lock is disabled"
+            if not acquired:
+                if reason.split(";")[0] != last_reason:
+                    last_reason = reason.split(";")[0]
+                    logger.warning(f"Scheduler on STANDBY (no jobs will be started by this process): {reason}")
+                await asyncio.sleep(min(5.0, max(1.0, lease.ttl / 6.0)))
+                continue
+
+            last_reason = None
+            logger.info(f"This process is now the active scheduler ({lease.instance_id}): {reason}.")
+            if settings.SCHEDULER_SINGLE_INSTANCE_LOCK:
+                lease.start_heartbeat()
+            self._is_leader = True
+            self._start_loops()
+            while self._running and not lease.lost.is_set():
+                await asyncio.sleep(1.0)
+            if not self._running:
+                return
+            # The lease was lost while running: another process is, or is about to be, the scheduler. Stop
+            # everything here so the two never run the same job.
+            logger.error("Scheduler lease LOST: stopping this process's schedules and running jobs; returning to standby.")
+            self._is_leader = False
+            await self._stop_loops()
+            await self._interrupt_running_jobs("scheduler handover")
+            lease.reset_after_loss()
+
+    async def _interrupt_running_jobs(self, actor: str) -> None:
+        """Stops scripts this process is running. Left alone they would keep running with nobody watching them."""
+        if not self._job_tasks:
+            return
+        for rid in list(self._active_run_ids):
+            try:
+                self._interrupted_run_ids.add(rid)
+                if cancel_live_run(rid, actor=actor):
+                    logger.warning(f"{actor}: stopping running job (run_id={rid}).")
+            except Exception as stop_err:
+                logger.error(f"{actor}: could not stop run {rid}: {stop_err}")
+        _, still_running = await asyncio.wait(list(self._job_tasks), timeout=30)
+        if still_running:
+            logger.error(f"{actor}: {len(still_running)} job(s) did not finish recording their result in time.")
+
+    async def stop(self):
+        if not self._running:
+            return
+        self._running = False
+        self._stopping = True
+        if self._queue_wakeup:
+            self._queue_wakeup.set()
+        if self._leader_task:
+            self._leader_task.cancel()
+            try:
+                await self._leader_task
+            except asyncio.CancelledError:
+                pass
+            self._leader_task = None
+        await self._stop_loops()
 
         for retry_task in list(self._retry_tasks):
             retry_task.cancel()
 
-        # Stop scripts that are still running. Left alone they would keep running with nobody watching them,
-        # be recorded as "failed" at the next start, and could then be started a second time by misfire recovery.
-        if self._job_tasks:
-            for rid in list(self._active_run_ids):
-                try:
-                    if cancel_live_run(rid, actor="server shutdown"):
-                        logger.warning(f"Shutdown: stopping running job (run_id={rid}).")
-                except Exception as stop_err:
-                    logger.error(f"Shutdown: could not stop run {rid}: {stop_err}")
-            _, still_running = await asyncio.wait(list(self._job_tasks), timeout=20)
-            if still_running:
-                logger.error(f"Shutdown: {len(still_running)} job(s) did not finish recording their result in time.")
+        # Runs stopped here are recorded as interrupted failures; their alert, retry and on-failure chain are
+        # carried out at the next start (see _recover_interrupted_runs).
+        await self._interrupt_running_jobs("server shutdown")
+        self._is_leader = False
+        if self._lease is not None:
+            await asyncio.to_thread(self._lease.release)
         logger.info("NexusOrchestrator stopped.")
 
     def _record_heartbeat(self, db, now: datetime) -> Optional[datetime]:
@@ -643,16 +751,60 @@ class JobSchedulerEngine:
 
         return {"recovered": recovered_runs, "missed_logged": logged_missed}
 
+    async def _recover_interrupted_runs(self) -> int:
+        """
+        Runs that were executing when the server stopped (a crash, a restart or a deploy) are failures like any
+        other: the job's status is updated, the failure alert is sent, and the job's own retry and on-failure
+        settings are applied. Covers both rows still marked 'running' (unclean stop) and rows a clean shutdown
+        recorded as interrupted.
+        """
+        interrupted: List[Dict[str, Any]] = []
+        with get_db_context() as db:
+            rows = db.query(JobRun).filter(
+                or_(JobRun.status == "running", JobRun.recovery_pending == True)  # noqa: E712
+            ).order_by(JobRun.id.asc()).all()
+            for run in rows:
+                if run.status == "running":
+                    run.status = "failed"
+                    run.finished_at = utcnow()
+                    run.error_message = "Interrupted: the server stopped or restarted while this job was running."
+                run.recovery_pending = False
+                job = db.query(Job).filter(Job.id == run.job_id).first()
+                if not job:
+                    continue
+                job.last_status = "failed"
+                params: Dict[str, Any] = {}
+                try:
+                    params = json.loads(run.runtime_params) if run.runtime_params else {}
+                except ValueError:
+                    params = {}
+                interrupted.append({
+                    "job_id": job.id, "run_id": run.id, "job_name": job.name,
+                    "retry_attempt": run.retry_attempt or 0, "max_retries": job.max_retries or 0,
+                    "retry_delay": job.retry_delay_seconds if job.retry_delay_seconds is not None else 10, "triggered_file": run.triggered_file,
+                    "runtime_params": params, "on_failure": job.get_on_failure_job_ids_list(),
+                })
+        for item in interrupted:
+            logger.warning(
+                f"Run {item['run_id']} of job #{item['job_id']} ('{item['job_name']}') was interrupted by a server stop; "
+                "applying its failure alert and retry settings."
+            )
+            try:
+                await self._handle_run_outcome(
+                    job_id=item["job_id"], run_record_id=item["run_id"], status="failed",
+                    retry_attempt=item["retry_attempt"], max_retries=item["max_retries"], retry_delay=item["retry_delay"],
+                    triggered_file=item["triggered_file"], runtime_params=item["runtime_params"],
+                    on_success_targets=[], on_failure_targets=item["on_failure"], upstream_job_name=item["job_name"],
+                )
+            except Exception as rec_err:
+                logger.error(f"Could not apply failure handling to interrupted run {item['run_id']}: {rec_err}", exc_info=True)
+        return len(interrupted)
+
     async def _scheduler_loop(self):
         """Startup misfire recovery followed by periodic schedule checks."""
         try:
-            # Clean up any stale 'running' records from an unclean server crash/power loss
+            await self._recover_interrupted_runs()
             with get_db_context() as db:
-                crashed_runs = db.query(JobRun).filter(JobRun.status == "running").all()
-                for cr in crashed_runs:
-                    cr.status = "failed"
-                    cr.finished_at = utcnow()
-                    cr.error_message = "Server stopped or restarted unexpectedly while job was executing."
                 prune_job_runs(db)
             await self.check_and_recover_missed_jobs()
         except Exception as startup_err:
@@ -815,6 +967,26 @@ class JobSchedulerEngine:
         for job_id, trig in jobs_to_enqueue:
             await self.enqueue_job(job_id, trigger_type=trig)
 
+    async def _run_folder_scan(self, scan_key: str, func, *args) -> Optional[list]:
+        """
+        Runs a folder check on a worker thread and waits a limited time for it. If the folder does not answer
+        (an unreachable share can hang for minutes) the check is left to finish in the background and that
+        folder is not looked at again until it has.
+        """
+        self._scans_in_flight.add(scan_key)
+        task = asyncio.ensure_future(asyncio.to_thread(func, *args))
+        task.add_done_callback(lambda t, k=scan_key: (self._scans_in_flight.discard(k), t.exception() if not t.cancelled() else None))
+        done, _ = await asyncio.wait({task}, timeout=FOLDER_SCAN_TIMEOUT_SECONDS)
+        if not done:
+            logger.warning(
+                f"Watched folder did not answer within {FOLDER_SCAN_TIMEOUT_SECONDS}s and is skipped until it does: {scan_key.split('|')[0]}"
+            )
+            return None
+        if task.exception() is not None:
+            logger.debug(f"Error scanning folder {scan_key.split('|')[0]}: {task.exception()}")
+            return None
+        return task.result()
+
     async def _file_watcher_loop(self):
         """Scans watched directories (including inherited Customer default_watch_folder) for incoming files."""
         while self._running:
@@ -825,11 +997,17 @@ class JobSchedulerEngine:
             await asyncio.sleep(2)
 
     async def _check_file_triggers(self):
+        """
+        Three short steps so a slow or unreachable folder (a network share, say) cannot freeze the console and
+        every other schedule: read the watch settings from the database, look at the folders on worker threads,
+        then go back to the database to record what was found.
+        """
         now = utcnow()
-        to_trigger: List[Tuple[int, str]] = []
         if automatic_runs_blocked():
             return  # license stopped: leave incoming files untouched; they are picked up once a valid key is applied
 
+        # 1. Which folders to look at (database only, no file access)
+        watches: List[Dict[str, Any]] = []
         with get_db_context() as db:
             enabled_jobs = db.query(Job).filter(Job.is_enabled == True).all()
 
@@ -857,57 +1035,88 @@ class JobSchedulerEngine:
                 if active_mw is not None and (active_mw.behavior or "hold").lower() == "hold":
                     # Leave file untouched in incoming folder until blackout window ends
                     continue
+                skip_window = None
+                if active_mw is not None and (active_mw.behavior or "hold").lower() == "skip":
+                    skip_window = active_mw.name
 
-                folder = Path(effective_watch)
-                if not folder.exists() or not folder.is_dir():
+                watches.append({
+                    "job_id": job.id, "job_name": job.name, "folder": str(effective_watch),
+                    "pattern": job.watch_pattern or "*.*", "skip_window": skip_window,
+                })
+
+        # 2. Look at each folder on a worker thread, with a time limit
+        to_trigger: List[Tuple[int, str]] = []
+        for watch in watches:
+            scan_key = f"{watch['folder']}|{watch['pattern']}"
+            if scan_key in self._scans_in_flight:
+                continue  # the previous look at this folder has still not come back
+            found = await self._run_folder_scan(scan_key, scan_watch_folder, watch["folder"], watch["pattern"])
+            if not found:
+                continue
+
+            job_id = watch["job_id"]
+            candidates: List[Tuple[str, float]] = []
+            unseen: List[Tuple[str, float]] = []
+            for file_str, mtime in found:
+                cache_key = (job_id, file_str)
+                if cache_key in self._processed_files:
+                    if self._processed_files[cache_key] != mtime:
+                        candidates.append((file_str, mtime))
+                else:
+                    unseen.append((file_str, mtime))
+
+            # First sight since the server started: if this exact file was already handled (or is waiting/running)
+            # and has not changed since, do not start it again after a restart.
+            if unseen:
+                with get_db_context() as db:
+                    for file_str, mtime in unseen:
+                        prior = db.query(JobRun.queued_at).filter(
+                            JobRun.job_id == job_id,
+                            JobRun.triggered_file == file_str,
+                            JobRun.status.in_(["success", "running", "queued"]),
+                        ).order_by(JobRun.id.desc()).first()
+                        prior_at = ensure_utc(prior[0]) if prior and prior[0] else None
+                        if prior_at is not None and prior_at.timestamp() >= mtime:
+                            self._processed_files[(job_id, file_str)] = mtime
+                        else:
+                            candidates.append((file_str, mtime))
+            if not candidates:
+                continue
+
+            # The readiness check waits 0.25s per file and opens the file: also off the event loop.
+            ready = await self._run_folder_scan(scan_key, files_ready, [c[0] for c in candidates])
+            if not ready:
+                continue
+            ready_set = set(ready)
+
+            # 3. Record what was found
+            skipped: List[str] = []
+            for file_str, mtime in candidates:
+                if file_str not in ready_set:
                     continue
-
-                pattern = job.watch_pattern or "*.*"
-                try:
-                    for entry in folder.iterdir():
-                        if entry.is_file() and fnmatch.fnmatch(entry.name, pattern):
-                            file_str = str(entry.resolve())
-                            mtime = entry.stat().st_mtime
-                            cache_key = (job.id, file_str)
-
-                            if cache_key in self._processed_files and self._processed_files[cache_key] == mtime:
-                                continue
-                            # First sight since the server started: if this exact file was already handled (or is
-                            # waiting/running) and has not changed since, do not start it again after a restart.
-                            if cache_key not in self._processed_files:
-                                prior = db.query(JobRun.queued_at).filter(
-                                    JobRun.job_id == job.id,
-                                    JobRun.triggered_file == file_str,
-                                    JobRun.status.in_(["success", "running", "queued"]),
-                                ).order_by(JobRun.id.desc()).first()
-                                prior_at = ensure_utc(prior[0]) if prior and prior[0] else None
-                                if prior_at is not None and prior_at.timestamp() >= mtime:
-                                    self._processed_files[cache_key] = mtime
-                                    continue
-                            # The readiness check waits 0.25s; run it off the event loop so a burst of
-                            # arriving files cannot freeze the web console and other schedules.
-                            if not await asyncio.to_thread(is_file_ready, entry):
-                                continue
-
-                            self._processed_files[cache_key] = mtime
-                            if active_mw is not None and (active_mw.behavior or "hold").lower() == "skip":
-                                db.add(JobRun(
-                                    job_id=job.id,
-                                    trigger_type="blackout_skipped",
-                                    triggered_file=file_str,
-                                    status="skipped",
-                                    queued_at=now,
-                                    started_at=now,
-                                    finished_at=now,
-                                    duration_seconds=0.0,
-                                    error_message=f"File trigger skipped during Maintenance Window '{active_mw.name}'.",
-                                ))
-                                job.last_status = "skipped"
-                                continue
-                            logger.info(f"File Trigger detected for Job {job.id} ('{job.name}'): {entry.name}")
-                            to_trigger.append((job.id, file_str))
-                except Exception as scan_err:
-                    logger.debug(f"Error scanning folder {folder}: {scan_err}")
+                self._processed_files[(job_id, file_str)] = mtime
+                if watch["skip_window"]:
+                    skipped.append(file_str)
+                    continue
+                logger.info(f"File Trigger detected for Job {job_id} ('{watch['job_name']}'): {os.path.basename(file_str)}")
+                to_trigger.append((job_id, file_str))
+            if skipped:
+                with get_db_context() as db:
+                    job = db.query(Job).filter(Job.id == job_id).first()
+                    for file_str in skipped:
+                        db.add(JobRun(
+                            job_id=job_id,
+                            trigger_type="blackout_skipped",
+                            triggered_file=file_str,
+                            status="skipped",
+                            queued_at=now,
+                            started_at=now,
+                            finished_at=now,
+                            duration_seconds=0.0,
+                            error_message=f"File trigger skipped during Maintenance Window '{watch['skip_window']}'.",
+                        ))
+                    if job:
+                        job.last_status = "skipped"
 
         for job_id, f_str in to_trigger:
             await self.enqueue_job(job_id, trigger_type="file_watch", triggered_file=f_str)
@@ -1034,6 +1243,7 @@ class JobSchedulerEngine:
         parent_run_id: Optional[int] = None,
         retry_attempt: int = 0,
         triggered_by: Optional[str] = None,
+        not_before: Optional[datetime] = None,
     ) -> Optional[int]:
         """
         Places a job execution into its assigned BatchQueue (Single-Thread FIFO or Multi-Thread Parallel)
@@ -1070,6 +1280,7 @@ class JobSchedulerEngine:
                 retry_attempt=retry_attempt,
                 triggered_by=triggered_by,
                 definition_sha256=job_definition_sha256(job),
+                not_before=not_before,
             )
             db.add(run_record)
             db.flush()
@@ -1191,9 +1402,14 @@ class JobSchedulerEngine:
             queues = {q.name: q for q in db.query(BatchQueue).all()}
             queued_runs = db.query(JobRun).filter(JobRun.status == "queued").order_by(JobRun.id.asc()).all()
 
+            dispatch_now = utcnow()
             for run_rec in queued_runs:
                 if total_active >= settings.MAX_CONCURRENT_JOBS:
                     break
+
+                # A retry waits out its delay as a queued row, so it survives a restart.
+                if run_rec.not_before is not None and ensure_utc(run_rec.not_before) > dispatch_now:
+                    continue
 
                 # Prevent the exact same job definition from colliding with an already-running instance of itself
                 if run_rec.job_id in self._running_jobs:
@@ -1220,13 +1436,19 @@ class JobSchedulerEngine:
                     # Queue is full (e.g., Single-Thread queue already running 1 job); wait in FIFO order!
                     continue
 
-                # Claim slot immediately before launching task
+                # Claim the run in the database first, with a conditional update: it only succeeds if the row is
+                # still 'queued', so two processes can never both start the same run.
+                claim_time = utcnow()
+                claimed = db.query(JobRun).filter(JobRun.id == run_rec.id, JobRun.status == "queued").update(
+                    {"status": "running", "started_at": claim_time}, synchronize_session=False
+                )
+                if claimed != 1:
+                    continue
+                db.refresh(run_rec)
+
                 self._running_jobs.add(run_rec.job_id)
                 active_in_q.add(run_rec.id)
                 total_active += 1
-
-                run_rec.status = "running"
-                run_rec.started_at = utcnow()
                 if not job:
                     job = db.query(Job).filter(Job.id == run_rec.job_id).first()
                 if job:
@@ -1476,11 +1698,25 @@ class JobSchedulerEngine:
             on_failure_targets: List[int] = []
             upstream_job_name = f"job-{job_id}"
 
+            # A run this process stopped itself (shutdown or losing the scheduler lease) was not cancelled by
+            # anyone: it is an interrupted failure.
+            interrupted = result.status == "cancelled" and run_record_id in self._interrupted_run_ids
+            self._interrupted_run_ids.discard(run_record_id)
+            if interrupted:
+                result.status = "failed"
+                result.error_message = "Interrupted: the server was stopped while this job was running."
+
             with get_db_context() as db:
                 run_rec = db.query(JobRun).filter(JobRun.id == run_record_id).first()
                 target_job = db.query(Job).filter(Job.id == job_id).first()
 
+                if interrupted and run_rec and run_rec.status != "running":
+                    # Another scheduler already took this run over and recorded it; leave its record alone.
+                    return
+
                 if run_rec:
+                    # On a clean shutdown the alert / retry / on-failure chain is left for the next start.
+                    run_rec.recovery_pending = bool(interrupted and self._stopping)
                     run_rec.status = result.status
                     run_rec.finished_at = result.finished_at
                     run_rec.duration_seconds = result.duration_seconds
@@ -1500,6 +1736,8 @@ class JobSchedulerEngine:
                         target_job.next_run_at = calculate_job_next_run(db, target_job)
 
             logger.info(f"Completed job {job_id} (run_id={run_record_id}, status={result.status}, duration={result.duration_seconds}s)")
+            if interrupted:
+                return
 
             # 8. Post-Execution File Archiving / Deletion
             if triggered_file and result.status == "success" and os.path.exists(triggered_file):
@@ -1512,7 +1750,8 @@ class JobSchedulerEngine:
                         if dest_path.exists():
                             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                             dest_path = dest_folder / f"{src_file.stem}_{timestamp}{src_file.suffix}"
-                        shutil.move(str(src_file), str(dest_path))
+                        # A move across volumes copies the whole file: keep it off the event loop.
+                        await asyncio.to_thread(shutil.move, str(src_file), str(dest_path))
                         logger.info(f"Archived triggered file to: {dest_path}")
                     elif watch_action == "delete":
                         src_file.unlink()
@@ -1520,59 +1759,14 @@ class JobSchedulerEngine:
                 except Exception as post_err:
                     logger.error(f"Failed post-action '{watch_action}' on file {triggered_file}: {post_err}")
 
-            # 9. Retry on failure if configured; otherwise dispatch Error Alert Email/SMS & Downstream DAG Workflows
-            # Retry up to max_retries times (a timeout counts as a failure). Each retry run records its attempt
-            # number, so the count survives however many retries there are.
-            will_retry = result.status in ("failed", "timeout") and retry_attempt < (max_retries or 0)
-            if will_retry:
-                logger.info(
-                    f"Job {job_id} {result.status}. Scheduling retry {retry_attempt + 1} of {max_retries} in {retry_delay} seconds..."
-                )
-                retry_task = asyncio.create_task(
-                    self._delayed_retry(job_id, retry_delay, triggered_file, runtime_params_dict, retry_attempt + 1)
-                )
-                self._retry_tasks.add(retry_task)
-                retry_task.add_done_callback(self._retry_tasks.discard)
-
-            if result.status in ("failed", "timeout") and (not will_retry or settings.SMTP_ALERT_ON_EACH_RETRY):
-                try:
-                    from app.notifications import notify_job_error_async
-                    await notify_job_error_async(job_id, run_record_id)
-                except Exception as notify_err:
-                    logger.error(f"Error notification hook failed for job {job_id}: {notify_err}")
-
-            # 9b. Trigger Downstream DAG Workflow Chains (On-Success or On-Failure after retries)
-            dag_targets: List[Tuple[int, str]] = []
-            if result.status == "success" and on_success_targets:
-                dag_targets = [(tid, "dependency_success") for tid in on_success_targets]
-            elif result.status in ("failed", "timeout") and not will_retry and on_failure_targets:
-                dag_targets = [(tid, "dependency_failure") for tid in on_failure_targets]
-
-            if dag_targets:
-                chain_params = {
-                    "UPSTREAM_JOB_ID": str(job_id),
-                    "UPSTREAM_JOB_NAME": upstream_job_name,
-                    "UPSTREAM_RUN_ID": str(run_record_id),
-                    "UPSTREAM_STATUS": result.status,
-                }
-                if triggered_file:
-                    chain_params["UPSTREAM_FILE"] = triggered_file
-                for downstream_id, dep_trigger in dag_targets:
-                    with get_db_context() as db:
-                        ds_job = db.query(Job).filter(Job.id == downstream_id).first()
-                        if not ds_job or not ds_job.is_enabled:
-                            continue
-                        if ds_job.customer_id:
-                            ds_cust = db.query(Customer).filter(Customer.id == ds_job.customer_id).first()
-                            if ds_cust and ds_cust.is_paused:
-                                continue
-                    logger.info(f"DAG Workflow Chain: {upstream_job_name} ({result.status}) -> enqueueing Job #{downstream_id} ({dep_trigger})")
-                    await self.enqueue_job(
-                        downstream_id,
-                        trigger_type=dep_trigger,
-                        runtime_params=chain_params,
-                        parent_run_id=run_record_id,
-                    )
+            # 9. Retry, failure alert and downstream workflow chain
+            await self._handle_run_outcome(
+                job_id=job_id, run_record_id=run_record_id, status=result.status,
+                retry_attempt=retry_attempt, max_retries=max_retries or 0, retry_delay=retry_delay,
+                triggered_file=triggered_file, runtime_params=runtime_params_dict,
+                on_success_targets=on_success_targets, on_failure_targets=on_failure_targets,
+                upstream_job_name=upstream_job_name,
+            )
 
         except Exception as e:
             logger.error(f"Unexpected error executing job {job_id} (run {run_record_id}): {e}", exc_info=True)
@@ -1604,22 +1798,82 @@ class JobSchedulerEngine:
             if self._queue_wakeup:
                 self._queue_wakeup.set()
 
-    async def _delayed_retry(
+    async def _handle_run_outcome(
         self,
+        *,
         job_id: int,
-        delay_seconds: int,
-        triggered_file: Optional[str] = None,
-        runtime_params: Optional[Dict[str, Any]] = None,
-        retry_attempt: int = 1,
-    ):
-        await asyncio.sleep(delay_seconds)
-        await self.enqueue_job(
-            job_id,
-            trigger_type="retry",
-            triggered_file=triggered_file,
-            runtime_params=runtime_params,
-            retry_attempt=retry_attempt,
-        )
+        run_record_id: int,
+        status: str,
+        retry_attempt: int,
+        max_retries: int,
+        retry_delay: int,
+        triggered_file: Optional[str],
+        runtime_params: Optional[Dict[str, Any]],
+        on_success_targets: List[int],
+        on_failure_targets: List[int],
+        upstream_job_name: str,
+    ) -> None:
+        """
+        What follows a finished run: a retry if the job allows one, the failure alert, and the downstream workflow
+        chain. Used after a normal run and, at startup, for runs that a server stop interrupted.
+        """
+        # Retry up to max_retries times (a timeout counts as a failure). Each retry run records its attempt
+        # number, so the count survives however many retries there are. The retry is a queued row that may not
+        # start before its delay has passed, so a restart during the delay does not lose it.
+        will_retry = status in ("failed", "timeout") and retry_attempt < (max_retries or 0)
+        if will_retry:
+            logger.info(
+                f"Job {job_id} {status}. Scheduling retry {retry_attempt + 1} of {max_retries} in {retry_delay} seconds..."
+            )
+            await self.enqueue_job(
+                job_id,
+                trigger_type="retry",
+                triggered_file=triggered_file,
+                runtime_params=runtime_params or None,
+                retry_attempt=retry_attempt + 1,
+                parent_run_id=run_record_id,
+                not_before=utcnow() + timedelta(seconds=max(0, retry_delay or 0)),
+            )
+
+        if status in ("failed", "timeout") and (not will_retry or settings.SMTP_ALERT_ON_EACH_RETRY):
+            try:
+                from app.notifications import notify_job_error_async
+                await notify_job_error_async(job_id, run_record_id)
+            except Exception as notify_err:
+                logger.error(f"Error notification hook failed for job {job_id}: {notify_err}")
+
+        # Downstream workflow chain (on success, or on failure once retries are used up)
+        dag_targets: List[Tuple[int, str]] = []
+        if status == "success" and on_success_targets:
+            dag_targets = [(tid, "dependency_success") for tid in on_success_targets]
+        elif status in ("failed", "timeout") and not will_retry and on_failure_targets:
+            dag_targets = [(tid, "dependency_failure") for tid in on_failure_targets]
+
+        if dag_targets:
+            chain_params = {
+                "UPSTREAM_JOB_ID": str(job_id),
+                "UPSTREAM_JOB_NAME": upstream_job_name,
+                "UPSTREAM_RUN_ID": str(run_record_id),
+                "UPSTREAM_STATUS": status,
+            }
+            if triggered_file:
+                chain_params["UPSTREAM_FILE"] = triggered_file
+            for downstream_id, dep_trigger in dag_targets:
+                with get_db_context() as db:
+                    ds_job = db.query(Job).filter(Job.id == downstream_id).first()
+                    if not ds_job or not ds_job.is_enabled:
+                        continue
+                    if ds_job.customer_id:
+                        ds_cust = db.query(Customer).filter(Customer.id == ds_job.customer_id).first()
+                        if ds_cust and ds_cust.is_paused:
+                            continue
+                logger.info(f"DAG Workflow Chain: {upstream_job_name} ({status}) -> enqueueing Job #{downstream_id} ({dep_trigger})")
+                await self.enqueue_job(
+                    downstream_id,
+                    trigger_type=dep_trigger,
+                    runtime_params=chain_params,
+                    parent_run_id=run_record_id,
+                )
 
 
 scheduler_engine = JobSchedulerEngine()

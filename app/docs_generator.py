@@ -526,7 +526,7 @@ GCP_PROJECT_ID=PROJECT_ID ./gcp/deploy-cloud-run.sh"""
     story.append(Paragraph(gcp_steps.replace('\n', '<br/>').replace(' ', '&nbsp;'), code_style))
     story.append(Paragraph(
         "<b>Use the script for the deploy step.</b> The scheduler runs inside the web process, so the script deploys exactly one always-on "
-        "instance (<code>--min-instances=1 --max-instances=1 --no-cpu-throttling</code>): a second instance would run every job twice. "
+        "instance (<code>--min-instances=1 --max-instances=1 --no-cpu-throttling</code>): only one process schedules against a database. A second instance pointed at the same database stays on standby (console and API only) and takes over if the first stops renewing its lease. "
         "It sets <code>AUTH_REQUIRED=true</code> and keeps the database URL, the vault master key, the session signing key and the first "
         "admin password in Secret Manager. Read the first password with "
         "<code>gcloud secrets versions access latest --secret=scheduler-admin-password</code>. The container runs as an unprivileged user. "

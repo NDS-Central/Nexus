@@ -198,7 +198,14 @@ def get_dashboard():
 
 @app.get("/health", tags=["System"])
 def health_check():
-    return {"status": "ok", "app": settings.APP_NAME, "version": APP_VERSION}
+    # "active" = this process is the one scheduler; "standby" = another process holds the scheduler lease and
+    # this one only serves the console and API; "stopped" = the engine is not running.
+    return {
+        "status": "ok",
+        "app": settings.APP_NAME,
+        "version": APP_VERSION,
+        "scheduler": scheduler_engine.role,
+    }
 
 
 # Documentation assets live OUTSIDE the public /static mount so they can only be fetched via the
