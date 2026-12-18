@@ -12,7 +12,11 @@ param (
     [string]$InstanceName = "scheduler-postgres",
     [string]$DbName = "scheduler_db",
     [string]$DbUser = "scheduler_user",
-    [string]$ServiceName = "cloud-job-scheduler"
+    [string]$ServiceName = "cloud-job-scheduler",
+    # Members allowed through Identity-Aware Proxy, e.g. "group:nexus-users@example.com","user:a@example.com"
+    [string[]]$IapAccessMembers = @(),
+    # Explicit opt-out: publish the URL to the internet with no IAP in front of it (not recommended).
+    [switch]$AllowPublic
 )
 
 if (-not $ProjectId) {
@@ -32,7 +36,18 @@ gcloud services enable `
     sqladmin.googleapis.com `
     cloudbuild.googleapis.com `
     secretmanager.googleapis.com `
+    iap.googleapis.com `
     --project=$ProjectId
+
+# Who can reach the console. By default it sits behind Google Identity-Aware Proxy (IAP): only the Google
+# accounts or groups you allow get as far as the application's own sign-in page. The console runs scripts with
+# stored credentials, so it should not be open to the whole internet behind a password alone.
+if ($AllowPublic) {
+    Write-Warning "-AllowPublic: the console will be reachable by anyone on the internet."
+    $AccessFlags = @("--allow-unauthenticated", "--no-iap")
+} else {
+    $AccessFlags = @("--no-allow-unauthenticated", "--iap")
+}
 
 function New-RandomHex([int]$Bytes) {
     $buf = New-Object byte[] $Bytes
@@ -111,8 +126,29 @@ Confirm-Secret "scheduler-master-key" $MasterKey
 Confirm-Secret "scheduler-auth-key" (New-RandomHex 48)
 Confirm-Secret "scheduler-admin-password" (New-RandomHex 16)
 
-$ProjectNumber = (gcloud projects describe $ProjectId --format="value(projectNumber)").Trim()
-$RunServiceAccount = if ($env:CLOUD_RUN_SERVICE_ACCOUNT) { $env:CLOUD_RUN_SERVICE_ACCOUNT } else { "$ProjectNumber-compute@developer.gserviceaccount.com" }
+# The service runs as its own service account, never the project's default Compute Engine account: job scripts
+# can use whatever identity the container has, and the default account is usually a project Editor.
+# This one gets two things only: connect to Cloud SQL, and read the four secrets below.
+# Set CLOUD_RUN_SERVICE_ACCOUNT to use an account you created yourself (it needs roles/cloudsql.client).
+if ($env:CLOUD_RUN_SERVICE_ACCOUNT) {
+    $RunServiceAccount = $env:CLOUD_RUN_SERVICE_ACCOUNT
+} else {
+    $RunServiceAccount = "nexus-scheduler@$ProjectId.iam.gserviceaccount.com"
+    gcloud iam service-accounts describe $RunServiceAccount --project=$ProjectId 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Creating service account $RunServiceAccount..." -ForegroundColor Yellow
+        gcloud iam service-accounts create nexus-scheduler `
+            --display-name="NexusOrchestrator Cloud Run runtime" `
+            --project=$ProjectId
+        if ($LASTEXITCODE -ne 0) { throw "Could not create service account $RunServiceAccount." }
+        Start-Sleep -Seconds 15  # a new service account takes a few seconds to become usable in IAM bindings
+    }
+    gcloud projects add-iam-policy-binding $ProjectId `
+        --member="serviceAccount:$RunServiceAccount" `
+        --role="roles/cloudsql.client" `
+        --condition=None | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not grant roles/cloudsql.client to $RunServiceAccount." }
+}
 foreach ($Secret in @("scheduler-database-url", "scheduler-master-key", "scheduler-auth-key", "scheduler-admin-password")) {
     gcloud secrets add-iam-policy-binding $Secret `
         --member="serviceAccount:$RunServiceAccount" `
@@ -126,7 +162,7 @@ gcloud run deploy $ServiceName `
     --image=$ImageName `
     --region=$Region `
     --platform="managed" `
-    --allow-unauthenticated `
+    @AccessFlags `
     --add-cloudsql-instances=$ConnectionName `
     --service-account=$RunServiceAccount `
     --set-env-vars="APP_ENV=production,AUTH_REQUIRED=true,PORT=8080" `
@@ -137,6 +173,36 @@ gcloud run deploy $ServiceName `
     --memory="1Gi" `
     --cpu="1" `
     --project=$ProjectId
+
+if ($LASTEXITCODE -ne 0) { throw "Cloud Run deployment failed." }
+
+if (-not $AllowPublic) {
+    # IAP itself must be allowed to call the service, and each person or group must be allowed through IAP.
+    $ProjectNumber = (gcloud projects describe $ProjectId --format="value(projectNumber)").Trim()
+    $IapAgent = "serviceAccount:service-$ProjectNumber@gcp-sa-iap.iam.gserviceaccount.com"
+    gcloud run services add-iam-policy-binding $ServiceName --region=$Region --project=$ProjectId `
+        --member=$IapAgent --role="roles/run.invoker" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        # The IAP service agent does not exist until it is first needed in a project; create it and try again.
+        gcloud beta services identity create --service=iap.googleapis.com --project=$ProjectId
+        Start-Sleep -Seconds 15
+        gcloud run services add-iam-policy-binding $ServiceName --region=$Region --project=$ProjectId `
+            --member=$IapAgent --role="roles/run.invoker" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not let Identity-Aware Proxy call the service (roles/run.invoker for $IapAgent)." }
+    }
+    $Members = @($IapAccessMembers | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($Member in $Members) {
+        gcloud iap web add-iam-policy-binding --project=$ProjectId --region=$Region `
+            --resource-type=cloud-run --service=$ServiceName `
+            --member=$Member --role="roles/iap.httpsResourceAccessor" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not grant IAP access to $Member." }
+        Write-Host "IAP access granted to $Member" -ForegroundColor Green
+    }
+    if (-not $Members) {
+        Write-Host "NOTE: nobody can open the console yet. Allow a person or group through IAP with:" -ForegroundColor Yellow
+        Write-Host "  gcloud iap web add-iam-policy-binding --project=$ProjectId --region=$Region --resource-type=cloud-run --service=$ServiceName --member=group:YOUR_GROUP@YOUR_DOMAIN --role=roles/iap.httpsResourceAccessor" -ForegroundColor Yellow
+    }
+}
 
 Write-Host "==================================================" -ForegroundColor Green
 Write-Host " Deployment completed successfully!               " -ForegroundColor Green

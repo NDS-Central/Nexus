@@ -48,6 +48,10 @@ class User(Base):
     role = Column(String(30), nullable=False, default="viewer")
     # auth_provider: "local", "active_directory", "oidc"
     auth_provider = Column(String(30), nullable=False, default="local")
+    # True when this AD/OIDC account gets its role from a Directory Role Mapping (auto-provisioned, or matched by
+    # a mapping at sign-in). Such an account is denied and disabled when no mapping matches any more, so removing
+    # someone from the mapped directory group really removes their access.
+    directory_provisioned = Column(Boolean, default=False, nullable=False)
     # Optional JSON list of Customer IDs restricting visibility/operations to specific Client Folders (None = All)
     allowed_customer_ids = Column(Text, nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)

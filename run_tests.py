@@ -31,6 +31,7 @@ OFFLINE = [
     "test_functional_fixes.py",
     "test_performance_fixes.py",
     "test_script_check.py",
+    "test_findings_quick_fixes.py",
 ]
 LIVE = [
     "battery_tests.py",

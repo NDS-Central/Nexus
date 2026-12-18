@@ -1794,7 +1794,7 @@ cd C:\NexusOrchestrator
                 </div>
                 <div>
                     <label class="block text-slate-300 mb-1">Username</label>
-                    <input type="text" id="login-username" required placeholder="admin, operator, or DOMAIN\username" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                    <input type="text" id="login-username" required placeholder="Username or DOMAIN\username" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                 </div>
                 <div>
                     <label class="block text-slate-300 mb-1">Password</label>
@@ -1804,9 +1804,6 @@ cd C:\NexusOrchestrator
                     <a href="/api/auth/oidc/login" id="btn-oidc-login" class="w-full py-2 rounded-lg bg-cyan-700 hover:bg-cyan-600 text-white font-semibold flex items-center justify-center">
                         <i aria-hidden="true" class="fa-brands fa-microsoft mr-2"></i> Sign In with Enterprise OIDC / Entra ID
                     </a>
-                </div>
-                <div class="text-[11px] text-slate-400">
-                    Local accounts: <code>admin / Admin123!</code>, <code>operator / Operator123!</code>, <code>viewer / Viewer123!</code>
                 </div>
                 <div class="flex justify-between pt-2">
                     <button type="button" onclick="handleLogout()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300">Clear Token</button>
