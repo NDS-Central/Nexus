@@ -12,8 +12,8 @@ if (Test-Path $OutDir) {
 }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
-$ExcludeDirs = @(".git", "licensing_service", ".venv", "__pycache__", "dist", "logs", "temp", "certs", ".pytest_cache")
-$ExcludeFiles = @(".env", ".master.key", ".auth_signing.key", "license_private.key", "LICENSING_RUNBOOK.md", "LICENSING_PHASE2_DESIGN.md", ".initial_admin_password.txt", "scheduler.db", "scheduler.db-journal", "scheduler.db-wal", "*.pyc", "*.log")
+$ExcludeDirs = @(".git", "licensing_service", ".venv", "__pycache__", "dist", "logs", "temp", "certs", ".pytest_cache", "node_modules", ".claude")
+$ExcludeFiles = @(".env", ".master.key", ".auth_signing.key", "license_private.key", "LICENSING_RUNBOOK.md", "LICENSING_PHASE2_DESIGN.md", ".initial_admin_password.txt", "scheduler.db", "scheduler.db-journal", "scheduler.db-wal", "scheduler.db-shm", "*.pyc", "*.log")
 
 & robocopy $ProjectDir $OutDir /E /XD $ExcludeDirs /XF $ExcludeFiles /NFL /NDL /NJH /NJS /NC /NS | Out-Null
 

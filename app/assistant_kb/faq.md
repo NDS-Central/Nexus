@@ -58,7 +58,7 @@ Yes. NexusOrchestrator supports **job flows** (also called job chains, dependenc
 
 Yes—all four are built into v2.3.0:
 
-• **Live Tail & 1-Click Stop:** Click **Live** / **Live Tail** on any running job to stream real-time `stdout`/`stderr` (via WebSocket + HTTP fallback compatible with IIS Reverse Proxy), or click the red **Stop** button to terminate the entire OS process tree immediately.
+• **Live Tail & 1-Click Stop:** Click **Live** / **Live Tail** on any running job to stream real-time `stdout`/`stderr` (via WebSocket + HTTP fallback compatible with IIS Reverse Proxy), or click the red **Stop** button to terminate the entire OS process tree immediately. While a job is still running the console shows the most recent 200,000 characters; the full stored log appears when it finishes.
 
 • **Maintenance Blackout Windows:** Add Weekly or One-Time blackout windows in Queues, Holidays, Blackouts & Vars to hold due jobs during server patching and release them automatically when maintenance ends.
 
@@ -80,7 +80,7 @@ Six native script types are supported out of the box:
 
 • **PowerShell (`.ps1`)** — Windows PowerShell 5.1 & PowerShell 7 (`pwsh`), including internal **WinSCP** FTP/FTPS/SFTP polling (`scripts/sample_winscp_ftp_poll.ps1`).
 
-• **Windows Batch (`.bat / .cmd`)** — Native `cmd.exe` batch processing.
+• **Windows Batch (`.bat / .cmd`)** — Native `cmd.exe` batch processing. Arguments containing spaces or symbols are quoted for you; read them in the script as `"%~1"`, `"%~2"`.
 
 • **Python (`.py`)** — Unbuffered Python 3 execution.
 
@@ -122,11 +122,14 @@ An **admin** creates users in **Vault & Access Control** (Scheduler Access Contr
 
 • **credential_rotator:** only the password-rotation API; meant for automation.
 
-**Domain users:** choose provider `active_directory` with no password; they sign in as `DOMAIN\\user`. You can also map AD groups to roles under SSO mappings. **Automation:** create an API key on the same screen and send it as an `X-API-Key` header. Once users exist, set `AUTH_REQUIRED=true` in `.env` so sign-in is enforced.
+**Domain users:** choose provider `active_directory` with no password; they sign in as `DOMAIN\\user`. You can also map AD groups to roles under SSO mappings. **Automation:** create an API key on the same screen and send it as an `X-API-Key` header.
+
+
+**Is sign-in on?** Yes by default on a production install: the Windows installer and the cloud deploy scripts set `AUTH_REQUIRED=true`, and it is also the default whenever `APP_ENV=production`. If `.env` says `AUTH_REQUIRED=false`, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.
 
 ## [security] What is the first-run admin password, and what happens after repeated failed sign-ins?
 
-**First run:** a brand-new install creates only the `admin` account with a **random password**, printed once on the console and saved to `.initial_admin_password.txt` (delete that file after signing in). Set `DEFAULT_ADMIN_PASSWORD` in `.env` to choose your own; well-known values such as `Admin123!` are ignored. No operator or viewer accounts are created for you.
+**First run:** a brand-new install creates only the `admin` account with a **random password**, saved to `.initial_admin_password.txt` in the install folder (delete that file after signing in). It is also shown on screen when the server is started by hand in a console window, but it is never written to service or container logs. On Google Cloud Run the deploy script keeps it in the `scheduler-admin-password` secret. Set `DEFAULT_ADMIN_PASSWORD` in `.env` to choose your own; well-known values such as `Admin123!` are ignored. No operator or viewer accounts are created for you.
 
 **Lockout:** 5 failed sign-ins for the same IP address and username lock that pair out for 15 minutes (HTTP 429), even with the correct password. Tune with `LOGIN_MAX_FAILURES` and `LOGIN_LOCKOUT_SECONDS`. Other users are not affected.
 
@@ -172,6 +175,9 @@ NexusOrchestrator records a persistent engine heartbeat in the database. As soon
 
 • **Skip & Log as 'Missed' Run** (records an audited `MISSED` entry without executing late).
 
+
+**Planned stop or restart:** stopping the service ends any job that is still running and records that run as **Cancelled** (server shutdown). It is not re-run automatically, so restart the service when nothing important is in flight.
+
 ## [scheduling] How do Customer Default Inheritance, {{VARIABLES}}, and Interactive Runtime Prompts work together?
 
 Define default server names, script/watch/archive folders, domain accounts, queues, error emails, and JSON variables once on the **Client Folder**—any job in that folder inherits them automatically when left blank. Use `{{VAR_NAME}}` tokens in script paths, arguments, or inline code. If you also add **Interactive Runtime Prompt Parameters** on a job, clicking **Run** pops up an input modal asking the operator for values (such as `RunDate` or `BatchMode`), while scheduled runs use the parameter's default value.
@@ -188,6 +194,9 @@ Two supported options:
 
 Yes! Local SQLite works out of the box for pilots and single-server deployments, and switching to enterprise **PostgreSQL 15/16** (on-prem Windows/Linux, Google Cloud SQL, or AWS RDS) only requires updating `DATABASE_URL=postgresql+psycopg2://...` in `.env`—startup creates and migrates all tables automatically.
 
+
+**Backing up SQLite:** while the service runs, the database is three files (`scheduler.db`, `scheduler.db-wal`, `scheduler.db-shm`). Stop the service before copying it, or copy all three together. If the file must live on a network share, set `SQLITE_WAL=false`.
+
 ## [remote_scripts] How do I run a .bat file on another server, step by step?
 
 Use **Remote WinRM** (nothing to install on the other server). Example: run `D:\\Scripts\\nightly.bat` on `Server2`.
@@ -202,15 +211,32 @@ Use **Remote WinRM** (nothing to install on the other server). Example: run `D:\
 ## [security] How do I limit a user to certain Client Folders?
 
 Open **Vault & Access Control → Users**. When adding a user, open **Client folders** and tick each client they may work with (tick none for all clients). For an existing user click the pencil icon to change their role, turn the account off, or change their folders. The same picker is on the Active Directory / OIDC mappings, so AD groups get the folders automatically at sign-in.
-A folder-limited user can do everything in their own folders: create, edit, run and pause jobs, view logs. Items shared by every client (batch queues, holiday calendars, global variables) are use-only: they can pick them for their jobs but cannot change them. They only see credentials already used by their folders' jobs, and cannot pick any other credential. These limits only apply once sign-in is required (strict authentication).
+A folder-limited user can do everything in their own folders: create, edit, run and pause jobs, view logs. Items shared by every client (batch queues, holiday calendars, global variables) are use-only: they can pick them for their jobs but cannot change them. They only see credentials already used by their folders' jobs, and cannot pick any other credential. In job chains they can only pick downstream jobs from their own folders. These limits only apply once sign-in is required (strict authentication).
 
 ## [security] How do I edit a credential in the Vault, and how do I set up the email (SMTP) relay?
 
-In **Vault & Access Control**, each credential has an **Edit** (pencil) button. Leave the password blank to keep the current one. To configure email alerts, add a credential of type **SMTP Mail Relay**: host, port (587 with "Use STARTTLS" ticked is typical), login, password, and the From address. The From address must be one the login is allowed to send as. Use **Test email** on a job's email badge to verify.
+In **Vault & Access Control**, each credential has an **Edit** (pencil) button. Leave the password blank to keep the current one. To configure email alerts, add a credential of type **SMTP Mail Relay**: host, port (587 with "Use STARTTLS" ticked is typical), login, password, and the From address. The From address must be one the login is allowed to send as. Use **Test email** on a job's email badge to verify. A credential that is still used by a job or a Client Folder cannot be deleted; the message lists what uses it.
 
 ## [operations] How do I see the log of a job's current or last run?
 
 On the Jobs page, click the job's **status badge** (Success, Failed, Running, ...). The Execution Log opens for the latest run.
+
+
+**Very large output is trimmed.** Each run keeps up to 2,000,000 characters of standard output and the same of error output: the start and the end are kept, with a note where the middle was dropped. Raise `MAX_JOB_OUTPUT_CHARS` in `.env` to keep more (0 = no limit).
+
+## [remote_scripts] Can I check a script for syntax errors before it runs?
+
+Yes, for scripts typed into the job (**Inline Code**). Click **Check syntax** under the script box. The script is only read, never run. Problems are listed with their line number; click one to jump to that line. The same check runs when you save, and if it finds errors you are asked whether to save anyway.
+
+
+• **PowerShell, Python, Bash / Shell:** a real syntax check by the language itself.
+
+• **Windows Batch:** warnings only (unclosed brackets, unbalanced quotes, `goto` or `call` to a label that does not exist), because `cmd.exe` cannot check a file without running it.
+
+• **Perl:** not checked.
+
+
+**Good to know:** a pass means the script is well-formed, not that its paths, modules or credentials are right, so still do a test run. The check uses the interpreter on the scheduler server; a job that runs on another server may meet a different version there. Scripts kept as files on disk are not checked.
 
 ## [security] How does licensing work and how do I apply a license key?
 

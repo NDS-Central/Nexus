@@ -3244,7 +3244,7 @@ const videoTutorials = {
                 step: 4,
                 timeRange: [60, 80],
                 heading: 'Step 4: Edit & Instant Re-Run Verification',
-                description: 'Fix parameters or scripts and click Run to verify resolution immediately.',
+                description: 'Fix parameters or scripts, use Check syntax on inline scripts to catch typos before saving, and click Run to verify resolution immediately.',
                 screenContent: `<div class="w-full max-w-lg bg-slate-900 border border-emerald-500 rounded-xl p-4 text-left text-xs">
                     <div class="text-emerald-400 font-semibold">✓ Re-Run Verified | Exit Code: 0</div>
                 </div>`
@@ -3380,8 +3380,8 @@ const videoTutorials = {
             {
                 step: 4,
                 timeRange: [90, 120],
-                heading: 'Step 4: Deploy with Min-Instances=1 & Encryption Master Key',
-                description: 'Deploy to Cloud Run or a GCE Windows VM with ENCRYPTION_MASTER_KEY and DATABASE_URL.',
+                heading: 'Step 4: Deploy One Always-On Instance with Secrets in Secret Manager',
+                description: 'Run the bundled deploy-cloud-run script. It deploys exactly one always-on Cloud Run instance with sign-in required, and keeps the master key, signing key, database URL, and first admin password in Secret Manager. A GCE Windows VM is the alternative.',
                 screenContent: `<div class="w-full max-w-lg bg-black/90 border border-emerald-500 rounded-xl p-3 text-left font-mono text-[11px] text-emerald-400">✓ NexusOrchestrator Live on GCP with Cloud SQL Persistence</div>`
             }
         ]
@@ -3736,7 +3736,7 @@ const FAQ_ITEMS = [
         category: 'operations',
         question: 'Can I watch live console output, kill a stuck job, schedule Maintenance Blackouts, or sign in with Active Directory?',
         answer: `Yes—all four are built into v2.3.0:<br/>
-        &bull; <b>Live Tail &amp; 1-Click Stop:</b> Click <b>Live</b> / <b>Live Tail</b> on any running job to stream real-time <code>stdout</code>/<code>stderr</code> (via WebSocket + HTTP fallback compatible with IIS Reverse Proxy), or click the red <b>Stop</b> button to terminate the entire OS process tree immediately.<br/>
+        &bull; <b>Live Tail &amp; 1-Click Stop:</b> Click <b>Live</b> / <b>Live Tail</b> on any running job to stream real-time <code>stdout</code>/<code>stderr</code> (via WebSocket + HTTP fallback compatible with IIS Reverse Proxy), or click the red <b>Stop</b> button to terminate the entire OS process tree immediately. While a job is still running the console shows the most recent 200,000 characters; the full stored log appears when it finishes.<br/>
         &bull; <b>Maintenance Blackout Windows:</b> Add Weekly or One-Time blackout windows in <i>Queues, Holidays, Blackouts &amp; Vars</i> to hold due jobs during server patching and release them automatically when maintenance ends.<br/>
         &bull; <b>Active Directory / OIDC SSO &amp; Client Scopes:</b> Map AD groups/users in <i>Vault &amp; Access Control</i> to roles and optional <b>Client Folder Scopes</b> so teams only access their own client folders.`
     },
@@ -3755,7 +3755,7 @@ const FAQ_ITEMS = [
         question: 'Which scripting languages and file transfer tools are supported?',
         answer: `Six native script types are supported out of the box:<br/>
         &bull; <b>PowerShell (<code>.ps1</code>)</b> — Windows PowerShell 5.1 &amp; PowerShell 7 (<code>pwsh</code>), including internal <b>WinSCP</b> FTP/FTPS/SFTP polling (<code>scripts/sample_winscp_ftp_poll.ps1</code>).<br/>
-        &bull; <b>Windows Batch (<code>.bat / .cmd</code>)</b> — Native <code>cmd.exe</code> batch processing.<br/>
+        &bull; <b>Windows Batch (<code>.bat / .cmd</code>)</b> — Native <code>cmd.exe</code> batch processing. Arguments containing spaces or symbols are quoted for you; read them in the script as <code>"%~1"</code>, <code>"%~2"</code>.<br/>
         &bull; <b>Python (<code>.py</code>)</b> — Unbuffered Python 3 execution.<br/>
         &bull; <b>Bash (<code>.sh / .bash</code>)</b> — Auto-detects Git Bash / MSYS2 on Windows and <code>/bin/bash</code> on Linux, with automatic CRLF-to-LF line-ending normalization.<br/>
         &bull; <b>Perl (<code>.pl</code>)</b> — Auto-detects Strawberry Perl, ActivePerl, Git/MSYS2 Perl, or <code>/usr/bin/perl</code>.<br/>
@@ -3792,13 +3792,14 @@ const FAQ_ITEMS = [
         &bull; <b>operator:</b> run, create and edit jobs, queues, customers, holidays and variables, and use credentials&mdash;but cannot reveal or manage them.<br/>
         &bull; <b>viewer:</b> read-only (also required to open the PDF manual and overview video, which need sign-in).<br/>
         &bull; <b>credential_rotator:</b> only the password-rotation API; meant for automation.<br/>
-        <b>Domain users:</b> choose provider <code>active_directory</code> with no password; they sign in as <code>DOMAIN\\user</code>. You can also map AD groups to roles under SSO mappings. <b>Automation:</b> create an API key on the same screen and send it as an <code>X-API-Key</code> header. Once users exist, set <code>AUTH_REQUIRED=true</code> in <code>.env</code> so sign-in is enforced.`
+        <b>Domain users:</b> choose provider <code>active_directory</code> with no password; they sign in as <code>DOMAIN\\user</code>. You can also map AD groups to roles under SSO mappings. <b>Automation:</b> create an API key on the same screen and send it as an <code>X-API-Key</code> header. <br/><br/>
+        <b>Is sign-in on?</b> Yes by default on a production install: the Windows installer and the cloud deploy scripts set <code>AUTH_REQUIRED=true</code>, and it is also the default whenever <code>APP_ENV=production</code>. If <code>.env</code> says <code>AUTH_REQUIRED=false</code>, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.`
     },
     {
         id: 'faq-signin-security',
         category: 'security',
         question: 'What is the first-run admin password, and what happens after repeated failed sign-ins?',
-        answer: `<b>First run:</b> a brand-new install creates only the <code>admin</code> account with a <b>random password</b>, printed once on the console and saved to <code>.initial_admin_password.txt</code> (delete that file after signing in). Set <code>DEFAULT_ADMIN_PASSWORD</code> in <code>.env</code> to choose your own; well-known values such as <code>Admin123!</code> are ignored. No operator or viewer accounts are created for you.<br/>
+        answer: `<b>First run:</b> a brand-new install creates only the <code>admin</code> account with a <b>random password</b>, saved to <code>.initial_admin_password.txt</code> in the install folder (delete that file after signing in). It is also shown on screen when the server is started by hand in a console window, but it is never written to service or container logs. On Google Cloud Run the deploy script keeps it in the <code>scheduler-admin-password</code> secret. Set <code>DEFAULT_ADMIN_PASSWORD</code> in <code>.env</code> to choose your own; well-known values such as <code>Admin123!</code> are ignored. No operator or viewer accounts are created for you.<br/>
         <b>Lockout:</b> 5 failed sign-ins for the same IP address and username lock that pair out for 15 minutes (HTTP 429), even with the correct password. Tune with <code>LOGIN_MAX_FAILURES</code> and <code>LOGIN_LOCKOUT_SECONDS</code>. Other users are not affected.<br/>
         <b>Other protections:</b> <code>AUTH_SECRET_KEY</code> is generated automatically if unset; the live-log WebSocket requires sign-in; browsers on other websites are blocked unless listed in <code>CORS_ALLOWED_ORIGINS</code>.<br/>
         <b>Upgrading an existing server?</b> Its old database keeps the old accounts. Run <code>.\\scripts\\upgrade_server_security.ps1 -DryRun</code> on the server first (it backs up, rotates default passwords and fixes <code>.env</code>), then run it without <code>-DryRun</code>.`
@@ -3836,7 +3837,8 @@ const FAQ_ITEMS = [
         answer: `NexusOrchestrator records a persistent engine heartbeat in the database. As soon as the service starts back up, it detects the offline window and applies each overdue job's <b>Server Downtime / Missed Policy</b>:<br/>
         &bull; <b>Catch Up: Run Once Immediately</b> (default — ideal for critical daily extracts/imports so a missed run executes once right on recovery).<br/>
         &bull; <b>Catch Up Only Within 4h Grace</b> (runs if recovery is within the grace window; skips if stale).<br/>
-        &bull; <b>Skip &amp; Log as 'Missed' Run</b> (records an audited <code>MISSED</code> entry without executing late).`
+        &bull; <b>Skip &amp; Log as 'Missed' Run</b> (records an audited <code>MISSED</code> entry without executing late).<br/><br/>
+        <b>Planned stop or restart:</b> stopping the service ends any job that is still running and records that run as <b>Cancelled</b> (server shutdown). It is not re-run automatically, so restart the service when nothing important is in flight.`
     },
     {
         id: 'faq-variables-prompts',
@@ -3856,7 +3858,8 @@ const FAQ_ITEMS = [
         id: 'faq-postgres-cloud',
         category: 'deployment',
         question: 'Can we switch from SQLite to PostgreSQL or move between Windows Server, GCP, and AWS?',
-        answer: `Yes! Local SQLite works out of the box for pilots and single-server deployments, and switching to enterprise <b>PostgreSQL 15/16</b> (on-prem Windows/Linux, Google Cloud SQL, or AWS RDS) only requires updating <code>DATABASE_URL=postgresql+psycopg2://...</code> in <code>.env</code>—startup creates and migrates all tables automatically.`
+        answer: `Yes! Local SQLite works out of the box for pilots and single-server deployments, and switching to enterprise <b>PostgreSQL 15/16</b> (on-prem Windows/Linux, Google Cloud SQL, or AWS RDS) only requires updating <code>DATABASE_URL=postgresql+psycopg2://...</code> in <code>.env</code>—startup creates and migrates all tables automatically.<br/><br/>
+        <b>Backing up SQLite:</b> while the service runs, the database is three files (<code>scheduler.db</code>, <code>scheduler.db-wal</code>, <code>scheduler.db-shm</code>). Stop the service before copying it, or copy all three together. If the file must live on a network share, set <code>SQLITE_WAL=false</code>.`
     },
     {
         id: 'faq-run-bat-remote',
@@ -3876,19 +3879,30 @@ const FAQ_ITEMS = [
         category: 'security',
         question: 'How do I limit a user to certain Client Folders?',
         answer: `Open <b>Vault &amp; Access Control &rarr; Users</b>. When adding a user, open <b>Client folders</b> and tick each client they may work with (tick none for all clients). For an existing user click the pencil icon to change their role, turn the account off, or change their folders. The same picker is on the Active Directory / OIDC mappings, so AD groups get the folders automatically at sign-in.
-        A folder-limited user can do everything in their own folders: create, edit, run and pause jobs, view logs. Items shared by every client (batch queues, holiday calendars, global variables) are use-only: they can pick them for their jobs but cannot change them. They only see credentials already used by their folders' jobs, and cannot pick any other credential. These limits only apply once sign-in is required (strict authentication).`
+        A folder-limited user can do everything in their own folders: create, edit, run and pause jobs, view logs. Items shared by every client (batch queues, holiday calendars, global variables) are use-only: they can pick them for their jobs but cannot change them. They only see credentials already used by their folders' jobs, and cannot pick any other credential. In job chains they can only pick downstream jobs from their own folders. These limits only apply once sign-in is required (strict authentication).`
     },
     {
         id: 'faq-vault-edit-smtp',
         category: 'security',
         question: 'How do I edit a credential in the Vault, and how do I set up the email (SMTP) relay?',
-        answer: `In <b>Vault &amp; Access Control</b>, each credential has an <b>Edit</b> (pencil) button. Leave the password blank to keep the current one. To configure email alerts, add a credential of type <b>SMTP Mail Relay</b>: host, port (587 with "Use STARTTLS" ticked is typical), login, password, and the From address. The From address must be one the login is allowed to send as. Use <b>Test email</b> on a job's email badge to verify.`
+        answer: `In <b>Vault &amp; Access Control</b>, each credential has an <b>Edit</b> (pencil) button. Leave the password blank to keep the current one. To configure email alerts, add a credential of type <b>SMTP Mail Relay</b>: host, port (587 with "Use STARTTLS" ticked is typical), login, password, and the From address. The From address must be one the login is allowed to send as. Use <b>Test email</b> on a job's email badge to verify. A credential that is still used by a job or a Client Folder cannot be deleted; the message lists what uses it.`
     },
     {
         id: 'faq-job-run-log',
         category: 'operations',
         question: 'How do I see the log of a job\'s current or last run?',
-        answer: `On the Jobs page, click the job's <b>status badge</b> (Success, Failed, Running, ...). The Execution Log opens for the latest run.`
+        answer: `On the Jobs page, click the job's <b>status badge</b> (Success, Failed, Running, ...). The Execution Log opens for the latest run.<br/><br/>
+        <b>Very large output is trimmed.</b> Each run keeps up to 2,000,000 characters of standard output and the same of error output: the start and the end are kept, with a note where the middle was dropped. Raise <code>MAX_JOB_OUTPUT_CHARS</code> in <code>.env</code> to keep more (0 = no limit).`
+    },
+    {
+        id: 'faq-check-syntax',
+        category: 'remote_scripts',
+        question: 'Can I check a script for syntax errors before it runs?',
+        answer: `Yes, for scripts typed into the job (<b>Inline Code</b>). Click <b>Check syntax</b> under the script box. The script is only read, never run. Problems are listed with their line number; click one to jump to that line. The same check runs when you save, and if it finds errors you are asked whether to save anyway.<br/><br/>
+        &bull; <b>PowerShell, Python, Bash / Shell:</b> a real syntax check by the language itself.<br/>
+        &bull; <b>Windows Batch:</b> warnings only (unclosed brackets, unbalanced quotes, <code>goto</code> or <code>call</code> to a label that does not exist), because <code>cmd.exe</code> cannot check a file without running it.<br/>
+        &bull; <b>Perl:</b> not checked.<br/><br/>
+        <b>Good to know:</b> a pass means the script is well-formed, not that its paths, modules or credentials are right, so still do a test run. The check uses the interpreter on the scheduler server; a job that runs on another server may meet a different version there. Scripts kept as files on disk are not checked.`
     },
     {
         id: 'faq-licensing',

@@ -282,6 +282,7 @@ def generate_pdf_manual(output_path: str = PDF_OUTPUT_PATH) -> str:
         [Paragraph("Job Name *", table_cell_code), Paragraph("String", table_cell_style), Paragraph("Unique identifier. e.g. <i>daily-db-backup</i>, <i>file-processor-hourly</i>.", table_cell_style)],
         [Paragraph("Script Type *", table_cell_code), Paragraph("Select", table_cell_style), Paragraph("Target interpreter: <b>powershell</b> (.ps1), <b>batch</b> (.bat/.cmd), <b>python</b> (.py), <b>bash</b> (.sh/.bash), <b>perl</b> (.pl), or <b>shell</b> (.sh).", table_cell_style)],
         [Paragraph("Script Source", table_cell_code), Paragraph("Radio", table_cell_style), Paragraph("Choose between an external file path or storing inline code directly in the database.", table_cell_style)],
+        [Paragraph("Inline Script", table_cell_code), Paragraph("Text", table_cell_style), Paragraph("Script text stored with the job. <b>Check syntax</b> parses it without running it (PowerShell, Python, Bash/Shell; Batch gets common-mistake warnings; Perl is not checked). The same check runs on save and asks before saving a script with errors.", table_cell_style)],
         [Paragraph("Script Path", table_cell_code), Paragraph("Path", table_cell_style), Paragraph("Path relative to scripts/ folder or absolute path. e.g. <i>C:\\neldevsrc\\scripts\\process.ps1</i>.", table_cell_style)],
         [Paragraph("Arguments", table_cell_code), Paragraph("String", table_cell_style), Paragraph("Command-line arguments. Supports <i>{file}</i> token replacement during file triggers.", table_cell_style)],
         [Paragraph("Working Directory", table_cell_code), Paragraph("Path", table_cell_style), Paragraph("Execution working directory (CWD). Defaults to project root if left blank.", table_cell_style)],
@@ -294,6 +295,7 @@ def generate_pdf_manual(output_path: str = PDF_OUTPUT_PATH) -> str:
         [Paragraph("Post Action", table_cell_code), Paragraph("Select", table_cell_style), Paragraph("Action after successful run: <b>archive</b> (move to folder), <b>delete</b>, or <b>none</b>.", table_cell_style)],
         [Paragraph("Archive Folder", table_cell_code), Paragraph("Path", table_cell_style), Paragraph("Target folder for processed files when post action is set to archive.", table_cell_style)],
         [Paragraph("Timeout (Seconds)", table_cell_code), Paragraph("Integer", table_cell_style), Paragraph("Maximum allowable runtime before killing process tree. Default: 3600 (1 hour).", table_cell_style)],
+        [Paragraph("Retries", table_cell_code), Paragraph("Count / Sec", table_cell_style), Paragraph("<b>Max Retries</b> and <b>Retry Delay</b>. A run that fails or times out is retried up to this many times; alerts and On-Failure chains fire only after the last attempt.", table_cell_style)],
         [Paragraph("Log Retention", table_cell_code), Paragraph("Days / Runs", table_cell_style), Paragraph("<b>Keep Logs (Days)</b> &amp; <b>Max Log Runs Kept</b> (Job &rarr; Client &rarr; System default 30d / 200 runs; 0 = Unlimited). Prevents frequent file-mover log buildup.", table_cell_style)],
         [Paragraph("DAG Workflows", table_cell_code), Paragraph("Job List", table_cell_style), Paragraph("<b>On-Success</b> and <b>On-Failure</b> downstream job chains with cycle validation and <i>UPSTREAM_*</i> context variables.", table_cell_style)],
         [Paragraph("SLA Watchdogs", table_cell_code), Paragraph("Sec / HH:MM", table_cell_style), Paragraph("<b>Long-Running SLA Warn (Sec)</b> (alerts without killing) and <b>Daily Completion Deadline (HH:MM)</b>.", table_cell_style)],
@@ -403,14 +405,17 @@ def generate_pdf_manual(output_path: str = PDF_OUTPUT_PATH) -> str:
     story.append(Paragraph("5. Execution Logs, Exit Codes &amp; Diagnostics", h1_style))
     story.append(HRFlowable(width="100%", thickness=1, color=colors.HexColor('#e2e8f0'), spaceAfter=10))
     story.append(Paragraph(
-        "Every single execution is logged to the database with millisecond timestamps, duration, exit code, and complete stdout/stderr streams.",
+        "Every single execution is logged to the database with millisecond timestamps, duration, exit code, and its stdout/stderr streams. "
+        "Each stream is kept up to 2,000,000 characters; for larger output the start and the end are kept and a note marks where the middle was dropped "
+        "(change with <code>MAX_JOB_OUTPUT_CHARS</code>, 0 = no limit). While a job runs, the live console shows the most recent 200,000 characters.",
         body_style
     ))
 
     story.append(Paragraph("Exit Code Meaning:", h2_style))
     story.append(Paragraph("• <b>Exit Code 0:</b> Success. The script finished cleanly without errors.", bullet_style))
     story.append(Paragraph("• <b>Exit Code > 0 (e.g. 1, 42, 255):</b> Failure. The script raised an unhandled exception or returned a non-zero exit code. Inspect Stderr in the log viewer.", bullet_style))
-    story.append(Paragraph("• <b>Exit Code -1 (Status: timeout):</b> The script exceeded its configured <code>timeout_seconds</code>. The scheduler terminated the runaway process tree using Windows <code>taskkill /F /T</code>.", bullet_style))
+    story.append(Paragraph("• <b>Exit Code -1 (Status: timeout):</b> The script exceeded its configured <code>timeout_seconds</code>. The scheduler terminated the runaway process tree using Windows <code>taskkill /F /T</code>. A timeout is retried like a failure when the job has retries.", bullet_style))
+    story.append(Paragraph("• <b>Status: cancelled:</b> Stopped by an operator, or by a planned stop or restart of the service (running jobs are ended and recorded, not re-run).", bullet_style))
 
     story.append(Spacer(1, 10))
     story.append(Paragraph("Sample PowerShell Script Template with Robust Error Handling:", h2_style))
@@ -452,6 +457,12 @@ try {
     ))
     story.append(Paragraph("Edit <code>C:\\neldevsrc\\AntiGravity\\JobScheduler\\.env</code>:<br/>"
                            "<code>DATABASE_URL=postgresql+psycopg2://username:password@localhost:5432/scheduler_db</code>", code_style))
+    story.append(Paragraph(
+        "<b>Backing up SQLite.</b> While the service runs, the SQLite database is three files: <code>scheduler.db</code>, "
+        "<code>scheduler.db-wal</code> and <code>scheduler.db-shm</code>. Stop the service before copying it, or copy all three together. "
+        "Keep the file on a local disk; if it must be on a network share, set <code>SQLITE_WAL=false</code>.",
+        body_style
+    ))
 
     story.append(Paragraph("REST API Quick Reference:", h2_style))
     api_data = [
@@ -461,14 +472,15 @@ try {
         [Paragraph("POST /api/auth/login", table_cell_code), Paragraph("Sign in (local or Active Directory) and receive a session token; repeated failures trigger a temporary lockout (HTTP 429)", table_cell_style)],
         [Paragraph("POST /api/auth/users", table_cell_code), Paragraph("Create a user with a role and optional Client Folder scope (admin only)", table_cell_style)],
         [Paragraph("GET /api/docs/pdf, /api/docs/video", table_cell_code), Paragraph("Download this manual and the overview video (requires sign-in)", table_cell_style)],
-        [Paragraph("GET /api/jobs", table_cell_code), Paragraph("List all configured jobs with latest run status", table_cell_style)],
+        [Paragraph("GET /api/jobs", table_cell_code), Paragraph("List all configured jobs with latest run status (run output is not included)", table_cell_style)],
         [Paragraph("POST /api/jobs", table_cell_code), Paragraph("Create a new scheduled job", table_cell_style)],
+        [Paragraph("POST /api/jobs/check-syntax", table_cell_code), Paragraph("Parse an inline script and report syntax errors without running it", table_cell_style)],
         [Paragraph("POST /api/jobs/{id}/run", table_cell_code), Paragraph("Trigger immediate manual execution of a job (supports runtime_params)", table_cell_style)],
         [Paragraph("POST /api/jobs/{id}/cancel", table_cell_code), Paragraph("1-click Stop/Cancel any active running or queued execution of a job", table_cell_style)],
         [Paragraph("POST /api/jobs/{id}/toggle", table_cell_code), Paragraph("Toggle enabled/disabled state of a job schedule", table_cell_style)],
         [Paragraph("POST /api/jobs/{id}/test-alert-email", table_cell_code), Paragraph("Verify Job -> Client email routing and send test SMTP alert", table_cell_style)],
         [Paragraph("POST /api/jobs/{id}/test-alert-sms", table_cell_code), Paragraph("Verify Job -> Client SMS routing and send test text message", table_cell_style)],
-        [Paragraph("GET /api/runs", table_cell_code), Paragraph("Query execution history logs with status, short code, and job filters", table_cell_style)],
+        [Paragraph("GET /api/runs", table_cell_code), Paragraph("Query execution history with status and job filters. Output is left out unless <code>include_output=true</code>; use <code>GET /api/runs/{id}</code> for one run's full log", table_cell_style)],
         [Paragraph("GET /api/runs/{id}/live", table_cell_code), Paragraph("Live streaming stdout/stderr tail snapshot (plus SSE /stream &amp; /ws/runs/{id}; the WebSocket requires sign-in, pass the token as ?token=)", table_cell_style)],
         [Paragraph("POST /api/runs/{id}/cancel", table_cell_code), Paragraph("Terminate active OS process tree or cancel queued run immediately", table_cell_style)],
         [Paragraph("POST /api/runs/prune", table_cell_code), Paragraph("Enforce Job -> Client -> System log retention (days &amp; max iterations) now", table_cell_style)],
@@ -508,10 +520,19 @@ gcloud sql databases create scheduler_db --instance=scheduler-db
 # 2. Build Container Image with PowerShell pwsh & Python 3.13
 gcloud builds submit --tag us-central1-docker.pkg.dev/PROJECT_ID/repo/scheduler:latest -f gcp/Dockerfile .
 
-# 3. Deploy to Cloud Run (min-instances=1 ensures uninterrupted background scheduling)
-gcloud run deploy jobscheduler --image us-central1-docker.pkg.dev/PROJECT_ID/repo/scheduler:latest \\
-  --min-instances 1 --add-cloudsql-instances PROJECT_ID:us-central1:scheduler-db --port 8080"""
+# 3. Or do all of the above and deploy in one step with the bundled script
+#    (Windows: .\\gcp\\deploy-cloud-run.ps1)
+GCP_PROJECT_ID=PROJECT_ID ./gcp/deploy-cloud-run.sh"""
     story.append(Paragraph(gcp_steps.replace('\n', '<br/>').replace(' ', '&nbsp;'), code_style))
+    story.append(Paragraph(
+        "<b>Use the script for the deploy step.</b> The scheduler runs inside the web process, so the script deploys exactly one always-on "
+        "instance (<code>--min-instances=1 --max-instances=1 --no-cpu-throttling</code>): a second instance would run every job twice. "
+        "It sets <code>AUTH_REQUIRED=true</code> and keeps the database URL, the vault master key, the session signing key and the first "
+        "admin password in Secret Manager. Read the first password with "
+        "<code>gcloud secrets versions access latest --secret=scheduler-admin-password</code>. The container runs as an unprivileged user. "
+        "For a GCE Windows VM, <code>gcp/deploy-gce-windows.ps1</code> requires <code>-AllowedSourceRanges</code> (the networks allowed to reach it).",
+        body_style
+    ))
 
     story.append(Spacer(1, 10))
     story.append(Paragraph("B. Amazon Web Services (AWS) Deployment", h2_style))
@@ -530,6 +551,12 @@ docker push <ACCOUNT>.dkr.ecr.us-east-1.amazonaws.com/jobscheduler:latest
 aws ecs create-service --cluster scheduler-cluster --service-name scheduler-app \\
   --task-definition scheduler-task --desired-count 1 --launch-type FARGATE"""
     story.append(Paragraph(aws_steps.replace('\n', '<br/>').replace(' ', '&nbsp;'), code_style))
+    story.append(Paragraph(
+        "<b>Run exactly one task.</b> Set <code>APP_ENV=production</code> (sign-in is then required) and supply <code>DATABASE_URL</code>, "
+        "<code>ENCRYPTION_MASTER_KEY</code>, <code>AUTH_SECRET_KEY</code> and <code>DEFAULT_ADMIN_PASSWORD</code> from AWS Secrets Manager. "
+        "Without a fixed master key, stored credentials become unreadable after the task restarts.",
+        body_style
+    ))
 
     story.append(Spacer(1, 10))
     story.append(Paragraph("C. On-Premises &amp; Dedicated Windows Server Installation (2019 / 2022 / 2025)", h2_style))
@@ -545,7 +572,7 @@ aws ecs create-service --cluster scheduler-cluster --service-name scheduler-app 
 git clone git@gitlab.com:nelnet-group3/nexus-orchestrator.git C:\\NexusOrchestrator
 cd C:\\NexusOrchestrator
 
-# 2. Run Turnkey Production Installer (creates .venv, generates 256-bit Fernet key, opens firewall & registers service)
+# 2. Run Turnkey Production Installer (creates .venv, generates the vault master key, requires sign-in, opens firewall & registers service)
 .\\install_windows_server.ps1 -Port 8080 -DatabaseUrl "postgresql+psycopg2://scheduler_app:Pass!@pg-host:5432/scheduler_db"
 
 # 3. Verify Windows Service & Health Endpoint (Optional: front with IIS Reverse Proxy for HTTPS :443)
@@ -577,7 +604,7 @@ Invoke-RestMethod -Uri "http://localhost:8080/health" """
     story.append(Paragraph("C. M–F Weekday Filters, Holiday Logic &amp; Downtime Missed-Job Recovery", h2_style))
     story.append(Paragraph("• <b>Weekday Filtering:</b> Restrict any interval (every X mins/hours), daily HH:MM schedule, cron, or file trigger to Monday–Friday or custom days.", bullet_style))
     story.append(Paragraph("• <b>Holiday Calendars:</b> Optional per job/customer (e.g. Software 1 jobs can ignore holidays while Software 2 workflows attach the US Federal &amp; Business Holiday Calendar to Skip or Defer to Next Business Day).", bullet_style))
-    story.append(Paragraph("• <b>Downtime Recovery:</b> Persistent engine heartbeats detect missed schedules while the server was down and apply per-job recovery policies (<code>run_once_immediately</code>, <code>run_within_grace</code>, or <code>skip_and_log</code>).", bullet_style))
+    story.append(Paragraph("• <b>Downtime Recovery:</b> Persistent engine heartbeats detect missed schedules while the server was down and apply per-job recovery policies (<code>run_once_immediately</code>, <code>run_within_grace</code>, or <code>skip_and_log</code>). A planned stop or restart of the service ends jobs that are still running and records them as cancelled.", bullet_style))
 
     story.append(Paragraph("D. Internal WinSCP FTP/SFTP Polling &amp; Local/Remote Server Execution", h2_style))
     story.append(Paragraph(
@@ -591,7 +618,8 @@ Invoke-RestMethod -Uri "http://localhost:8080/health" """
     story.append(Paragraph("• <b>AES-256-GCM Envelope Encryption + Windows DPAPI:</b> Every stored secret uses a unique 256-bit DEK wrapped by a 256-bit HKDF-SHA512 KEK, with machine-bound Windows DPAPI Master Key protection on Windows Server.", bullet_style))
     story.append(Paragraph("• <b>Automated External Domain Password Rotation:</b> External systems call <code>PUT /api/credentials/by-name/{name}/rotate-password</code> using a least-privilege <code>credential_rotator</code> API Key (see <code>scripts/rotate_domain_password.ps1</code>).", bullet_style))
     story.append(Paragraph("• <b>Active Directory &amp; OIDC Single Sign-On:</b> Native Windows <code>LogonUserW</code> / LDAP Active Directory authentication and OIDC SSO with AD Group-to-Role mappings.", bullet_style))
-    story.append(Paragraph("• <b>Client Folder-Scoped RBAC:</b> Restrict operators, viewers, or API keys to specific Client Folder(s), backed by an immutable Security Audit Trail.", bullet_style))
+    story.append(Paragraph("• <b>Client Folder-Scoped RBAC:</b> Restrict operators, viewers, or API keys to specific Client Folder(s), backed by an immutable Security Audit Trail (admins only). Folder-limited users can chain only to jobs in their own folders and can use only credentials already used there.", bullet_style))
+    story.append(Paragraph("• <b>Secrets stay with the server:</b> Job scripts do not inherit the server's own secrets (vault master key, signing key, database URL, mail and SMS passwords). A credential still used by a job or Client Folder cannot be deleted. If a job's Run-As credential is missing, the run fails instead of running as the service account.", bullet_style))
 
     story.append(Paragraph("F. DAG Workflows, SLA Watchdogs, Live Console Tail/Kill, Blackout Windows &amp; Log Retention", h2_style))
     story.append(Paragraph("• <b>Multi-Step DAG Job Chains:</b> Trigger downstream jobs automatically <b>On Success</b> or <b>On Failure/Timeout</b> with built-in cycle detection and <code>$env:PARAM_UPSTREAM_*</code> variables.", bullet_style))
@@ -601,8 +629,9 @@ Invoke-RestMethod -Uri "http://localhost:8080/health" """
 
     story.append(Paragraph("G. Users, Roles &amp; Sign-In Security", h2_style))
     story.append(Paragraph(
-        "<b>First run.</b> A new install creates only the <code>admin</code> account with a random password, printed once on the "
-        "console and saved to <code>.initial_admin_password.txt</code> (delete the file after signing in). Set "
+        "<b>First run.</b> A new install creates only the <code>admin</code> account with a random password, saved to "
+        "<code>.initial_admin_password.txt</code> in the install folder (delete the file after signing in). It is shown on screen only when "
+        "the server is started by hand in a console; it is never written to service or container logs. Set "
         "<code>DEFAULT_ADMIN_PASSWORD</code> to choose your own; well-known values such as <code>Admin123!</code> are ignored. "
         "No operator or viewer accounts are created for you.",
         body_style
@@ -640,16 +669,19 @@ Invoke-RestMethod -Uri "http://localhost:8080/health" """
         "forward the client address or raise the limit.",
         body_style
     ))
-    env_heading = Paragraph("Security settings in <code>.env</code>", h2_style)
+    env_heading = Paragraph("Security and operations settings in <code>.env</code>", h2_style)
     env_data = [
         [Paragraph("Setting", table_header_style), Paragraph("Purpose", table_header_style)],
-        [Paragraph("AUTH_REQUIRED", table_cell_code), Paragraph("Set <code>true</code> to require sign-in for every request. When false, any client that can reach the server is treated as an administrator (development only). Cross-site browser requests are still blocked.", table_cell_style)],
+        [Paragraph("AUTH_REQUIRED", table_cell_code), Paragraph("Require sign-in for every request. Defaults to <code>true</code> when <code>APP_ENV=production</code>, and the installer and cloud deploy scripts set it. When false, any client that can reach the server is treated as an administrator (development only; a warning is logged at startup). Cross-site browser requests are still blocked.", table_cell_style)],
         [Paragraph("AUTH_SECRET_KEY", table_cell_code), Paragraph("Signs session tokens. Leave blank to auto-generate a persistent random key (<code>.auth_signing.key</code>). Placeholder values are ignored.", table_cell_style)],
         [Paragraph("DEFAULT_ADMIN_PASSWORD", table_cell_code), Paragraph("Initial admin password for a brand-new database. Blank = generate a random one. Used only when seeding.", table_cell_style)],
         [Paragraph("AGENT_MODE_ENABLED", table_cell_code), Paragraph("Enables the worker-agent endpoint (<code>/api/agent/execute</code>) on a server that runs jobs for another scheduler. Default <code>false</code>.", table_cell_style)],
         [Paragraph("AGENT_SHARED_SECRET", table_cell_code), Paragraph("Shared secret between the scheduler and its agents: 16+ characters, not a placeholder, identical on both servers. Without it the agent endpoint stays disabled and remote-agent jobs fail.", table_cell_style)],
         [Paragraph("CORS_ALLOWED_ORIGINS", table_cell_code), Paragraph("Comma-separated exact origins allowed to call the API from another website. Empty (default) = none. The bundled UI is same-origin and needs nothing here.", table_cell_style)],
         [Paragraph("LOGIN_MAX_FAILURES / LOGIN_LOCKOUT_SECONDS", table_cell_code), Paragraph("Failed sign-ins before lockout (default 5) and lockout length in seconds (default 900).", table_cell_style)],
+        [Paragraph("SECURITY_HEADERS", table_cell_code), Paragraph("Browser protection headers (content security policy, no framing, no sniffing; HSTS over https). Default <code>true</code>; turn off only if a reverse proxy already sets them.", table_cell_style)],
+        [Paragraph("MAX_JOB_OUTPUT_CHARS / LIVE_OUTPUT_TAIL_CHARS", table_cell_code), Paragraph("Most characters kept per output stream of a run (default 2,000,000; 0 = no limit), and how much of the end the live console shows while a job runs (default 200,000).", table_cell_style)],
+        [Paragraph("SQLITE_WAL / SQLITE_BUSY_TIMEOUT_MS", table_cell_code), Paragraph("SQLite only. Write-ahead logging (default <code>true</code>; set <code>false</code> for a database on a network share) and how long a writer waits for a lock (default 5000 ms).", table_cell_style)],
     ]
     t_env = Table(env_data, colWidths=[2.2*inch, 4.8*inch])
     t_env.setStyle(TableStyle([
