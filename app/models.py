@@ -99,6 +99,13 @@ class AuditLog(Base):
     target_name = Column(String(200), nullable=True)
     details = Column(Text, nullable=True)
     ip_address = Column(String(64), nullable=True)
+    actor_id = Column(Integer, nullable=True)
+    # auth_method: "bearer", "api_key", "dev_default" (None for events with no signed-in principal)
+    auth_method = Column(String(30), nullable=True)
+    # Tamper evidence (see app/audit.py): position in the hash chain, the previous row's hash, this row's hash.
+    chain_index = Column(Integer, nullable=True, unique=True, index=True)
+    prev_hash = Column(String(64), nullable=True)
+    row_hash = Column(String(64), nullable=True)
 
 
 class Credential(Base):
@@ -430,6 +437,38 @@ class Job(Base):
             return arg_source.split()
 
 
+class RunLedger(Base):
+    """
+    Permanent record that a run happened: one small row per finished run, with no output. It has no foreign key
+    to jobs or job_runs on purpose, so it survives log retention, a bulk "clear history" and deletion of the job.
+    Written by a session hook in app/audit.py; pruned only by RUN_LEDGER_RETENTION_DAYS.
+    """
+    __tablename__ = "run_ledger"
+
+    id = Column(Integer, primary_key=True, index=True)
+    # The run's id at the time. Not unique: after run logs are deleted SQLite can give the same id to a new run.
+    run_id = Column(Integer, nullable=False, index=True)
+    job_id = Column(Integer, nullable=True, index=True)
+    job_name = Column(String(100), nullable=True, index=True)
+    customer_id = Column(Integer, nullable=True, index=True)
+    customer_name = Column(String(200), nullable=True)
+    trigger_type = Column(String(30), nullable=True)
+    triggered_by = Column(String(120), nullable=True)
+    triggered_file = Column(String(500), nullable=True)
+    status = Column(String(20), nullable=True, index=True)
+    exit_code = Column(Integer, nullable=True)
+    queued_at = Column(DateTime(timezone=True), nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+    duration_seconds = Column(Float, nullable=True)
+    executed_on_server = Column(String(255), nullable=True)
+    executed_as_user = Column(String(200), nullable=True)
+    retry_attempt = Column(Integer, nullable=True)
+    parent_run_id = Column(Integer, nullable=True)
+    definition_sha256 = Column(String(64), nullable=True)
+    error_message = Column(String(500), nullable=True)
+    recorded_at = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
 class JobRun(Base):
     __tablename__ = "job_runs"
 
@@ -459,5 +498,11 @@ class JobRun(Base):
     sla_alert_sent = Column(Boolean, default=False, nullable=False)
     parent_run_id = Column(Integer, nullable=True, index=True)
     retry_attempt = Column(Integer, default=0, nullable=True)  # 0 = first attempt, 1 = first retry, ...
+    # Who started a manual run (username), and a fingerprint of the job definition this run executed.
+    triggered_by = Column(String(120), nullable=True)
+    definition_sha256 = Column(String(64), nullable=True)
+    # The run_ledger row that records this run. The link goes this way round because a run id is not unique
+    # over time: SQLite hands out the id of a deleted run again.
+    ledger_id = Column(Integer, nullable=True)
 
     job = relationship("Job", back_populates="runs")

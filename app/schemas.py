@@ -156,7 +156,7 @@ class UserCreate(BaseModel):
     @classmethod
     def validate_role(cls, v: str) -> str:
         v = v.lower().strip()
-        allowed = {"admin", "operator", "viewer", "credential_rotator"}
+        allowed = {"admin", "operator", "viewer", "auditor", "credential_rotator"}
         if v not in allowed:
             raise ValueError(f"role must be one of {allowed}")
         return v
@@ -218,7 +218,7 @@ class DirectoryRoleMappingCreate(BaseModel):
     @classmethod
     def validate_map_role(cls, v: str) -> str:
         v = v.lower().strip()
-        allowed = {"admin", "operator", "viewer", "credential_rotator"}
+        allowed = {"admin", "operator", "viewer", "auditor", "credential_rotator"}
         if v not in allowed:
             raise ValueError(f"role must be one of {allowed}")
         return v
@@ -297,6 +297,38 @@ class AuditLogResponse(BaseModel):
     target_name: Optional[str] = None
     details: Optional[str] = None
     ip_address: Optional[str] = None
+    actor_id: Optional[int] = None
+    auth_method: Optional[str] = None
+    chain_index: Optional[int] = None
+    row_hash: Optional[str] = None
+
+    class Config:
+        from_attributes = True
+
+
+class RunLedgerResponse(BaseModel):
+    id: int
+    run_id: int
+    job_id: Optional[int] = None
+    job_name: Optional[str] = None
+    customer_id: Optional[int] = None
+    customer_name: Optional[str] = None
+    trigger_type: Optional[str] = None
+    triggered_by: Optional[str] = None
+    triggered_file: Optional[str] = None
+    status: Optional[str] = None
+    exit_code: Optional[int] = None
+    queued_at: Optional[datetime] = None
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    duration_seconds: Optional[float] = None
+    executed_on_server: Optional[str] = None
+    executed_as_user: Optional[str] = None
+    retry_attempt: Optional[int] = None
+    parent_run_id: Optional[int] = None
+    definition_sha256: Optional[str] = None
+    error_message: Optional[str] = None
+    recorded_at: datetime
 
     class Config:
         from_attributes = True

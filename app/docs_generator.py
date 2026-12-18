@@ -647,9 +647,10 @@ Invoke-RestMethod -Uri "http://localhost:8080/health" """
     ))
     roles_data = [
         [Paragraph("Role", table_header_style), Paragraph("Permissions", table_header_style)],
-        [Paragraph("admin", table_cell_code), Paragraph("Everything, including users, credentials (manage and reveal), password rotation and the audit log", table_cell_style)],
+        [Paragraph("admin", table_cell_code), Paragraph("Everything, including users, credentials (manage and reveal), password rotation, the audit log and clearing run history", table_cell_style)],
         [Paragraph("operator", table_cell_code), Paragraph("View, run, create and edit jobs, queues, customers, holidays and variables; use credentials (cannot reveal or manage them)", table_cell_style)],
         [Paragraph("viewer", table_cell_code), Paragraph("Read-only, including the PDF manual and overview video", table_cell_style)],
+        [Paragraph("auditor", table_cell_code), Paragraph("Read-only like a viewer, plus the audit log: filter, CSV export, run ledger export and integrity check. Cannot change anything", table_cell_style)],
         [Paragraph("credential_rotator", table_cell_code), Paragraph("Only the password-rotation API; intended for external automation", table_cell_style)],
     ]
     t_roles = Table(roles_data, colWidths=[1.6*inch, 5.4*inch])
