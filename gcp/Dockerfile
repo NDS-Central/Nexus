@@ -33,15 +33,22 @@ RUN curl -sSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor 
 WORKDIR /app
 
 # Install Python requirements
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# constraints.txt pins every package (including indirect ones) to the versions the test
+# suite was last run against, so a rebuild cannot silently pull in a new major release.
+COPY requirements.txt constraints.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 
 # Copy application source code
 COPY app/ ./app/
 COPY scripts/ ./scripts/
 
-# Create runtime directories
-RUN mkdir -p /app/temp && chmod 777 /app/temp
+# Run as an unprivileged user: job scripts execute inside this container with the
+# server's own identity, so that identity must not be root. It owns /app because the
+# server writes its key files, the SQLite file (if used) and temp scripts there.
+RUN useradd --system --uid 10001 --create-home --home-dir /home/nexus nexus \
+    && mkdir -p /app/temp \
+    && chown -R nexus:nexus /app
+USER nexus
 
 # Cloud Run exposes port defined by $PORT env variable (default 8080)
 EXPOSE 8080

@@ -1,8 +1,10 @@
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 import getpass
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +23,91 @@ logger = logging.getLogger("scheduler.executor")
 IS_WINDOWS = platform.system().lower() == "windows"
 
 
+class OutputBuffer:
+    """Job output with a size limit: keeps the first quarter and the last three quarters
+    of the allowance and drops the middle, so a runaway job cannot exhaust memory or
+    write gigabytes to the database. max_chars <= 0 means unlimited."""
+
+    def __init__(self, max_chars: Optional[int] = None):
+        self.max_chars = settings.MAX_JOB_OUTPUT_CHARS if max_chars is None else max_chars
+        self.head_limit = self.max_chars // 4
+        self.tail_limit = self.max_chars - self.head_limit
+        self._head: List[str] = []
+        self._head_len = 0
+        self._tail: deque = deque()
+        self._tail_len = 0
+        self.total_chars = 0
+
+    def append(self, text: str) -> None:
+        if not text:
+            return
+        self.total_chars += len(text)
+        if self.max_chars <= 0:
+            self._head.append(text)
+            self._head_len += len(text)
+            return
+        if self._head_len < self.head_limit:
+            take = text[: self.head_limit - self._head_len]
+            self._head.append(take)
+            self._head_len += len(take)
+            text = text[len(take):]
+        if text:
+            self._tail.append(text)
+            self._tail_len += len(text)
+            while len(self._tail) > 1 and self._tail_len - len(self._tail[0]) >= self.tail_limit:
+                self._tail_len -= len(self._tail.popleft())
+
+    def _tail_text(self) -> str:
+        tail = "".join(self._tail)
+        return tail[-self.tail_limit:] if len(tail) > self.tail_limit else tail
+
+    @property
+    def truncated(self) -> bool:
+        return self.max_chars > 0 and self.total_chars > self.max_chars
+
+    def text(self) -> str:
+        head = "".join(self._head)
+        tail = self._tail_text()
+        omitted = self.total_chars - len(head) - len(tail)
+        if omitted <= 0:
+            return head + tail
+        return (
+            f"{head}\n[NexusOrchestrator] ... {omitted:,} characters of output omitted here "
+            f"(limit is {self.max_chars:,} per stream, MAX_JOB_OUTPUT_CHARS) ...\n{tail}"
+        )
+
+    def last(self, n: int) -> str:
+        """The final n characters, with a note when earlier output is left out."""
+        if self.total_chars <= n:
+            return self.text()
+        if self._tail_len >= n:
+            parts: List[str] = []
+            got = 0
+            for piece in reversed(self._tail):
+                parts.append(piece)
+                got += len(piece)
+                if got >= n:
+                    break
+            end = "".join(reversed(parts))[-n:]
+        else:
+            end = self.text()[-n:]
+        return (
+            f"[NexusOrchestrator] ... showing the last {len(end):,} of {self.total_chars:,} characters "
+            f"while the job runs; the stored log is shown when it finishes ...\n{end}"
+        )
+
+
+def cap_output_text(text: Optional[str]) -> str:
+    """Apply the per-run output limit to text that arrived in one piece (remote agent, WinRM)."""
+    if not text:
+        return text or ""
+    if settings.MAX_JOB_OUTPUT_CHARS <= 0 or len(text) <= settings.MAX_JOB_OUTPUT_CHARS:
+        return text
+    buf = OutputBuffer()
+    buf.append(text)
+    return buf.text()
+
+
 class LiveRunSession:
     """Tracks live streaming stdout/stderr buffers and process handle for an active JobRun."""
 
@@ -31,8 +118,8 @@ class LiveRunSession:
         self.finished_at: Optional[datetime] = None
         self.process: Optional[asyncio.subprocess.Process] = None
         self.pid: Optional[int] = None
-        self.stdout_chunks: List[str] = []
-        self.stderr_chunks: List[str] = []
+        self.stdout_buf = OutputBuffer()
+        self.stderr_buf = OutputBuffer()
         self.seq: int = 0
         self.cancel_requested: bool = False
         self.cancelled_by: Optional[str] = None
@@ -43,11 +130,11 @@ class LiveRunSession:
 
     @property
     def stdout_text(self) -> str:
-        return "".join(self.stdout_chunks)
+        return self.stdout_buf.text()
 
     @property
     def stderr_text(self) -> str:
-        return "".join(self.stderr_chunks)
+        return self.stderr_buf.text()
 
     def notify_update(self) -> None:
         self.seq += 1
@@ -62,10 +149,17 @@ def get_live_run_session(run_id: int) -> Optional[LiveRunSession]:
     return _LIVE_RUNS.get(run_id)
 
 
-def get_live_run_snapshot(run_id: int) -> Optional[Dict[str, Any]]:
+def get_live_run_snapshot(run_id: int, tail_chars: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """tail_chars: while the run is still going, return only that much of the end of each
+    stream (for consoles that refresh several times a second). A finished run always
+    returns its whole stored output."""
     sess = _LIVE_RUNS.get(run_id)
     if not sess:
         return None
+    if tail_chars and not sess.finished:
+        out_text, err_text = sess.stdout_buf.last(tail_chars), sess.stderr_buf.last(tail_chars)
+    else:
+        out_text, err_text = sess.stdout_text, sess.stderr_text
     end_ref = sess.finished_at or datetime.now(timezone.utc)
     elapsed = round(max(0.0, (end_ref - sess.started_at).total_seconds()), 2)
     return {
@@ -79,8 +173,10 @@ def get_live_run_snapshot(run_id: int) -> Optional[Dict[str, Any]]:
         "exit_code": sess.exit_code,
         "elapsed_seconds": elapsed,
         "seq": sess.seq,
-        "stdout": sess.stdout_text,
-        "stderr": sess.stderr_text,
+        "stdout": out_text,
+        "stderr": err_text,
+        "stdout_chars": sess.stdout_buf.total_chars,
+        "stderr_chars": sess.stderr_buf.total_chars,
     }
 
 
@@ -113,7 +209,7 @@ def cancel_live_run(run_id: int, actor: str = "operator") -> bool:
     sess.cancel_requested = True
     sess.cancelled_by = actor
     sess.status = "cancelled"
-    sess.stderr_chunks.append(f"\n[NexusOrchestrator] Stop/Cancel requested by {actor} — terminating process tree...\n")
+    sess.stderr_buf.append(f"\n[NexusOrchestrator] Stop/Cancel requested by {actor} — terminating process tree...\n")
     sess.notify_update()
     if sess.process is not None:
         terminate_process_tree(sess.process)
@@ -171,6 +267,99 @@ try {
 } finally {
     Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
 }
+"""
+
+
+_WINRM_CRED_PREAMBLE = r"""
+$ErrorActionPreference = 'Stop'
+$cred = $null
+if ($env:_NEXUS_WINRM_USER -and $env:_NEXUS_WINRM_PASS) {
+    $sec = ConvertTo-SecureString $env:_NEXUS_WINRM_PASS -AsPlainText -Force
+    $cred = New-Object System.Management.Automation.PSCredential($env:_NEXUS_WINRM_USER, $sec)
+}
+# The script text is read from a temp file: an environment variable is limited to about 32,000 characters.
+$code = $null
+if ($env:_NEXUS_WINRM_CODE_FILE) { $code = [IO.File]::ReadAllText($env:_NEXUS_WINRM_CODE_FILE) }
+# Arguments arrive as a JSON list so each one stays a separate argument on the remote side.
+# (Assign first, then loop: Windows PowerShell 5.1 emits the whole JSON array as ONE pipeline object, so
+#  wrapping the pipeline in @() would give a single nested element and every argument would be glued together.)
+$jobArgs = @()
+if ($env:_NEXUS_WINRM_ARGS_LIST) {
+    $parsedArgs = ConvertFrom-Json -InputObject $env:_NEXUS_WINRM_ARGS_LIST
+    foreach ($oneArg in $parsedArgs) { $jobArgs += [string]$oneArg }
+}
+"""
+
+# Inline / uploaded .bat text: runs under cmd on the remote (see _WINRM_BATCH_REMOTE_BLOCK).
+_WINRM_WRAPPER_BATCH = _WINRM_CRED_PREAMBLE + r"""
+$sb = [ScriptBlock]::Create($env:_NEXUS_WINRM_BLOCK)
+$invokeParams = @{
+    ComputerName = $env:_NEXUS_WINRM_HOST
+    ScriptBlock  = $sb
+    ArgumentList = @($code, [string[]]$jobArgs)
+}
+if ($cred) { $invokeParams['Credential'] = $cred }
+$lines = @(Invoke-Command @invokeParams)
+$exitCode = 0
+if ($lines.Count -gt 0 -and ([string]$lines[-1]) -like '__NEXUS_EXIT__:*') {
+    $exitCode = [int](([string]$lines[-1]) -replace '__NEXUS_EXIT__:', '')
+    $lines = if ($lines.Count -gt 1) { $lines[0..($lines.Count - 2)] } else { @() }
+}
+$lines | ForEach-Object { Write-Output $_ }
+exit $exitCode
+"""
+
+# Inline / uploaded PowerShell text: runs as a script block on the remote, with the job's arguments.
+_WINRM_WRAPPER_INLINE = _WINRM_CRED_PREAMBLE + r"""
+$invokeParams = @{
+    ComputerName = $env:_NEXUS_WINRM_HOST
+    ScriptBlock  = [ScriptBlock]::Create($code)
+}
+if ($jobArgs.Count -gt 0) { $invokeParams['ArgumentList'] = [object[]]$jobArgs }
+if ($cred) { $invokeParams['Credential'] = $cred }
+Invoke-Command @invokeParams
+"""
+
+# A script that already exists on the remote server: called by path with each argument passed separately.
+_WINRM_WRAPPER_REMOTE_PATH = _WINRM_CRED_PREAMBLE + r"""
+$invokeParams = @{
+    ComputerName = $env:_NEXUS_WINRM_HOST
+    ScriptBlock  = { param($p, [string[]]$a) & $p @a }
+    ArgumentList = @($env:_NEXUS_WINRM_REMOTE_PATH, [string[]]$jobArgs)
+}
+if ($cred) { $invokeParams['Credential'] = $cred }
+Invoke-Command @invokeParams
+"""
+
+# Starts the job's process as another Windows account. Both output streams are read at the same time:
+# reading stdout to the end before stderr deadlocks as soon as the job fills the stderr pipe.
+_RUNAS_WRAPPER = r"""
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $env:_NEXUS_RUNAS_EXE
+$psi.Arguments = $env:_NEXUS_RUNAS_ARGS
+$psi.WorkingDirectory = $env:_NEXUS_RUNAS_CWD
+$psi.UseShellExecute = $false
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardError = $true
+if ($env:_NEXUS_RUNAS_DOMAIN) { $psi.Domain = $env:_NEXUS_RUNAS_DOMAIN }
+$psi.UserName = $env:_NEXUS_RUNAS_USER
+$sec = ConvertTo-SecureString $env:_NEXUS_RUNAS_PASS -AsPlainText -Force
+$psi.Password = $sec
+if ($PSVersionTable.PSVersion.Major -ge 6) {
+    # PowerShell 7 hands this process's environment to the child: never include the Run-As password in it.
+    foreach ($n in @('_NEXUS_RUNAS_PASS', '_NEXUS_RUNAS_USER', '_NEXUS_RUNAS_DOMAIN', '_NEXUS_RUNAS_EXE', '_NEXUS_RUNAS_ARGS', '_NEXUS_RUNAS_CWD')) {
+        [void]$psi.Environment.Remove($n)
+    }
+}
+$proc = [System.Diagnostics.Process]::Start($psi)
+$outTask = $proc.StandardOutput.ReadToEndAsync()
+$errTask = $proc.StandardError.ReadToEndAsync()
+$proc.WaitForExit()
+$stdout = $outTask.Result
+$stderr = $errTask.Result
+if ($stdout) { [Console]::Out.Write($stdout) }
+if ($stderr) { [Console]::Error.Write($stderr) }
+exit $proc.ExitCode
 """
 
 
@@ -286,6 +475,42 @@ class ExecutionResult:
         self.executed_as_user: str = getpass.getuser()
 
 
+# The server's own secrets (loaded from .env into os.environ). Job scripts must never inherit these: a script
+# that could read AUTH_SECRET_KEY could forge an administrator session, and ENCRYPTION_MASTER_KEY opens the vault.
+_SERVER_SECRET_ENV_NAMES = frozenset({
+    "ENCRYPTION_MASTER_KEY", "AUTH_SECRET_KEY", "AGENT_SHARED_SECRET", "DEFAULT_ADMIN_PASSWORD",
+    "DATABASE_URL", "ANTHROPIC_API_KEY", "OIDC_CLIENT_SECRET",
+    "SMTP_USERNAME", "SMTP_PASSWORD", "SMS_TWILIO_ACCOUNT_SID", "SMS_TWILIO_AUTH_TOKEN", "SMS_WEBHOOK_TOKEN",
+})
+
+
+def build_job_environment(overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """The scheduler's environment minus its own secrets, plus the job's variables/credentials (which win)."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _SERVER_SECRET_ENV_NAMES}
+    env.update(overrides or {})
+    return env
+
+
+_CMD_NEEDS_QUOTING = re.compile(r'[\s"&|<>^()]')
+
+
+def build_batch_command_line(target_script: str, args_list: List[str]) -> str:
+    """
+    Command line for running a .bat/.cmd through cmd.exe with every argument that contains whitespace or a cmd
+    metacharacter (& | < > ^ ( ) ") wrapped in double quotes, so the text stays one literal argument.
+    subprocess.list2cmdline only quotes on whitespace, which let a value such as 'a&calc.csv' (for example the
+    name of a file dropped into a watched folder) run a second command.
+    """
+    parts = ['"' + target_script.replace('"', '') + '"']
+    for a in args_list:
+        a = str(a)
+        if a == "" or _CMD_NEEDS_QUOTING.search(a):
+            parts.append('"' + a.replace('"', '""') + '"')
+        else:
+            parts.append(a)
+    return " ".join(parts)
+
+
 def _redact_secrets(text: str, secrets_list: Optional[List[str]]) -> str:
     if not text or not secrets_list:
         return text
@@ -353,8 +578,8 @@ async def _execute_via_remote_agent(
             raise RuntimeError(f"Remote agent {url_base} returned HTTP {resp.status_code}: {resp.text}")
         data = resp.json()
         result.exit_code = data.get("exit_code", -1)
-        result.stdout = data.get("stdout", "")
-        result.stderr = data.get("stderr", "")
+        result.stdout = cap_output_text(data.get("stdout", ""))
+        result.stderr = cap_output_text(data.get("stderr", ""))
         result.status = data.get("status", "failed")
         result.error_message = data.get("error_message")
         result.executed_on_server = target_server
@@ -440,6 +665,7 @@ async def run_script(
     result.status = "running"
     temp_script_path: Optional[Path] = None
     temp_wrapper_path: Optional[Path] = None
+    shell_line: Optional[str] = None  # set only for a local Windows batch job (launched through cmd /c)
 
     live_session: Optional[LiveRunSession] = None
     if run_id is not None:
@@ -503,8 +729,7 @@ async def run_script(
         else:
             cwd = str(settings.SCRIPTS_DIR)
 
-        execution_env = os.environ.copy()
-        execution_env.update(merged_env_overrides)
+        execution_env = build_job_environment(merged_env_overrides)
 
         stdin_payload: Optional[bytes] = None
         stype_low = script_type.lower().strip()
@@ -525,77 +750,31 @@ async def run_script(
                 if local_file.exists():
                     remote_script_body = local_file.read_text(encoding="utf-8")
 
+            import json as _json
             execution_env["_NEXUS_WINRM_HOST"] = server
-            execution_env["_NEXUS_WINRM_ARGS_JSON"] = subprocess.list2cmdline(args_list)
+            execution_env["_NEXUS_WINRM_ARGS_LIST"] = _json.dumps([str(a) for a in args_list])
             if run_as:
                 execution_env["_NEXUS_WINRM_USER"] = run_as.qualified_name
                 execution_env["_NEXUS_WINRM_PASS"] = run_as.password
 
-            if remote_script_body and stype_low == "batch":
-                # Inline / uploaded .bat text must run under cmd on the remote, not as a PowerShell script block.
-                import json as _json
-                execution_env["_NEXUS_WINRM_CODE"] = remote_script_body
-                execution_env["_NEXUS_WINRM_ARGS_LIST"] = _json.dumps(list(args_list))
-                wrapper_code = r"""
-$ErrorActionPreference = 'Stop'
-$cred = $null
-if ($env:_NEXUS_WINRM_USER -and $env:_NEXUS_WINRM_PASS) {
-    $sec = ConvertTo-SecureString $env:_NEXUS_WINRM_PASS -AsPlainText -Force
-    $cred = New-Object System.Management.Automation.PSCredential($env:_NEXUS_WINRM_USER, $sec)
-}
-$sb = [ScriptBlock]::Create($env:_NEXUS_WINRM_BLOCK)
-$batchArgs = @()
-if ($env:_NEXUS_WINRM_ARGS_LIST) { $batchArgs = @($env:_NEXUS_WINRM_ARGS_LIST | ConvertFrom-Json) }
-$invokeParams = @{
-    ComputerName = $env:_NEXUS_WINRM_HOST
-    ScriptBlock  = $sb
-    ArgumentList = @($env:_NEXUS_WINRM_CODE, [string[]]$batchArgs)
-}
-if ($cred) { $invokeParams['Credential'] = $cred }
-$lines = @(Invoke-Command @invokeParams)
-$exitCode = 0
-if ($lines.Count -gt 0 -and ([string]$lines[-1]) -like '__NEXUS_EXIT__:*') {
-    $exitCode = [int](([string]$lines[-1]) -replace '__NEXUS_EXIT__:', '')
-    $lines = if ($lines.Count -gt 1) { $lines[0..($lines.Count - 2)] } else { @() }
-}
-$lines | ForEach-Object { Write-Output $_ }
-exit $exitCode
-"""
-                execution_env["_NEXUS_WINRM_BLOCK"] = _WINRM_BATCH_REMOTE_BLOCK
-            elif remote_script_body:
-                execution_env["_NEXUS_WINRM_CODE"] = remote_script_body
-                wrapper_code = r"""
-$ErrorActionPreference = 'Stop'
-$cred = $null
-if ($env:_NEXUS_WINRM_USER -and $env:_NEXUS_WINRM_PASS) {
-    $sec = ConvertTo-SecureString $env:_NEXUS_WINRM_PASS -AsPlainText -Force
-    $cred = New-Object System.Management.Automation.PSCredential($env:_NEXUS_WINRM_USER, $sec)
-}
-$sb = [ScriptBlock]::Create($env:_NEXUS_WINRM_CODE)
-$invokeParams = @{
-    ComputerName = $env:_NEXUS_WINRM_HOST
-    ScriptBlock  = $sb
-}
-if ($cred) { $invokeParams['Credential'] = $cred }
-Invoke-Command @invokeParams
-"""
+            if remote_script_body:
+                # Hand the script text to the wrapper through a temp file (deleted in the finally block below).
+                cf = tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".winrm.txt", dir=settings.TEMP_DIR, delete=False, encoding="utf-8", newline=""
+                )
+                cf.write(remote_script_body)
+                cf.close()
+                temp_script_path = Path(cf.name)
+                execution_env["_NEXUS_WINRM_CODE_FILE"] = str(temp_script_path.resolve())
+                if stype_low == "batch":
+                    # Inline / uploaded .bat text must run under cmd on the remote, not as a PowerShell script block.
+                    execution_env["_NEXUS_WINRM_BLOCK"] = _WINRM_BATCH_REMOTE_BLOCK
+                    wrapper_code = _WINRM_WRAPPER_BATCH
+                else:
+                    wrapper_code = _WINRM_WRAPPER_INLINE
             else:
                 execution_env["_NEXUS_WINRM_REMOTE_PATH"] = script_path or ""
-                wrapper_code = r"""
-$ErrorActionPreference = 'Stop'
-$cred = $null
-if ($env:_NEXUS_WINRM_USER -and $env:_NEXUS_WINRM_PASS) {
-    $sec = ConvertTo-SecureString $env:_NEXUS_WINRM_PASS -AsPlainText -Force
-    $cred = New-Object System.Management.Automation.PSCredential($env:_NEXUS_WINRM_USER, $sec)
-}
-$invokeParams = @{
-    ComputerName = $env:_NEXUS_WINRM_HOST
-    ScriptBlock  = { param($p, $a) & $p $a }
-    ArgumentList = @($env:_NEXUS_WINRM_REMOTE_PATH, $env:_NEXUS_WINRM_ARGS_JSON)
-}
-if ($cred) { $invokeParams['Credential'] = $cred }
-Invoke-Command @invokeParams
-"""
+                wrapper_code = _WINRM_WRAPPER_REMOTE_PATH
             wf = tempfile.NamedTemporaryFile(mode="w", suffix=".ps1", dir=settings.TEMP_DIR, delete=False, encoding="utf-8")
             wf.write(wrapper_code)
             wf.close()
@@ -676,6 +855,10 @@ Invoke-Command @invokeParams
                 raise ValueError("Either script_path or script_content must be provided.")
 
             base_cmd = _build_base_command(stype_low, target_script, args_list)
+            # Windows batch: hand cmd.exe a command line we quoted ourselves (see build_batch_command_line).
+            batch_line: Optional[str] = (
+                build_batch_command_line(target_script, args_list) if (stype_low == "batch" and IS_WINDOWS) else None
+            )
 
             # Check if real Windows Domain Account impersonation is requested
             current_os_user = getpass.getuser().lower()
@@ -695,36 +878,19 @@ Invoke-Command @invokeParams
                 execution_env["_NEXUS_RUNAS_USER"] = run_as.username
                 execution_env["_NEXUS_RUNAS_PASS"] = run_as.password
                 execution_env["_NEXUS_RUNAS_EXE"] = base_cmd[0]
-                execution_env["_NEXUS_RUNAS_ARGS"] = subprocess.list2cmdline(base_cmd[1:])
+                execution_env["_NEXUS_RUNAS_ARGS"] = (
+                    f'/d /s /c "{batch_line}"' if batch_line is not None else subprocess.list2cmdline(base_cmd[1:])
+                )
                 execution_env["_NEXUS_RUNAS_CWD"] = cwd
 
-                runas_ps = r"""
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $env:_NEXUS_RUNAS_EXE
-$psi.Arguments = $env:_NEXUS_RUNAS_ARGS
-$psi.WorkingDirectory = $env:_NEXUS_RUNAS_CWD
-$psi.UseShellExecute = $false
-$psi.RedirectStandardOutput = $true
-$psi.RedirectStandardError = $true
-if ($env:_NEXUS_RUNAS_DOMAIN) { $psi.Domain = $env:_NEXUS_RUNAS_DOMAIN }
-$psi.UserName = $env:_NEXUS_RUNAS_USER
-$sec = ConvertTo-SecureString $env:_NEXUS_RUNAS_PASS -AsPlainText -Force
-$psi.Password = $sec
-$proc = [System.Diagnostics.Process]::Start($psi)
-$stdout = $proc.StandardOutput.ReadToEnd()
-$stderr = $proc.StandardError.ReadToEnd()
-$proc.WaitForExit()
-if ($stdout) { [Console]::Out.Write($stdout) }
-if ($stderr) { [Console]::Error.Write($stderr) }
-exit $proc.ExitCode
-"""
                 wf = tempfile.NamedTemporaryFile(mode="w", suffix=".ps1", dir=settings.TEMP_DIR, delete=False, encoding="utf-8")
-                wf.write(runas_ps)
+                wf.write(_RUNAS_WRAPPER)
                 wf.close()
                 temp_wrapper_path = Path(wf.name)
                 cmd = [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(temp_wrapper_path)]
             else:
                 cmd = base_cmd
+                shell_line = batch_line
 
         safe_cmd_log = _redact_secrets(" ".join(cmd), redaction_list)
         logger.info(f"Executing ({mode} on {result.executed_on_server} as {result.executed_as_user}): {safe_cmd_log}")
@@ -739,8 +905,7 @@ exit $proc.ExitCode
         if not IS_WINDOWS:
             popen_kwargs["start_new_session"] = True
 
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
+        spawn_kwargs: Dict[str, Any] = dict(
             stdin=asyncio.subprocess.PIPE if stdin_payload is not None else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -748,6 +913,11 @@ exit $proc.ExitCode
             env=execution_env,
             **popen_kwargs,
         )
+        if shell_line is not None:
+            # Runs as: %ComSpec% /c "<shell_line>"  (cmd strips that outer pair of quotes)
+            process = await asyncio.create_subprocess_shell(shell_line, **spawn_kwargs)
+        else:
+            process = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
 
         if live_session is not None:
             live_session.process = process
@@ -768,8 +938,9 @@ exit $proc.ExitCode
                 except Exception:
                     pass
 
-        out_parts: List[str] = []
-        err_parts: List[str] = []
+        # One buffer per stream, shared with the live console when there is one.
+        out_buf = live_session.stdout_buf if live_session is not None else OutputBuffer()
+        err_buf = live_session.stderr_buf if live_session is not None else OutputBuffer()
 
         async def _pump_stream(stream: Optional[asyncio.StreamReader], is_err: bool) -> None:
             if stream is None:
@@ -779,16 +950,9 @@ exit $proc.ExitCode
                 if not chunk:
                     break
                 decoded = _redact_secrets(chunk.decode("utf-8", errors="replace"), redaction_list)
-                if is_err:
-                    err_parts.append(decoded)
-                    if live_session is not None:
-                        live_session.stderr_chunks.append(decoded)
-                        live_session.notify_update()
-                else:
-                    out_parts.append(decoded)
-                    if live_session is not None:
-                        live_session.stdout_chunks.append(decoded)
-                        live_session.notify_update()
+                (err_buf if is_err else out_buf).append(decoded)
+                if live_session is not None:
+                    live_session.notify_update()
 
         try:
             await asyncio.wait_for(
@@ -800,8 +964,8 @@ exit $proc.ExitCode
                 timeout=float(timeout_seconds),
             )
             result.exit_code = process.returncode
-            result.stdout = "".join(out_parts)
-            result.stderr = "".join(err_parts)
+            result.stdout = out_buf.text()
+            result.stderr = err_buf.text()
 
             if live_session and live_session.cancel_requested:
                 result.status = "cancelled"
@@ -815,7 +979,7 @@ exit $proc.ExitCode
 
         except asyncio.TimeoutError:
             terminate_process_tree(process)
-            result.stdout = "".join(out_parts)
+            result.stdout = out_buf.text()
             if live_session and live_session.cancel_requested:
                 result.status = "cancelled"
                 result.error_message = f"Execution cancelled/stopped by {live_session.cancelled_by or 'operator'}."
@@ -824,7 +988,7 @@ exit $proc.ExitCode
             else:
                 result.status = "timeout"
                 result.error_message = f"Job timed out after {timeout_seconds} seconds. Terminating process tree..."
-                result.stderr = "".join(err_parts)
+                result.stderr = err_buf.text()
                 logger.warning(result.error_message)
                 result.exit_code = -1
 

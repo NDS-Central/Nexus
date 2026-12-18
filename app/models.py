@@ -454,5 +454,6 @@ class JobRun(Base):
     error_message = Column(Text, nullable=True)
     sla_alert_sent = Column(Boolean, default=False, nullable=False)
     parent_run_id = Column(Integer, nullable=True, index=True)
+    retry_attempt = Column(Integer, default=0, nullable=True)  # 0 = first attempt, 1 = first retry, ...
 
     job = relationship("Job", back_populates="runs")

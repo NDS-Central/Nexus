@@ -3,7 +3,14 @@ Offline tests for client-folder scoping of shared items and credentials. In-memo
 
 Usage:  python test_scope.py        Exit code: 0 = all passed, 1 = failures.
 """
+import os
 import sys
+import tempfile
+from pathlib import Path
+
+# The queue endpoints ask the scheduler engine for live counts through the app's own database connection.
+# Point that at a throwaway file so this test never reads (or depends on the schema of) the real scheduler.db.
+os.environ["DATABASE_URL"] = "sqlite:///" + (Path(tempfile.mkdtemp(prefix="nexus_test_scope_")) / "scope.db").as_posix()
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -12,7 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.api import credentials, holidays, jobs, queues, variables
-from app.database import Base, get_db
+from app.database import Base, get_db, engine as app_engine
 from app.models import Credential, Customer, Job
 from app.security import Principal, get_current_principal, vault_crypto
 
@@ -28,6 +35,7 @@ def check(name, cond, detail=""):
 def main():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
+    Base.metadata.create_all(app_engine)
     db = sessionmaker(bind=engine)()
     app = FastAPI()
     for m in (credentials, holidays, jobs, queues, variables):

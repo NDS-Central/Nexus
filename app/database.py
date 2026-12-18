@@ -1,8 +1,9 @@
 import logging
 import secrets
+import sys
 from contextlib import contextmanager
 from typing import Generator
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from app.config import settings, INSECURE_ADMIN_PASSWORDS
 
@@ -20,6 +21,25 @@ engine = create_engine(
     connect_args=connect_args,
     echo=False
 )
+
+if "sqlite" in settings.DATABASE_URL:
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite_connection(dbapi_conn, _record):
+        """Scheduler, API requests and live-log syncs all write to the one file. Without
+        these, a reader blocks writers and a second writer fails at once with
+        'database is locked'."""
+        cur = dbapi_conn.cursor()
+        try:
+            cur.execute(f"PRAGMA busy_timeout={settings.SQLITE_BUSY_TIMEOUT_MS}")
+            if settings.SQLITE_WAL:
+                # WAL: readers no longer block the writer. Persistent per file; a no-op for
+                # in-memory databases. synchronous=NORMAL is the safe setting for WAL.
+                cur.execute("PRAGMA journal_mode=WAL")
+                cur.execute("PRAGMA synchronous=NORMAL")
+        except Exception as pragma_err:  # e.g. read-only media: keep SQLite defaults
+            logger.warning(f"Could not apply SQLite tuning: {pragma_err}")
+        finally:
+            cur.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
@@ -172,7 +192,9 @@ def _seed_defaults() -> None:
 
 
 def _announce_generated_admin_password(password: str) -> None:
-    """Writes the one-time generated admin password to a local file and the console (never to log files)."""
+    """Saves the one-time generated admin password to a local file. It is echoed to the
+    console only when someone is watching one: a service or container has its output
+    captured into log files / cloud logging, where a password must not end up."""
     from app.config import PROJECT_DIR
     pw_file = PROJECT_DIR / ".initial_admin_password.txt"
     try:
@@ -183,12 +205,23 @@ def _announce_generated_admin_password(password: str) -> None:
             encoding="utf-8",
         )
         where = str(pw_file)
+        saved = True
     except OSError:
         where = "(could not write file)"
+        saved = False
+    try:
+        interactive = bool(sys.stdout and sys.stdout.isatty())
+    except Exception:
+        interactive = False
     print("=" * 70, flush=True)
     print(" FIRST RUN: generated initial admin credentials", flush=True)
-    print(f"   username: admin  password: {password}", flush=True)
+    if interactive or not saved:
+        # Not saved anywhere else: showing it is the only way anyone can sign in.
+        print(f"   username: admin  password: {password}", flush=True)
+    else:
+        print("   username: admin  password: (in the file below; not written to logs)", flush=True)
     print(f" Saved to: {where}  - change it after first login.", flush=True)
+    print(" To choose the password yourself, set DEFAULT_ADMIN_PASSWORD before first start.", flush=True)
     print("=" * 70, flush=True)
 
 
@@ -309,6 +342,7 @@ def init_db() -> None:
             ("queued_at", "TIMESTAMP"),
             ("sla_alert_sent", "BOOLEAN DEFAULT FALSE"),
             ("parent_run_id", "INTEGER"),
+            ("retry_attempt", "INTEGER DEFAULT 0"),
         ]
 
         with engine.connect() as conn:

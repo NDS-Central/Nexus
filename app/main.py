@@ -50,6 +50,12 @@ async def lifespan(app: FastAPI):
     warn_on_known_default_accounts()
     if settings.AGENT_MODE_ENABLED and not settings.AGENT_SHARED_SECRET:
         logger.error("AGENT_MODE_ENABLED=true but AGENT_SHARED_SECRET is unset/weak (<16 chars or placeholder): /api/agent/execute stays DISABLED.")
+    if not settings.AUTH_REQUIRED and settings.HOST not in ("127.0.0.1", "localhost", "::1"):
+        logger.warning(
+            "SECURITY: AUTH_REQUIRED is off and the server listens on %s: unless strict mode is enabled in the console, "
+            "anyone who can reach port %s is treated as an administrator and can run scripts. Set AUTH_REQUIRED=true.",
+            settings.HOST, settings.PORT,
+        )
     scheduler_engine.start()
     yield
     logger.info("Stopping scheduler engine...")
@@ -83,6 +89,66 @@ if settings.CORS_ALLOWED_ORIGINS:
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Require-Auth"],
     )
+
+# The UI uses inline event handlers and the Tailwind browser build, so scripts and styles
+# must allow 'unsafe-inline'. The policy still stops the page loading code from, or sending
+# data to, any host other than this server and the two pinned CDNs, and forbids framing.
+_CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com",
+    "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com",
+    "font-src 'self' data: https://cdnjs.cloudflare.com",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob:",
+    "connect-src 'self' ws: wss:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
+_CSP_EXEMPT_PATHS = ("/docs", "/redoc")  # the API explorer pages load their own CDN assets
+
+
+class SecurityHeadersMiddleware:
+    """Adds browser hardening headers to every HTTP response. Plain ASGI (not
+    BaseHTTPMiddleware) so streaming responses (SSE) pass through untouched."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        is_https = scope.get("scheme") == "https"
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                present = {name.lower() for name, _ in headers}
+
+                def add(name: bytes, value: str) -> None:
+                    if name not in present:
+                        headers.append((name, value.encode("latin-1")))
+
+                add(b"x-content-type-options", "nosniff")
+                add(b"x-frame-options", "DENY")
+                add(b"referrer-policy", "same-origin")
+                if not path.startswith(_CSP_EXEMPT_PATHS):
+                    add(b"content-security-policy", _CONTENT_SECURITY_POLICY)
+                if is_https:
+                    add(b"strict-transport-security", "max-age=15552000")
+                if path.startswith("/api/"):
+                    add(b"cache-control", "no-store")
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+if settings.SECURITY_HEADERS:
+    app.add_middleware(SecurityHeadersMiddleware)
 
 # Include Enterprise API Routers
 app.include_router(jobs_router)
@@ -262,11 +328,13 @@ async def websocket_live_run_console(websocket: WebSocket, run_id: int):
     try:
         while True:
             sess = get_live_run_session(run_id)
-            snap = get_live_run_snapshot(run_id)
+            snap = get_live_run_snapshot(run_id, tail_chars=settings.LIVE_OUTPUT_TAIL_CHARS)
             if snap:
                 if snap["seq"] != last_seq:
                     last_seq = snap["seq"]
                     await websocket.send_text(json.dumps(snap))
+                    if snap["is_live"]:
+                        await asyncio.sleep(0.25)  # at most ~4 updates a second for a chatty job
                 if not snap["is_live"]:
                     break
                 if sess is not None:

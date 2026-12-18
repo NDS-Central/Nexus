@@ -15,6 +15,22 @@ from license_core import License, NEVER_EXPIRES, parse_key  # noqa: F401  (parse
 log = logging.getLogger("licensing")
 
 
+def _needs_manual(evt: dict, reason: str, message: str, *, store, alert) -> dict:
+    """
+    A paid event we cannot fulfil automatically must never vanish: record it, then tell staff.
+    If the alert cannot be delivered, raise so the webhook answers 500 and Stripe sends the event again.
+    """
+    event_id = evt.get("id")
+    if event_id:
+        store.create_order({  # separate id, so a corrected + resent event is still processed normally
+            "event_id": f"MANUAL#{event_id}", "status": "needs_manual", "stripe_event_id": event_id,
+            "event_type": evt.get("type"), "reason": reason[:500],
+        })
+    if alert("Licensing: purchase needs manual handling", message) is False:
+        raise RuntimeError(f"Could not alert staff about event {event_id} that needs manual handling.")
+    return {"result": "needs_manual", "reason": reason}
+
+
 def handle_event(evt: dict, *, store, signer, mailer, alert, today: Optional[date] = None) -> dict:
     """Returns {"result": ...}. Raises on temporary failures so the caller answers 500 and Stripe retries."""
     try:
@@ -22,10 +38,11 @@ def handle_event(evt: dict, *, store, signer, mailer, alert, today: Optional[dat
     except orders.Ignore as e:
         return {"result": "ignored", "reason": str(e)}
     except orders.NeedsManual as e:
-        alert("Licensing: purchase needs manual handling",
-              f"Stripe event {evt.get('id')} ({evt.get('type')}) could not be processed automatically.\n\nReason: {e}\n\n"
-              "Open the payment in Stripe and issue the key with the Phase 1 runbook, or fix the metadata and resend the event.")
-        return {"result": "needs_manual", "reason": str(e)}
+        return _needs_manual(
+            evt, str(e),
+            f"Stripe event {evt.get('id')} ({evt.get('type')}) could not be processed automatically.\n\nReason: {e}\n\n"
+            "Open the payment in Stripe and issue the key with the Phase 1 runbook, or fix the metadata and resend the event.",
+            store=store, alert=alert)
 
     order = store.get_order(req.event_id)
     if order is None:
@@ -34,9 +51,8 @@ def handle_event(evt: dict, *, store, signer, mailer, alert, today: Optional[dat
         try:
             expiry = orders.compute_expiry(req.term, req.paid_on, current)
         except orders.NeedsManual as e:
-            alert("Licensing: purchase needs manual handling",
-                  f"Stripe event {req.event_id} for {req.licensee} ({req.reference}): {e}")
-            return {"result": "needs_manual", "reason": str(e)}
+            return _needs_manual(evt, str(e), f"Stripe event {req.event_id} for {req.licensee} ({req.reference}): {e}",
+                                 store=store, alert=alert)
         new_order = {
             "event_id": req.event_id, "status": "pending", "kind": req.kind, "licensee": req.licensee,
             "edition": req.edition, "term": req.term, "expiry": expiry.isoformat(), "email": req.email,
@@ -55,8 +71,10 @@ def handle_event(evt: dict, *, store, signer, mailer, alert, today: Optional[dat
         issued = parse_key(key, public_key_b64=signer.public_key_b64)  # never store or send a key that does not verify
         if (issued.licensee, issued.edition, issued.expires_on) != (order["licensee"], order["edition"], expiry):
             raise RuntimeError("Signed key does not match the order; refusing to send it.")
-        store.mark_issued(order["event_id"], key)
+        # Customer record first: if this fails the order is still "pending", so the retry does it again.
+        # (The other way round, a failure here left the order "issued" and the new expiry was never recorded.)
         store.upsert_customer(order["licensee"], expiry, order["edition"], order.get("email"))
+        store.mark_issued(order["event_id"], key)
         order = store.get_order(order["event_id"])
 
     if order.get("email"):

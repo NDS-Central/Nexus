@@ -3,7 +3,7 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app.config import PROJECT_DIR
 from app.database import get_db
 from app.models import Customer, Job
 from app.schemas import CustomerCreate, CustomerUpdate, CustomerResponse
@@ -26,7 +26,7 @@ def _ensure_local_folders(cust: Customer) -> None:
         try:
             p = Path(folder_val)
             if not p.is_absolute():
-                p = settings.PROJECT_DIR / p
+                p = PROJECT_DIR / p
             p.mkdir(parents=True, exist_ok=True)
         except Exception:
             pass
@@ -89,6 +89,12 @@ def update_customer(
         raise HTTPException(status_code=403, detail="Access denied: outside your assigned Client Folder scope.")
 
     updates = cust_in.model_dump(exclude_unset=True)
+    new_run_as = updates.get("default_run_as_credential_id")
+    if principal.is_customer_scoped and new_run_as and new_run_as != cust.default_run_as_credential_id:
+        # Same rule as picking a credential on a job: only ones their Client Folders already use.
+        from app.api.credentials import usable_credential_ids
+        if new_run_as not in (usable_credential_ids(db, principal) or set()):
+            raise HTTPException(status_code=403, detail="Access denied: that credential is not available to your Client Folders. Ask an administrator.")
     if "code" in updates and updates["code"]:
         updates["code"] = updates["code"].strip().upper()
 

@@ -96,11 +96,24 @@ class DynamoStore:
         return self._clean(self.table.get_item(Key={"pk": f"CUST#{licensee}"}, ConsistentRead=True).get("Item"))
 
     def upsert_customer(self, licensee, expiry: date, edition, email):
-        cur = self.get_customer(licensee) or {}
-        newest = max(filter(None, [cur.get("current_expiry"), expiry.isoformat()]))
-        item = {"pk": f"CUST#{licensee}", "licensee": licensee, "current_expiry": newest, "edition": edition,
-                "updated_at": _now()}
-        email = email or cur.get("email")
+        """
+        One atomic update. The expiry only ever moves forward: two payment events for the same customer handled
+        at the same moment can no longer overwrite each other's result (read-then-write could lose one).
+        """
+        key = {"pk": f"CUST#{licensee}"}
+        sets = ["licensee = :l", "edition = :ed", "updated_at = :t"]
+        vals = {":l": licensee, ":ed": edition, ":t": _now()}
         if email:
-            item["email"] = email
-        self.table.put_item(Item=item)
+            sets.append("email = :m")
+            vals[":m"] = email
+        try:
+            self.table.update_item(
+                Key=key,
+                UpdateExpression="SET " + ", ".join(sets + ["current_expiry = :e"]),
+                ConditionExpression="attribute_not_exists(current_expiry) OR current_expiry < :e",
+                ExpressionAttributeValues=dict(vals, **{":e": expiry.isoformat()}))
+        except Exception as e:
+            if getattr(e, "response", {}).get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            # A later (or equal) expiry is already stored: keep it, refresh the other details.
+            self.table.update_item(Key=key, UpdateExpression="SET " + ", ".join(sets), ExpressionAttributeValues=vals)

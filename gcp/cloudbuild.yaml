@@ -32,7 +32,16 @@ steps:
       - '--add-cloudsql-instances'
       - '$_CLOUD_SQL_INSTANCE'
       - '--set-env-vars'
-      - 'APP_ENV=production'
+      - 'APP_ENV=production,AUTH_REQUIRED=true'
+      # These four secrets are created by gcp/deploy-cloud-run.sh / .ps1 (run one of them once first).
+      # Without a fixed master key every restart makes stored credentials unreadable; without DATABASE_URL
+      # the service falls back to a SQLite file that is lost on restart.
+      - '--set-secrets'
+      - 'DATABASE_URL=scheduler-database-url:latest,ENCRYPTION_MASTER_KEY=scheduler-master-key:latest,AUTH_SECRET_KEY=scheduler-auth-key:latest,DEFAULT_ADMIN_PASSWORD=scheduler-admin-password:latest'
+      # The scheduler runs inside the web process: exactly one always-on instance with CPU always allocated.
+      - '--min-instances=1'
+      - '--max-instances=1'
+      - '--no-cpu-throttling'
 
 substitutions:
   _IMAGE_NAME: 'gcr.io/$PROJECT_ID/cloud-job-scheduler'

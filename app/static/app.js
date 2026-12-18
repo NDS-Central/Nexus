@@ -10,6 +10,7 @@ let allVariables = [];
 let activeLogRunId = null;
 let liveLogTimer = null;
 let liveLogSocket = null;
+let liveLogGeneration = 0;  // bumped on every viewRunLog call; an older call must not start timers
 
 let selectedCustomerFilter = null; // legacy single-id compatibility
 let selectedJobShortCodes = new Set(); // empty = All Short Codes
@@ -325,12 +326,12 @@ function renderShortCodeMenuItems(scope) {
         return `
             <div class="flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-slate-800/90 group">
                 <label class="flex items-center space-x-2 cursor-pointer flex-1 min-w-0">
-                    <input type="checkbox" ${checked} onchange="toggleShortCodeSelection('${scope}', '${escapeHtml(item.code)}')" class="rounded bg-slate-800 border-slate-600 text-cyan-500 focus:ring-0">
+                    <input type="checkbox" ${checked} onchange="toggleShortCodeSelection('${scope}', ${jsArg(item.code)})" class="rounded bg-slate-800 border-slate-600 text-cyan-500 focus:ring-0">
                     <span class="font-mono font-bold text-cyan-300 text-[11px] shrink-0">${escapeHtml(item.code)}</span>
                     <span class="text-slate-300 text-[11px] truncate" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
                 </label>
                 <div class="flex items-center space-x-1.5 shrink-0 ml-2">
-                    <button type="button" onclick="selectOnlyShortCode('${scope}', '${escapeHtml(item.code)}')" class="opacity-0 group-hover:opacity-100 text-[10px] text-indigo-400 hover:text-indigo-300 px-1 transition" title="Select only ${escapeHtml(item.code)}">only</button>
+                    <button type="button" onclick="selectOnlyShortCode('${scope}', ${jsArg(item.code)})" class="opacity-0 group-hover:opacity-100 text-[10px] text-indigo-400 hover:text-indigo-300 px-1 transition" title="Select only ${escapeHtml(item.code)}">only</button>
                     <span class="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">${item.job_count}</span>
                 </div>
             </div>
@@ -370,7 +371,7 @@ function syncShortCodeFilterUI(scope) {
                 codes.map(code => `
                     <span class="inline-flex items-center space-x-1.5 px-2 py-0.5 rounded-md bg-cyan-950/80 border border-cyan-700/80 text-cyan-200 font-mono text-[11px]">
                         <span>${escapeHtml(code)}</span>
-                        <button type="button" onclick="toggleShortCodeSelection('${scope}', '${escapeHtml(code)}')" class="text-cyan-400 hover:text-white ml-1" title="Remove ${escapeHtml(code)}">&times;</button>
+                        <button type="button" onclick="toggleShortCodeSelection('${scope}', ${jsArg(code)})" class="text-cyan-400 hover:text-white ml-1" title="Remove ${escapeHtml(code)}">&times;</button>
                     </span>
                 `).join('') +
                 `<button type="button" onclick="clearShortCodeFilter('${scope}')" class="text-[11px] text-slate-400 hover:text-white underline ml-1.5">Show All</button>`;
@@ -453,7 +454,7 @@ function renderCustomerFolderPills() {
             : (c.is_generic ? 'fa-screwdriver-wrench text-amber-400' : 'fa-folder text-cyan-400');
         const pausedTag = c.is_paused ? ' <span class="text-[10px] text-rose-400">(PAUSED)</span>' : '';
         html += `
-            <button onclick="toggleShortCodeSelection('job', '${escapeHtml(code)}')" title="${escapeHtml(c.name)} (${escapeHtml(code)}) — click to toggle filter" class="px-2.5 py-1 rounded-lg transition font-medium flex items-center space-x-1.5 ${
+            <button onclick="toggleShortCodeSelection('job', ${jsArg(code)})" title="${escapeHtml(c.name)} (${escapeHtml(code)}) — click to toggle filter" class="px-2.5 py-1 rounded-lg transition font-medium flex items-center space-x-1.5 ${
                 active ? 'bg-cyan-700 text-white border border-cyan-400 shadow-sm' : 'bg-slate-900 text-slate-300 hover:bg-slate-700 border border-slate-700/70'
             }">
                 <i aria-hidden="true" class="fa-solid ${icon} text-[11px]"></i>
@@ -501,7 +502,14 @@ async function loadJobs(showLoading = true) {
             tbody.innerHTML = `<tr><td colspan="8" class="px-5 py-8 text-center text-amber-400">Authentication required. Click the user shield button in the navbar to sign in.</td></tr>`;
             return;
         }
-        allJobs = await res.json();
+        if (!res.ok) {
+            // Keep the last good list: an error body ({detail: ...}) is not an array and would break every table.
+            console.error('Loading jobs failed: HTTP ' + res.status);
+            return;
+        }
+        const jobsPayload = await res.json();
+        if (!Array.isArray(jobsPayload)) return;
+        allJobs = jobsPayload;
         syncShortCodeFilterUI('job');
         filterJobs();
     } catch (e) {
@@ -795,7 +803,7 @@ function renderJobsTable(jobs) {
         return `
             <tr class="hover:bg-slate-800/70 transition">
                 <td class="px-3 py-2.5 whitespace-nowrap ${dimCls}">
-                    <button type="button" onclick="toggleShortCodeSelection('job', '${escapeHtml(shortCode)}')" title="${escapeHtml(custName)} — click to filter by ${escapeHtml(shortCode)}" class="px-2.5 py-1 rounded-md border font-mono text-xs font-bold tracking-wide transition inline-flex items-center ${
+                    <button type="button" onclick="toggleShortCodeSelection('job', ${jsArg(shortCode)})" title="${escapeHtml(custName)} — click to filter by ${escapeHtml(shortCode)}" class="px-2.5 py-1 rounded-md border font-mono text-xs font-bold tracking-wide transition inline-flex items-center ${
                         codeSelected ? 'bg-cyan-700 text-white border-cyan-400' : 'bg-cyan-950/60 hover:bg-cyan-900/70 text-cyan-300 border-cyan-800/80'
                     }">
                         ${escapeHtml(shortCode)}
@@ -848,7 +856,7 @@ function renderJobsTable(jobs) {
                     <button onclick="editJob(${job.id})" title="Edit Job" class="px-2 py-1 rounded-lg bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-pen-to-square mr-1"></i>Edit
                     </button>
-                    <button onclick="deleteJob(${job.id}, '${escapeHtml(job.name)}')" title="Delete Job" class="p-1.5 rounded-lg bg-rose-900/60 hover:bg-rose-700 text-rose-200 text-xs transition">
+                    <button onclick="deleteJob(${job.id}, ${jsArg(job.name)})" title="Delete Job" class="p-1.5 rounded-lg bg-rose-900/60 hover:bg-rose-700 text-rose-200 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-trash"></i>
                     </button>
                 </td>
@@ -1126,7 +1134,7 @@ function renderRunsTable() {
             <tr class="hover:bg-slate-800/70 transition text-xs">
                 <td class="px-4 py-2.5 font-mono text-slate-400">#${run.id}</td>
                 <td class="px-4 py-2.5 whitespace-nowrap">
-                    <button type="button" onclick="toggleShortCodeSelection('run', '${escapeHtml(shortCode)}')" title="${escapeHtml(custName)}" class="px-2 py-0.5 rounded border font-mono text-[11px] font-bold transition ${
+                    <button type="button" onclick="toggleShortCodeSelection('run', ${jsArg(shortCode)})" title="${escapeHtml(custName)}" class="px-2 py-0.5 rounded border font-mono text-[11px] font-bold transition ${
                         codeSelected ? 'bg-cyan-700 text-white border-cyan-400' : 'bg-cyan-950/60 hover:bg-cyan-900/70 text-cyan-300 border-cyan-800/80'
                     }">
                         ${escapeHtml(shortCode)}
@@ -1264,10 +1272,14 @@ function applyRunModalPayload(run, isStreaming = false) {
 async function viewRunLog(runId) {
     stopLiveLogStreams();
     activeLogRunId = runId;
+    const generation = ++liveLogGeneration;
 
     const res = await apiFetch(`/api/runs/${runId}`);
     if (!res.ok) return;
     const run = await res.json();
+    // Another log was opened (or this one was clicked twice) while we waited: that newer call owns the streams.
+    if (generation !== liveLogGeneration) return;
+    stopLiveLogStreams();
 
     document.getElementById('log-modal-title').textContent = `Run #${run.id} (Job #${run.job_id})`;
     applyRunModalPayload(run, false);
@@ -1432,7 +1444,7 @@ async function loadCustomersTab() {
                     <button onclick="selectCustomerFilter(${c.id}); switchTab('jobs');" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-cyan-300">View Jobs</button>
                     <button onclick="toggleCustomerPause(${c.id})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${c.is_paused ? 'Resume Folder' : 'Pause Folder'}</button>
                     <button onclick="openCustomerModal(${c.id})" class="px-2.5 py-1 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white">Edit Defaults</button>
-                    ${!c.is_generic ? `<button onclick="deleteCustomer(${c.id}, '${escapeHtml(c.name)}')" class="px-2.5 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
+                    ${!c.is_generic ? `<button onclick="deleteCustomer(${c.id}, ${jsArg(c.name)})" class="px-2.5 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
                 </div>
             </div>
         `;
@@ -1845,13 +1857,13 @@ function renderCredentialsTable() {
                             <button type="button" onclick="openCredentialModal(${c.id})" class="px-2 py-1 rounded bg-sky-900/70 hover:bg-sky-700 text-sky-200" title="Edit this credential (host, port, username, settings, password)">
                                 <i aria-hidden="true" class="fa-solid fa-pen-to-square mr-1"></i>Edit
                             </button>
-                            <button onclick="rotateCredentialPrompt(${c.id}, '${escapeHtml(c.name)}')" class="px-2 py-1 rounded bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200" title="Rotate Password">
+                            <button onclick="rotateCredentialPrompt(${c.id}, ${jsArg(c.name)})" class="px-2 py-1 rounded bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200" title="Rotate Password">
                                 <i aria-hidden="true" class="fa-solid fa-arrows-rotate mr-1"></i>Rotate
                             </button>
                             <button onclick="revealCredentialSecret(${c.id})" class="px-2 py-1 rounded bg-amber-900/70 hover:bg-amber-700 text-amber-200" title="Admin-Only Audited Reveal">
                                 <i aria-hidden="true" class="fa-solid fa-eye mr-1"></i>Pull Secret
                             </button>
-                            <button onclick="deleteCredential(${c.id}, '${escapeHtml(c.name)}')" class="px-2 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200">
+                            <button onclick="deleteCredential(${c.id}, ${jsArg(c.name)})" class="px-2 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200">
                                 <i aria-hidden="true" class="fa-solid fa-trash"></i>
                             </button>
                         </td>
@@ -2183,6 +2195,10 @@ async function loadAuditLogs() {
     const container = document.getElementById('audit-logs-container');
     if (!container) return;
     const res = await apiFetch('/api/auth/audit-logs?limit=60');
+    if (res.status === 403) {
+        container.innerHTML = '<div class="py-6 text-center text-slate-400">The security audit log is visible to administrators only.</div>';
+        return;
+    }
     if (!res.ok) return;
     const logs = await res.json();
     if (!logs.length) {
@@ -2460,6 +2476,9 @@ function addPromptParamRow(param = { name: '', label: '', default: '', required:
         <label class="sm:col-span-1 inline-flex items-center text-[10px] text-slate-400"><input type="checkbox" class="pp-req mr-1" ${param.required !== false ? 'checked' : ''}>Req</label>
         <button type="button" onclick="this.parentElement.remove()" class="sm:col-span-1 text-rose-400 hover:text-rose-300 text-right"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
     `;
+    // The editor has no fields for these, so carry them on the row and write them back unchanged on save.
+    row.dataset.ppType = param.type || 'text';
+    if (Array.isArray(param.options)) row.dataset.ppOptions = JSON.stringify(param.options);
     container.appendChild(row);
 }
 
@@ -2469,13 +2488,17 @@ function collectPromptParamsSchema() {
     rows.forEach(r => {
         const name = r.querySelector('.pp-name').value.trim();
         if (!name) return;
-        schema.push({
+        const entry = {
             name,
             label: r.querySelector('.pp-label').value.trim() || name,
             default: r.querySelector('.pp-default').value,
             required: r.querySelector('.pp-req').checked,
-            type: 'text'
-        });
+            type: r.dataset.ppType || 'text'
+        };
+        if (r.dataset.ppOptions) {
+            try { entry.options = JSON.parse(r.dataset.ppOptions); } catch (e) {}
+        }
+        schema.push(entry);
     });
     return schema.length > 0 ? schema : null;
 }
@@ -2787,6 +2810,15 @@ function serverDate(value) {
         return new Date(value.replace(' ', 'T') + 'Z');
     }
     return new Date(value);
+}
+
+// A value as a JavaScript string literal that is safe inside an inline handler attribute, e.g.
+//   onclick="deleteJob(${job.id}, ${jsArg(job.name)})"
+// escapeHtml alone is NOT enough there: the browser turns &#039; back into ' before running the handler, so a
+// name containing a quote could break out of the string and run script. JSON.stringify makes the literal,
+// escapeHtml then protects the attribute.
+function jsArg(value) {
+    return escapeHtml(JSON.stringify(value === null || value === undefined ? '' : String(value)));
 }
 
 function escapeHtml(text) {

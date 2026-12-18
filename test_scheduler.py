@@ -11,6 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Must be set BEFORE app.config is imported.
 _TMP_DIR = tempfile.mkdtemp(prefix="nexus_test_sched_")
 os.environ["DATABASE_URL"] = "sqlite:///" + (Path(_TMP_DIR) / "test_scheduler.db").as_posix()
+# A fixed admin password for the throwaway DB: otherwise init_db() generates one and overwrites the real
+# .initial_admin_password.txt in the project folder.
+os.environ["DEFAULT_ADMIN_PASSWORD"] = "Throwaway-Test-Admin-Pw-1"
 
 from app.config import settings
 from app.database import init_db, get_db_context

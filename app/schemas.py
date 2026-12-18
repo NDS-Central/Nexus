@@ -889,6 +889,7 @@ class JobRunResponse(BaseModel):
     error_message: Optional[str] = None
     sla_alert_sent: bool = False
     parent_run_id: Optional[int] = None
+    retry_attempt: Optional[int] = 0
 
     class Config:
         from_attributes = True

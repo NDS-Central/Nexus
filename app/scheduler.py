@@ -46,6 +46,25 @@ def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def _to_local_naive(dt_utc: datetime) -> datetime:
+    """UTC -> local wall-clock time (no tzinfo), using the operating system's DST rules for that date."""
+    return ensure_utc(dt_utc).astimezone().replace(tzinfo=None, fold=0)
+
+
+def _local_naive_to_utc_after(local_naive: datetime, after_utc: datetime) -> Optional[datetime]:
+    """
+    Local wall-clock time -> UTC, using the UTC offset in force ON THAT DATE (so a run computed before a
+    daylight-saving change still fires at the same wall-clock time after it). Returns None when the result
+    would not be later than `after_utc`: during the repeated hour when clocks go back, a wall-clock time can
+    map to a moment already passed, and returning it would make the job fire again and again.
+    """
+    for fold in (0, 1):
+        cand = local_naive.replace(fold=fold).astimezone(timezone.utc)
+        if cand > after_utc:
+            return cand
+    return None
+
+
 def parse_allowed_weekdays(allowed_days: Optional[str]) -> Optional[Set[int]]:
     """
     Parses strings like 'mon,tue,wed,thu,fri', 'm-f', 'weekdays', '1,3,5' into Python weekday ints (0=Mon..6=Sun).
@@ -161,8 +180,9 @@ def calculate_next_run(
         return None
 
     base_utc = ensure_utc(from_time) or utcnow()
-    local_tz = datetime.now().astimezone().tzinfo
-    base_local = base_utc.astimezone(local_tz)
+    # Wall-clock arithmetic is done on naive local datetimes and converted per candidate, so each result uses
+    # the UTC offset valid on its own date. (A fixed "current offset" tzinfo is an hour wrong across DST changes.)
+    base_local = _to_local_naive(base_utc)
     allowed_wd = parse_allowed_weekdays(allowed_days)
     hols = holiday_entries or []
     h_behavior = (holiday_behavior or "skip").lower()
@@ -177,11 +197,10 @@ def calculate_next_run(
             for _ in range(400):
                 if is_day_permitted(candidate, allowed_wd, hols, h_behavior):
                     return candidate
-                cand_local = candidate.astimezone(local_tz)
-                next_midnight_local = (cand_local + timedelta(days=1)).replace(
+                next_midnight_local = (_to_local_naive(candidate) + timedelta(days=1)).replace(
                     hour=0, minute=0, second=0, microsecond=0
                 )
-                candidate = next_midnight_local.astimezone(timezone.utc)
+                candidate = _local_naive_to_utc_after(next_midnight_local, candidate) or (candidate + timedelta(days=1))
             return candidate
 
         elif schedule_type == "daily":
@@ -193,19 +212,19 @@ def calculate_next_run(
                 cand_local += timedelta(days=1)
 
             for _ in range(400):
-                cand_utc = cand_local.astimezone(timezone.utc)
-                if is_day_permitted(cand_utc, allowed_wd, hols, h_behavior):
+                cand_utc = _local_naive_to_utc_after(cand_local, base_utc)
+                if cand_utc is not None and is_day_permitted(cand_utc, allowed_wd, hols, h_behavior):
                     return cand_utc
                 cand_local += timedelta(days=1)
-            return cand_local.astimezone(timezone.utc)
+            return None
 
         elif schedule_type == "cron":
             cron = croniter(schedule_value, base_local)
             for _ in range(500):
-                next_local = cron.get_next(datetime)
-                if next_local.tzinfo is None:
-                    next_local = next_local.replace(tzinfo=local_tz)
-                next_utc = next_local.astimezone(timezone.utc)
+                next_local = cron.get_next(datetime).replace(tzinfo=None)
+                next_utc = _local_naive_to_utc_after(next_local, base_utc)
+                if next_utc is None:
+                    continue
 
                 if allowed_wd is not None and next_local.weekday() not in allowed_wd:
                     continue
@@ -217,8 +236,8 @@ def calculate_next_run(
                             # Defer this holiday run to the same HH:MM on the next valid business day
                             deferred_local = next_local + timedelta(days=1)
                             for _ in range(30):
-                                def_utc = deferred_local.astimezone(timezone.utc)
-                                if is_day_permitted(def_utc, allowed_wd, hols, "skip"):
+                                def_utc = _local_naive_to_utc_after(deferred_local, base_utc)
+                                if def_utc is not None and is_day_permitted(def_utc, allowed_wd, hols, "skip"):
                                     return def_utc
                                 deferred_local += timedelta(days=1)
                         # If 'skip', continue loop to next regular cron match
@@ -462,6 +481,10 @@ class JobSchedulerEngine:
         self._active_runs_by_queue: Dict[int, Set[int]] = {}
         self._processed_files: Dict[Tuple[int, str], float] = {}
         self._queue_wakeup: Optional[asyncio.Event] = None
+        # Strong references to running job tasks (asyncio only keeps weak ones) + what to stop at shutdown.
+        self._job_tasks: Set[asyncio.Task] = set()
+        self._retry_tasks: Set[asyncio.Task] = set()
+        self._active_run_ids: Set[int] = set()
 
     @property
     def is_running(self) -> bool:
@@ -503,6 +526,22 @@ class JobSchedulerEngine:
                     await task
                 except asyncio.CancelledError:
                     pass
+
+        for retry_task in list(self._retry_tasks):
+            retry_task.cancel()
+
+        # Stop scripts that are still running. Left alone they would keep running with nobody watching them,
+        # be recorded as "failed" at the next start, and could then be started a second time by misfire recovery.
+        if self._job_tasks:
+            for rid in list(self._active_run_ids):
+                try:
+                    if cancel_live_run(rid, actor="server shutdown"):
+                        logger.warning(f"Shutdown: stopping running job (run_id={rid}).")
+                except Exception as stop_err:
+                    logger.error(f"Shutdown: could not stop run {rid}: {stop_err}")
+            _, still_running = await asyncio.wait(list(self._job_tasks), timeout=20)
+            if still_running:
+                logger.error(f"Shutdown: {len(still_running)} job(s) did not finish recording their result in time.")
         logger.info("NexusOrchestrator stopped.")
 
     def _record_heartbeat(self, db, now: datetime) -> Optional[datetime]:
@@ -636,6 +675,15 @@ class JobSchedulerEngine:
 
             await asyncio.sleep(settings.SCHEDULER_CHECK_INTERVAL_SECONDS)
 
+    @staticmethod
+    def _has_waiting_scheduled_run(db, job_id: int) -> bool:
+        """True when a timer-started run of this job is already waiting in the queue."""
+        return db.query(JobRun.id).filter(
+            JobRun.job_id == job_id,
+            JobRun.status == "queued",
+            JobRun.trigger_type.in_(["scheduled", "misfire_recovery"]),
+        ).first() is not None
+
     async def _check_and_run_due_jobs(self):
         now = utcnow()
         jobs_to_enqueue: List[Tuple[int, str]] = []
@@ -736,7 +784,8 @@ class JobSchedulerEngine:
                         ))
                         job.last_status = "missed"
                         continue
-                    jobs_to_enqueue.append((job.id, "misfire_recovery"))
+                    if not self._has_waiting_scheduled_run(db, job.id):
+                        jobs_to_enqueue.append((job.id, "misfire_recovery"))
                     continue
 
                 # Double-check holiday / allowed day at dispatch moment
@@ -747,6 +796,11 @@ class JobSchedulerEngine:
                     continue
 
                 job.next_run_at = calculate_job_next_run(db, job, from_time=now)
+                # A job that takes longer than its interval must not pile up an ever-growing backlog:
+                # keep at most ONE timer-started run waiting behind the one that is still executing.
+                if self._has_waiting_scheduled_run(db, job.id):
+                    logger.info(f"Job #{job.id} ('{job.name}') is due again but a scheduled run is already waiting; not queueing another.")
+                    continue
                 jobs_to_enqueue.append((job.id, "scheduled"))
 
         for job_id, trig in jobs_to_enqueue:
@@ -809,7 +863,21 @@ class JobSchedulerEngine:
 
                             if cache_key in self._processed_files and self._processed_files[cache_key] == mtime:
                                 continue
-                            if not is_file_ready(entry):
+                            # First sight since the server started: if this exact file was already handled (or is
+                            # waiting/running) and has not changed since, do not start it again after a restart.
+                            if cache_key not in self._processed_files:
+                                prior = db.query(JobRun.queued_at).filter(
+                                    JobRun.job_id == job.id,
+                                    JobRun.triggered_file == file_str,
+                                    JobRun.status.in_(["success", "running", "queued"]),
+                                ).order_by(JobRun.id.desc()).first()
+                                prior_at = ensure_utc(prior[0]) if prior and prior[0] else None
+                                if prior_at is not None and prior_at.timestamp() >= mtime:
+                                    self._processed_files[cache_key] = mtime
+                                    continue
+                            # The readiness check waits 0.25s; run it off the event loop so a burst of
+                            # arriving files cannot freeze the web console and other schedules.
+                            if not await asyncio.to_thread(is_file_ready, entry):
                                 continue
 
                             self._processed_files[cache_key] = mtime
@@ -834,6 +902,10 @@ class JobSchedulerEngine:
 
         for job_id, f_str in to_trigger:
             await self.enqueue_job(job_id, trigger_type="file_watch", triggered_file=f_str)
+
+        # Forget files that are gone (archived/deleted) so this cache cannot grow without limit.
+        if len(self._processed_files) > 5000:
+            self._processed_files = {k: v for k, v in self._processed_files.items() if os.path.exists(k[1])}
 
     async def check_sla_watchdogs_now(self) -> Dict[str, int]:
         """Public wrapper allowing tests and operators to evaluate SLA watchdogs immediately."""
@@ -951,6 +1023,7 @@ class JobSchedulerEngine:
         triggered_file: Optional[str] = None,
         runtime_params: Optional[Dict[str, Any]] = None,
         parent_run_id: Optional[int] = None,
+        retry_attempt: int = 0,
     ) -> Optional[int]:
         """
         Places a job execution into its assigned BatchQueue (Single-Thread FIFO or Multi-Thread Parallel)
@@ -984,6 +1057,7 @@ class JobSchedulerEngine:
                 runtime_params=json.dumps(runtime_params) if runtime_params else None,
                 queued_at=utcnow(),
                 parent_run_id=parent_run_id,
+                retry_attempt=retry_attempt,
             )
             db.add(run_record)
             db.flush()
@@ -1150,9 +1224,26 @@ class JobSchedulerEngine:
                 runs_to_launch.append((run_rec.id, run_rec.job_id, q_id))
 
         for r_id, j_id, q_id in runs_to_launch:
-            asyncio.create_task(self._run_claimed_job(r_id, j_id, q_id))
+            task = asyncio.create_task(self._run_claimed_job(r_id, j_id, q_id))
+            self._job_tasks.add(task)
+            task.add_done_callback(self._job_tasks.discard)
 
     async def _run_claimed_job(self, run_record_id: int, job_id: int, queue_id: int):
+        """Runs a claimed JobRun and ALWAYS releases its job/queue slot, whatever happens while running or recording it."""
+        self._active_run_ids.add(run_record_id)
+        try:
+            await self._execute_claimed_job(run_record_id, job_id, queue_id)
+        except Exception as fatal:
+            logger.error(f"Run {run_record_id} of job {job_id} ended with an unrecorded error: {fatal}", exc_info=True)
+        finally:
+            self._active_run_ids.discard(run_record_id)
+            self._running_jobs.discard(job_id)
+            if queue_id in self._active_runs_by_queue:
+                self._active_runs_by_queue[queue_id].discard(run_record_id)
+            if self._queue_wakeup:
+                self._queue_wakeup.set()
+
+    async def _execute_claimed_job(self, run_record_id: int, job_id: int, queue_id: int):
         """Executes a claimed JobRun with full Customer inheritance, Variables, Prompt Params, and Vault Credentials."""
         watch_action = "none"
         archive_dir: Optional[str] = None
@@ -1160,6 +1251,7 @@ class JobSchedulerEngine:
         trigger_type = "manual"
         max_retries = 0
         retry_delay = 10
+        retry_attempt = 0
         runtime_params_dict: Dict[str, Any] = {}
 
         try:
@@ -1171,6 +1263,7 @@ class JobSchedulerEngine:
 
                 trigger_type = run_rec.trigger_type
                 triggered_file = run_rec.triggered_file
+                retry_attempt = run_rec.retry_attempt or 0
                 if run_rec.runtime_params:
                     try:
                         runtime_params_dict = json.loads(run_rec.runtime_params)
@@ -1234,6 +1327,12 @@ class JobSchedulerEngine:
                 run_as_account: Optional[RunAsAccount] = None
                 if effective_run_as_id:
                     ra_cred = db.query(Credential).filter(Credential.id == effective_run_as_id).first()
+                    if not ra_cred:
+                        # Fail closed: never fall back to the scheduler's own (usually more privileged) service account.
+                        raise RuntimeError(
+                            f"Run-As credential #{effective_run_as_id} configured for this job or its Client Folder no longer "
+                            "exists in the Vault. The run was not started. Select a valid Run-As credential or clear the setting."
+                        )
                     if ra_cred:
                         dec_pw = vault_crypto.decrypt_secret(ra_cred.encrypted_secret) or ""
                         extra_meta = vault_crypto.decrypt_json(ra_cred.encrypted_extra)
@@ -1315,11 +1414,15 @@ class JobSchedulerEngine:
             # 6. Execute locally or remotely with live streaming capture
             async def _periodic_live_db_sync():
                 last_synced_seq = -1
+                sync_delay = 1.5
                 while True:
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(sync_delay)
                     snap = get_live_run_snapshot(run_record_id)
                     if not snap or not snap.get("is_live"):
                         break
+                    # Each sync rewrites the whole stored output, so do it less often as it grows.
+                    stored_chars = len(snap["stdout"]) + len(snap["stderr"])
+                    sync_delay = 1.5 if stored_chars < 200_000 else (5.0 if stored_chars < 1_000_000 else 15.0)
                     if snap["seq"] != last_synced_seq:
                         last_synced_seq = snap["seq"]
                         try:
@@ -1406,10 +1509,18 @@ class JobSchedulerEngine:
                     logger.error(f"Failed post-action '{watch_action}' on file {triggered_file}: {post_err}")
 
             # 9. Retry on failure if configured; otherwise dispatch Error Alert Email/SMS & Downstream DAG Workflows
-            will_retry = result.status == "failed" and max_retries > 0 and trigger_type != "retry"
+            # Retry up to max_retries times (a timeout counts as a failure). Each retry run records its attempt
+            # number, so the count survives however many retries there are.
+            will_retry = result.status in ("failed", "timeout") and retry_attempt < (max_retries or 0)
             if will_retry:
-                logger.info(f"Job {job_id} failed. Scheduling retry in {retry_delay} seconds...")
-                asyncio.create_task(self._delayed_retry(job_id, retry_delay, triggered_file, runtime_params_dict))
+                logger.info(
+                    f"Job {job_id} {result.status}. Scheduling retry {retry_attempt + 1} of {max_retries} in {retry_delay} seconds..."
+                )
+                retry_task = asyncio.create_task(
+                    self._delayed_retry(job_id, retry_delay, triggered_file, runtime_params_dict, retry_attempt + 1)
+                )
+                self._retry_tasks.add(retry_task)
+                retry_task.add_done_callback(self._retry_tasks.discard)
 
             if result.status in ("failed", "timeout") and (not will_retry or settings.SMTP_ALERT_ON_EACH_RETRY):
                 try:
@@ -1487,6 +1598,7 @@ class JobSchedulerEngine:
         delay_seconds: int,
         triggered_file: Optional[str] = None,
         runtime_params: Optional[Dict[str, Any]] = None,
+        retry_attempt: int = 1,
     ):
         await asyncio.sleep(delay_seconds)
         await self.enqueue_job(
@@ -1494,6 +1606,7 @@ class JobSchedulerEngine:
             trigger_type="retry",
             triggered_file=triggered_file,
             runtime_params=runtime_params,
+            retry_attempt=retry_attempt,
         )
 
 

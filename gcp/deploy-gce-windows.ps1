@@ -19,8 +19,16 @@ param (
     [string]$SqlInstanceName = "scheduler-postgres",
     [string]$DbName = "scheduler_db",
     [string]$DbUser = "scheduler_user",
-    [string]$DbPassword = ""
+    [string]$DbPassword = "",
+    # Who may reach port 8080, as comma-separated CIDR ranges (e.g. "203.0.113.0/24" for your office).
+    # Required: the console can run scripts on the VM, so it is never opened to the whole internet by default.
+    [string]$AllowedSourceRanges = ""
 )
+
+if (-not $AllowedSourceRanges) {
+    Write-Error "Pass -AllowedSourceRanges with the network(s) allowed to reach the console, e.g. -AllowedSourceRanges '203.0.113.0/24'. (Use '0.0.0.0/0' only if you really intend to expose it to the internet.)"
+    exit 1
+}
 
 if (-not $ProjectId) {
     Write-Error "GCP Project ID not found. Set it with: gcloud config set project YOUR_PROJECT_ID"
@@ -38,7 +46,10 @@ gcloud services enable `
     compute.googleapis.com `
     sqladmin.googleapis.com `
     storage.googleapis.com `
+    secretmanager.googleapis.com `
     --project=$ProjectId
+
+$DbPasswordSecret = "scheduler-db-password"
 
 # 2. Check / Provision Cloud SQL PostgreSQL Instance
 Write-Host "[2/5] Checking Cloud SQL PostgreSQL instance '$SqlInstanceName'..." -ForegroundColor Yellow
@@ -60,9 +71,31 @@ if ($LASTEXITCODE -ne 0) {
 } else {
     Write-Host "Cloud SQL instance '$SqlInstanceName' already exists." -ForegroundColor Green
     if (-not $DbPassword) {
-        $DbPassword = Read-Host "Enter the PostgreSQL password for '$DbUser'"
+        $DbPassword = (gcloud secrets versions access latest --secret=$DbPasswordSecret --project=$ProjectId 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $DbPassword) {
+            $DbPassword = Read-Host "Enter the PostgreSQL password for '$DbUser'"
+        }
+        $DbPassword = "$DbPassword".Trim()
     }
 }
+
+# Keep the database password in Secret Manager. The VM reads it at first boot with its own service account;
+# it is no longer placed in instance metadata (readable by every project viewer and every process on the VM).
+gcloud secrets describe $DbPasswordSecret --project=$ProjectId 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    $SecretTmp = [System.IO.Path]::GetTempFileName()
+    try {
+        [System.IO.File]::WriteAllText($SecretTmp, $DbPassword, (New-Object System.Text.UTF8Encoding($false)))
+        gcloud secrets create $DbPasswordSecret --data-file=$SecretTmp --project=$ProjectId
+    } finally {
+        Remove-Item $SecretTmp -Force -ErrorAction SilentlyContinue
+    }
+}
+$ProjectNumber = (gcloud projects describe $ProjectId --format="value(projectNumber)").Trim()
+gcloud secrets add-iam-policy-binding $DbPasswordSecret `
+    --member="serviceAccount:$ProjectNumber-compute@developer.gserviceaccount.com" `
+    --role="roles/secretmanager.secretAccessor" `
+    --project=$ProjectId | Out-Null
 
 $ConnectionName = (gcloud sql instances describe $SqlInstanceName --format="value(connectionName)" --project=$ProjectId).Trim()
 Write-Host "Cloud SQL Connection String: $ConnectionName" -ForegroundColor Green
@@ -122,7 +155,7 @@ gcloud compute firewall-rules create allow-jobscheduler-8080 `
     --network=default `
     --action=ALLOW `
     --rules=tcp:8080 `
-    --source-ranges=0.0.0.0/0 `
+    --source-ranges=$AllowedSourceRanges `
     --target-tags=http-server 2>$null
 
 Write-Host "[5/5] Provisioning Compute Engine Windows Server 2022 VM ($InstanceName)..." -ForegroundColor Yellow
@@ -137,7 +170,7 @@ gcloud compute instances create $InstanceName `
     --tags=http-server,https-server `
     --scopes=cloud-platform `
     --metadata-from-file=windows-startup-script-ps1=$BootstrapTempFile `
-    --metadata=cloud-sql-instance=$ConnectionName,db-password=$DbPassword,db-name=$DbName,db-user=$DbUser
+    --metadata=cloud-sql-instance=$ConnectionName,db-password-secret=$DbPasswordSecret,db-name=$DbName,db-user=$DbUser
 
 Remove-Item $BootstrapTempFile -Force -ErrorAction SilentlyContinue
 

@@ -95,11 +95,18 @@ if (-not (Test-Path $EnvPath)) {
     $EnvContent = $EnvContent -replace "# ENCRYPTION_MASTER_KEY=", "ENCRYPTION_MASTER_KEY=$MasterKey"
     $EnvContent = $EnvContent -replace "(?m)^AUTH_SECRET_KEY=\s*$", "AUTH_SECRET_KEY=$AuthSecret"
     $EnvContent = $EnvContent -replace "PORT=8080", "PORT=$Port"
+    # A server install is reachable by other machines: always require sign-in.
+    if ($EnvContent -match "(?m)^AUTH_REQUIRED=") {
+        $EnvContent = $EnvContent -replace "(?m)^AUTH_REQUIRED=.*$", "AUTH_REQUIRED=true"
+    } else {
+        $EnvContent = $EnvContent.TrimEnd() + "`r`nAUTH_REQUIRED=true`r`n"
+    }
     if ($DatabaseUrl) {
         $EnvContent = $EnvContent -replace "DATABASE_URL=sqlite:///scheduler.db", "DATABASE_URL=$DatabaseUrl"
     }
     Set-Content -Path $EnvPath -Value $EnvContent -Encoding UTF8
     Write-Host "      IMPORTANT: Back up ENCRYPTION_MASTER_KEY from $EnvPath in your password vault!" -ForegroundColor Yellow
+    Write-Host "      Sign-in is REQUIRED (AUTH_REQUIRED=true). First login: user 'admin', password in $ProjectDir\.initial_admin_password.txt after first start." -ForegroundColor Yellow
 } else {
     $EnvContent = Get-Content $EnvPath -Raw
     if ($PSBoundParameters.ContainsKey("Port")) {
