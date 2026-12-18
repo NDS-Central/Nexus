@@ -36,7 +36,20 @@ async function apiFetch(url, options = {}) {
     if (options.body && !headers['Content-Type']) {
         headers['Content-Type'] = 'application/json';
     }
-    return fetch(url, Object.assign({}, options, { headers }));
+    const sentToken = authToken;
+    const res = await fetch(url, Object.assign({}, options, { headers }));
+    if (res.status === 401 && sentToken && sentToken === authToken) {
+        // The server no longer accepts this session (signed out elsewhere, expired, password or access
+        // changed): forget the token instead of keeping it in the browser, and show the signed-out state.
+        clearAuthToken();
+        setTimeout(() => { refreshAuthSession(); }, 0);
+    }
+    return res;
+}
+
+function clearAuthToken() {
+    authToken = '';
+    localStorage.removeItem('nexus_auth_token');
 }
 
 // Documentation downloads require sign-in, so plain <a href> links cannot be used (no Authorization header).
@@ -1519,7 +1532,14 @@ async function viewRunLog(runId) {
         // Connect native WebSocket when available + HTTP /live fallback for IIS ARR proxies
         try {
             const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            liveLogSocket = new WebSocket(`${wsProto}//${window.location.host}/ws/runs/${runId}` + (authToken ? `?token=${encodeURIComponent(authToken)}` : ''));
+            // The session token never goes in the address: a one-time ticket opens the stream instead.
+            let wsTicket = '';
+            if (authToken) {
+                const tRes = await apiFetch('/api/auth/ws-ticket', { method: 'POST' });
+                if (tRes.ok) wsTicket = (await tRes.json()).ticket || '';
+                if (generation !== liveLogGeneration) return;
+            }
+            liveLogSocket = new WebSocket(`${wsProto}//${window.location.host}/ws/runs/${runId}` + (wsTicket ? `?ticket=${encodeURIComponent(wsTicket)}` : ''));
             liveLogSocket.onmessage = (evt) => {
                 try {
                     const snap = JSON.parse(evt.data);
@@ -2272,13 +2292,17 @@ function onUserProviderChange() {
     if (prov === 'local') {
         pwInput.required = true;
         pwInput.disabled = false;
-        pwInput.placeholder = 'Password (min 6)';
+        pwInput.placeholder = 'Password (min 12)';
     } else {
         pwInput.required = false;
         pwInput.value = '';
         pwInput.disabled = true;
         pwInput.placeholder = 'Verified via AD / OIDC';
     }
+}
+
+function formatDateTime(value) {
+    return value ? serverDate(value).toLocaleString() : '';
 }
 
 function formatScopeBadge(rawScopeJson) {
@@ -2323,7 +2347,7 @@ async function loadUsersAndKeys() {
                     ${provBadge}
                     ${formatScopeBadge(u.allowed_customer_ids)}
                 </div>
-                ${u.username !== 'admin' ? `<button onclick="openUserEditModal(${u.id})" aria-label="Edit access for ${escapeHtml(u.username)}" class="text-slate-400 hover:text-cyan-300 mr-2"><i aria-hidden="true" class="fa-solid fa-pen"></i></button><button onclick="deleteUser(${u.id})" class="text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : '<span class="text-[10px] text-slate-400">System Admin</span>'}
+                <div class="whitespace-nowrap">${u.is_active === false ? '<span class="text-[10px] text-amber-300 mr-2">disabled</span>' : ''}${u.must_change_password ? '<span class="text-[10px] text-slate-400 mr-2" title="Must choose a new password at next sign-in">new password due</span>' : ''}<button onclick="openUserEditModal(${u.id})" aria-label="Edit access for ${escapeHtml(u.username)}" class="text-slate-400 hover:text-cyan-300 mr-2"><i aria-hidden="true" class="fa-solid fa-pen"></i></button><button onclick="deleteUser(${u.id})" aria-label="Delete ${escapeHtml(u.username)}" class="text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button></div>
             </div>
         `;
     }).join('');
@@ -2331,12 +2355,19 @@ async function loadUsersAndKeys() {
     const kRes = await apiFetch('/api/auth/api-keys');
     if (kRes.ok) {
         const keys = await kRes.json();
-        kContainer.innerHTML = keys.map(k => `
-            <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5">
-                <div><span class="font-semibold text-emerald-300">${escapeHtml(k.name)}</span> <code class="text-slate-400 ml-1">${escapeHtml(k.key_prefix)}...</code> <span class="text-[10px] text-indigo-300 ml-1">[${escapeHtml(k.role)}]</span>${formatScopeBadge(k.allowed_customer_ids)}</div>
-                <button onclick="revokeApiKey(${k.id})" class="text-rose-400 hover:text-rose-300 text-[11px]">Revoke</button>
-            </div>
-        `).join('');
+        kContainer.innerHTML = keys.map(k => {
+            const expired = k.expires_at && new Date(k.expires_at) < new Date();
+            const state = !k.is_active
+                ? `<span class="text-[10px] text-rose-300 ml-1">revoked ${k.revoked_at ? escapeHtml(formatDateTime(k.revoked_at)) : ''}${k.revoked_by ? ' by ' + escapeHtml(k.revoked_by) : ''}</span>`
+                : expired
+                    ? `<span class="text-[10px] text-amber-300 ml-1">expired ${escapeHtml(formatDateTime(k.expires_at))}</span>`
+                    : `<span class="text-[10px] text-slate-400 ml-1">${k.expires_at ? 'expires ' + escapeHtml(formatDateTime(k.expires_at)) : 'never expires'}</span>`;
+            return `
+            <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5 ${k.is_active ? '' : 'opacity-60'}">
+                <div><span class="font-semibold text-emerald-300">${escapeHtml(k.name)}</span> <code class="text-slate-400 ml-1">${escapeHtml(k.key_prefix)}...</code> <span class="text-[10px] text-indigo-300 ml-1">[${escapeHtml(k.role)}]</span>${formatScopeBadge(k.allowed_customer_ids)}${state}${k.created_by ? `<span class="text-[10px] text-slate-500 ml-1">made by ${escapeHtml(k.created_by)}</span>` : ''}</div>
+                ${k.is_active ? `<div class="whitespace-nowrap"><button onclick="rotateApiKey(${k.id})" class="text-cyan-300 hover:text-cyan-200 text-[11px] mr-2">Rotate</button><button onclick="revokeApiKey(${k.id})" class="text-rose-400 hover:text-rose-300 text-[11px]">Revoke</button></div>` : ''}
+            </div>`;
+        }).join('');
     }
 
     if (ssoContainer) {
@@ -2411,7 +2442,12 @@ async function deleteSsoMapping(id) {
 }
 
 async function deleteUser(id) {
-    await apiFetch(`/api/auth/users/${id}`, { method: 'DELETE' });
+    if (!confirm('Delete this user account?')) return;
+    const res = await apiFetch(`/api/auth/users/${id}`, { method: 'DELETE' });
+    if (!res.ok) {
+        const err = await readJsonOrText(res);
+        alert('Could not delete the user: ' + (err.detail || err.text || res.statusText));
+    }
     await loadSecurityTab();
 }
 
@@ -2419,21 +2455,40 @@ async function handleCreateApiKey(e) {
     e.preventDefault();
     const name = document.getElementById('ak-form-name').value.trim();
     const role = document.getElementById('ak-form-role').value;
-    const res = await apiFetch('/api/auth/api-keys', { method: 'POST', body: JSON.stringify({ name, role }) });
+    const body = { name, role };
+    const days = (document.getElementById('ak-form-days')?.value || '').trim();
+    if (days !== '') body.expires_in_days = parseInt(days, 10);
+    const res = await apiFetch('/api/auth/api-keys', { method: 'POST', body: JSON.stringify(body) });
     if (!res.ok) {
-        const err = await res.json();
-        alert('Error: ' + (err.detail || res.statusText));
+        const err = await readJsonOrText(res);
+        alert('Error: ' + (typeof err.detail === 'string' ? err.detail : (err.text || res.statusText)));
         return;
     }
-    const data = await res.json();
     document.getElementById('ak-form-name').value = '';
+    showNewApiKey(await res.json(), 'Copy your new API Key now (shown once)');
+    await loadSecurityTab();
+}
+
+function showNewApiKey(data, heading) {
     const banner = document.getElementById('new-apikey-banner');
     banner.classList.remove('hidden');
-    banner.innerHTML = `<b>Copy your new API Key now (shown once):</b><br/>${escapeHtml(data.raw_api_key)}`;
+    banner.innerHTML = `<b>${escapeHtml(heading)}:</b><br/>${escapeHtml(data.raw_api_key)}<br/><span class="text-emerald-300/80">${data.expires_at ? 'Stops working ' + escapeHtml(formatDateTime(data.expires_at)) + '. Rotate it before then.' : 'This key never expires.'}</span>`;
+}
+
+async function rotateApiKey(id) {
+    if (!confirm('Rotate this API key? The current secret stops working immediately; whatever uses it needs the new one.')) return;
+    const res = await apiFetch(`/api/auth/api-keys/${id}/rotate`, { method: 'POST', body: JSON.stringify({}) });
+    if (!res.ok) {
+        const err = await readJsonOrText(res);
+        alert('Could not rotate the key: ' + (err.detail || err.text || res.statusText));
+        return;
+    }
+    showNewApiKey(await res.json(), 'Copy the new secret for this API Key now (shown once)');
     await loadSecurityTab();
 }
 
 async function revokeApiKey(id) {
+    if (!confirm('Revoke this API key? It stops working immediately and cannot be restored.')) return;
     await apiFetch(`/api/auth/api-keys/${id}`, { method: 'DELETE' });
     await loadSecurityTab();
 }
@@ -2583,7 +2638,45 @@ function openAuthModal() {
         document.getElementById('login-domain').value = currentUser.ad_default_domain;
     }
     onLoginProviderChange();
+    // A signed-in local account can change its own password here; it must, when an administrator set it.
+    const canChange = !!authToken && currentUser.auth_method === 'bearer' && currentUser.auth_provider === 'local';
+    document.getElementById('change-password-form')?.classList.toggle('hidden', !canChange);
+    document.getElementById('login-form')?.classList.toggle('hidden', !!currentUser.must_change_password);
+    document.getElementById('change-password-signout')?.classList.toggle('hidden', !currentUser.must_change_password);
+    const note = document.getElementById('change-password-note');
+    if (note) {
+        note.textContent = currentUser.must_change_password
+            ? `Your password was set by an administrator. Choose your own (at least ${currentUser.password_min_length || 12} characters) to continue.`
+            : `At least ${currentUser.password_min_length || 12} characters. Your other sessions are signed out.`;
+    }
+    const cpErr = document.getElementById('change-password-error');
+    if (cpErr) cpErr.textContent = '';
     document.getElementById('auth-modal').classList.remove('hidden');
+}
+
+async function handleChangePassword(e) {
+    e.preventDefault();
+    const errBox = document.getElementById('change-password-error');
+    const current_password = document.getElementById('cp-current').value;
+    const new_password = document.getElementById('cp-new').value;
+    if (new_password !== document.getElementById('cp-confirm').value) {
+        errBox.textContent = 'The two new passwords do not match.';
+        return;
+    }
+    const res = await apiFetch('/api/auth/change-password', { method: 'POST', body: JSON.stringify({ current_password, new_password }) });
+    if (!res.ok) {
+        const err = await readJsonOrText(res);
+        errBox.textContent = typeof err.detail === 'string' ? err.detail : (err.text || 'Could not change the password.');
+        return;
+    }
+    authToken = (await res.json()).access_token;
+    localStorage.setItem('nexus_auth_token', authToken);
+    ['cp-current', 'cp-new', 'cp-confirm'].forEach(id => { document.getElementById(id).value = ''; });
+    closeAuthModal();
+    await refreshAuthSession();
+    await loadReferenceData();
+    await loadJobs();
+    alert('Your password has been changed.');
 }
 
 function closeAuthModal() {
@@ -2609,15 +2702,23 @@ async function handleLogin(e) {
     const data = await res.json();
     authToken = data.access_token;
     localStorage.setItem('nexus_auth_token', authToken);
+    document.getElementById('login-password').value = '';
     closeAuthModal();
     await refreshAuthSession();
+    if (data.must_change_password) {
+        openAuthModal();
+        return;
+    }
     await loadReferenceData();
     await loadJobs();
 }
 
 async function handleLogout() {
-    authToken = '';
-    localStorage.removeItem('nexus_auth_token');
+    if (authToken) {
+        // End the session on the server too, so a copy of the token is useless afterwards.
+        try { await apiFetch('/api/auth/logout', { method: 'POST' }); } catch (e) { /* offline: still clear it here */ }
+    }
+    clearAuthToken();
     closeAuthModal();
     await refreshAuthSession();
     await loadJobs();
@@ -4155,6 +4256,16 @@ const FAQ_ITEMS = [
         3. <b>Job account:</b> store a low-privilege account in the Vault and set <code>JOB_DEFAULT_RUN_AS_CREDENTIAL=&lt;its name&gt;</code>. Local jobs that name no Run-As account then run as it.<br/>
         4. <b>Enforce:</b> <code>JOB_RUN_AS_REQUIRED=true</code> refuses any local job that would still run as the service (the run fails with the reason and the script is not started). <code>JOB_ENV_MODE=allowlist</code> passes jobs only standard system variables. <code>JOB_SCRIPT_ROOTS=D:\\Jobs;E:\\Scripts</code> limits script files to those folders.<br/><br/>
         All four settings are off by default so that an upgrade changes nothing until you choose to. <b>Limits:</b> running a job as another account exists only on Windows; on Linux or in a container, local jobs share the server's account, so run them on a separate worker (remote agent, SSH or WinRM). A job can always use the credentials attached to it, so attach only what it needs.`
+    },
+    {
+        id: 'faq-sign-in-rules',
+        category: 'security',
+        question: 'How do passwords, sign-out, sessions and API keys behave?',
+        answer: `<b>Passwords (local accounts):</b> at least 12 characters (<code>PASSWORD_MIN_LENGTH</code>), the same rule when an account is created, reset or changed. When an administrator sets or resets a password, the person must choose their own at the next sign-in; until then nothing else works. Anyone signed in with a local account can change their password from the user button in the top bar (<b>Change my password</b>). Directory (AD / OIDC) accounts change theirs in the directory.<br/><br/>
+        <b>Sessions:</b> a sign-in lasts 12 hours (<code>SESSION_LIFETIME_HOURS</code>). <b>Sign Out</b> ends the session on the server, not just in the browser, and ends that account's sessions in other browsers too. Changing an account's password, role, Client Folder restriction or active status also ends its sessions at once.<br/><br/>
+        <b>The last administrator:</b> the last active administrator who can see every Client Folder cannot be deleted, disabled, demoted or restricted, so the console can always be managed. The built-in <code>admin</code> account can be disabled or removed once another full administrator exists.<br/><br/>
+        <b>API keys:</b> a new key expires after 90 days unless you enter another number of days (at most 365; <code>API_KEY_DEFAULT_DAYS</code>, <code>API_KEY_MAX_DAYS</code>). <b>Rotate</b> gives a key a new secret and a fresh lifetime while keeping its name, role and restriction; the old secret stops working immediately. <b>Revoke</b> stops a key for good; it stays in the list, greyed out, as a record, and its name cannot be reused. Keys cannot carry the admin role unless <code>API_KEY_ALLOW_ADMIN_ROLE=true</code>. Send a key in the <code>X-API-Key</code> header only; keys and session tokens are not accepted in a web address. Keys created before this version keep working and have no expiry until rotated.<br/><br/>
+        <b>Client Folder restrictions:</b> people limited to particular Client Folders cannot manage users, API keys, directory mappings or read the audit trail, and can only reach the credentials their own folders' jobs use. With directory mappings, the folders come from the rules that grant the person's highest role; a lower role's wider reach does not widen it.`
     },
     {
         id: 'faq-https-required',

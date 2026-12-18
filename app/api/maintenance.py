@@ -1,3 +1,4 @@
+from datetime import timezone
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
@@ -93,6 +94,37 @@ def update_maintenance_window(
         raise HTTPException(status_code=403, detail="Not permitted to modify this maintenance window.")
 
     updates = mw_in.model_dump(exclude_unset=True)
+    # The check above covers the window as it is; this covers what it would become. Without it, someone
+    # limited to one Client Folder could clear the folder and turn their window into a blackout for everyone.
+    if principal.is_customer_scoped and "customer_id" in updates:
+        if updates["customer_id"] is None or not principal.can_access_customer(updates["customer_id"]):
+            raise HTTPException(
+                status_code=403,
+                detail="Scoped operators can only keep a blackout window in their assigned Client Folder(s).",
+            )
+    for required in ("name", "window_type", "behavior", "is_active"):
+        if required in updates and updates[required] is None:
+            raise HTTPException(status_code=400, detail=f"'{required}' cannot be empty.")
+    if "name" in updates:
+        updates["name"] = updates["name"].strip()
+        clash = db.query(MaintenanceWindow).filter(
+            MaintenanceWindow.name == updates["name"], MaintenanceWindow.id != mw.id
+        ).first()
+        if not updates["name"] or clash:
+            raise HTTPException(status_code=400, detail=f"Maintenance window name '{updates['name']}' is empty or already used.")
+    if updates.get("customer_id") is not None:
+        if not db.query(Customer).filter(Customer.id == updates["customer_id"]).first():
+            raise HTTPException(status_code=400, detail="That Client Folder does not exist.")
+    merged_type = updates.get("window_type", mw.window_type)
+    merged_start = updates.get("start_at", mw.start_at)
+    merged_end = updates.get("end_at", mw.end_at)
+    if merged_start and merged_end:
+        # Stored times come back without a zone (UTC); make both comparable.
+        merged_start, merged_end = (
+            t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t for t in (merged_start, merged_end)
+        )
+    if merged_type == "one_time" and (not merged_start or not merged_end or merged_end <= merged_start):
+        raise HTTPException(status_code=400, detail="One-time maintenance windows require start_at < end_at.")
     for k, v in updates.items():
         setattr(mw, k, v)
     db.commit()

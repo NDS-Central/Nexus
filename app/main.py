@@ -75,6 +75,9 @@ async def lifespan(app: FastAPI):
     scheduler_engine.start()
     # Report, off the event loop, how well jobs are kept away from the server's own account and files.
     isolation_task = asyncio.create_task(asyncio.to_thread(_log_isolation_report))
+    from app.notifications import tls_verification_warnings
+    for warning in tls_verification_warnings():
+        logger.warning("Alert delivery: %s", warning)
     yield
     isolation_task.cancel()
     logger.info("Stopping scheduler engine...")

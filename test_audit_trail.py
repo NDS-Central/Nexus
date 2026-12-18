@@ -243,7 +243,7 @@ def test_other_events(client, admin):
 
 
 def test_audit_api(client, admin, operator):
-    r = client.post("/api/auth/users", json={"username": "aud", "password": "Auditor-Pw-12345", "role": "auditor"}, headers=admin)
+    r = client.post("/api/auth/users", json={"username": "aud", "password": "Auditor-Pw-12345", "role": "auditor", "must_change_password": False}, headers=admin)
     check("auditor: role can be assigned", r.status_code in (200, 201), r.text[:200])
     auditor = login(client, "aud", "Auditor-Pw-12345")
 

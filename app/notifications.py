@@ -141,6 +141,7 @@ def _load_smtp_runtime_config(db) -> Dict[str, Any]:
         "use_tls": settings.SMTP_USE_TLS,
         "use_ssl": settings.SMTP_USE_SSL,
         "verify_cert": settings.SMTP_VERIFY_CERT,
+        "ca_bundle": settings.SMTP_CA_BUNDLE,
         "timeout": settings.SMTP_TIMEOUT_SECONDS,
     }
 
@@ -410,6 +411,29 @@ def describe_smtp_error(exc: BaseException, smtp_cfg: Dict[str, Any]) -> str:
     return f"Unexpected error sending mail via {where}: {type(exc).__name__}: {exc}"
 
 
+def _sms_webhook_verify():
+    """Certificate checking for the SMS webhook: on by default, an internal CA's PEM file if one is configured."""
+    if not settings.SMS_WEBHOOK_VERIFY_CERT:
+        return False
+    if settings.SMS_WEBHOOK_CA_BUNDLE:
+        return ssl.create_default_context(cafile=settings.SMS_WEBHOOK_CA_BUNDLE)
+    return True
+
+
+def tls_verification_warnings() -> List[str]:
+    """What to say at startup when certificate checking for outgoing alerts has been switched off."""
+    out = []
+    if settings.SMTP_ENABLED and (settings.SMTP_USE_TLS or settings.SMTP_USE_SSL) and not settings.SMTP_VERIFY_CERT:
+        out.append("SMTP_VERIFY_CERT=false: the mail server's certificate is not checked, so alert mail and the "
+                   "mail login can be intercepted. Prefer SMTP_CA_BUNDLE for an internal certificate authority.")
+    if settings.SMS_ENABLED and settings.SMS_PROVIDER == "webhook" and settings.SMS_WEBHOOK_URL and not settings.SMS_WEBHOOK_VERIFY_CERT:
+        out.append("SMS_WEBHOOK_VERIFY_CERT=false: the SMS webhook's certificate is not checked, so its token and "
+                   "messages can be intercepted. Prefer SMS_WEBHOOK_CA_BUNDLE for an internal certificate authority.")
+    if settings.SMTP_ALLOW_PLAINTEXT_AUTH:
+        out.append("SMTP_ALLOW_PLAINTEXT_AUTH=true: a mail login may be sent over an unencrypted connection.")
+    return out
+
+
 def _smtp_text(value: Any) -> str:
     return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
 
@@ -424,10 +448,18 @@ def _send_smtp_sync(msg: EmailMessage, smtp_cfg: Dict[str, Any]) -> None:
     use_tls = bool(smtp_cfg.get("use_tls"))
     verify_cert = bool(smtp_cfg.get("verify_cert"))
 
-    tls_ctx = ssl.create_default_context()
+    tls_ctx = ssl.create_default_context(cafile=smtp_cfg.get("ca_bundle") or None)
     if not verify_cert:
         tls_ctx.check_hostname = False
         tls_ctx.verify_mode = ssl.CERT_NONE
+
+    if username and not (use_ssl or use_tls) and not settings.SMTP_ALLOW_PLAINTEXT_AUTH:
+        # Without TLS the login would cross the network readable by anything on the path.
+        raise smtplib.SMTPException(
+            "A mail login is configured but the connection is not encrypted. Turn on STARTTLS (port 587) or SSL "
+            "(port 465) for the mail server, or clear the username if the relay needs no login. "
+            "(SMTP_ALLOW_PLAINTEXT_AUTH=true permits an unencrypted login.)"
+        )
 
     if use_ssl:
         with smtplib.SMTP_SSL(host=host, port=port, timeout=timeout, context=tls_ctx) as server:
@@ -475,7 +507,7 @@ async def _send_sms_async(
         headers = {"Content-Type": "application/json"}
         if sms_cfg.get("webhook_token"):
             headers["Authorization"] = f"Bearer {sms_cfg['webhook_token']}"
-        async with httpx.AsyncClient(timeout=timeout, verify=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, verify=_sms_webhook_verify()) as client:
             for num in recipients:
                 payload = {
                     "to": num,

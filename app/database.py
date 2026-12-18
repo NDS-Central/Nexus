@@ -170,7 +170,9 @@ def _seed_defaults() -> None:
                 full_name="Platform Administrator",
                 password_hash=hash_password(admin_pw),
                 role="admin",
-                is_active=True
+                is_active=True,
+                # A generated password sits in a file on disk, so it is replaced at first sign-in.
+                must_change_password=generated,
             ))
             if generated:
                 _announce_generated_admin_password(admin_pw)
@@ -336,10 +338,16 @@ def init_db() -> None:
             ("auth_provider", "VARCHAR(30) DEFAULT 'local'"),
             ("allowed_customer_ids", "TEXT"),
             ("directory_provisioned", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("token_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("must_change_password", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("password_changed_at", "TIMESTAMP"),
         ]
 
         apikey_columns = [
             ("allowed_customer_ids", "TEXT"),
+            ("created_by", "VARCHAR(120)"),
+            ("revoked_at", "TIMESTAMP"),
+            ("revoked_by", "VARCHAR(120)"),
         ]
 
         customer_columns = [

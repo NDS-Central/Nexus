@@ -63,6 +63,22 @@ def usable_credential_ids(db: Session, principal: Principal) -> Optional[set]:
     return ids
 
 
+def _scoped_credential(db: Session, principal: Principal, *, cred_id: Optional[int] = None,
+                       name: Optional[str] = None) -> Credential:
+    """
+    The credential named by id or name, if this principal may touch it. Someone limited to particular Client
+    Folders can only reach the credentials those folders' jobs use; any other credential is reported as not
+    found, exactly like one that does not exist, so its existence is not revealed either.
+    """
+    q = db.query(Credential)
+    cred = q.filter(Credential.id == cred_id).first() if cred_id is not None else q.filter(Credential.name == name).first()
+    usable = usable_credential_ids(db, principal)
+    if not cred or (usable is not None and cred.id not in usable):
+        label = f"Credential '{name}'" if name is not None else "Credential"
+        raise HTTPException(status_code=404, detail=f"{label} not found.")
+    return cred
+
+
 @router.get("", response_model=List[CredentialResponse])
 def list_credentials(
     credential_type: Optional[str] = None,
@@ -86,6 +102,12 @@ def create_credential(
     principal: Principal = Depends(require_permission("manage_credentials")),
     db: Session = Depends(get_db),
 ):
+    if principal.is_customer_scoped:
+        # The vault is shared by every client; a new entry belongs to no Client Folder yet.
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: users limited to specific Client Folders cannot add credentials to the shared vault.",
+        )
     if db.query(Credential).filter(Credential.name == cred_in.name).first():
         raise HTTPException(status_code=400, detail=f"Credential '{cred_in.name}' already exists.")
 
@@ -125,9 +147,7 @@ def update_credential(
     principal: Principal = Depends(require_permission("manage_credentials")),
     db: Session = Depends(get_db),
 ):
-    cred = db.query(Credential).filter(Credential.id == cred_id).first()
-    if not cred:
-        raise HTTPException(status_code=404, detail="Credential not found.")
+    cred = _scoped_credential(db, principal, cred_id=cred_id)
 
     updates = cred_in.model_dump(exclude_unset=True)
     if "secret" in updates:
@@ -178,9 +198,7 @@ def rotate_credential_password_by_id(
     db: Session = Depends(get_db),
 ):
     """External automated password rotation endpoint by Credential ID."""
-    cred = db.query(Credential).filter(Credential.id == cred_id).first()
-    if not cred:
-        raise HTTPException(status_code=404, detail="Credential not found.")
+    cred = _scoped_credential(db, principal, cred_id=cred_id)
 
     cred.encrypted_secret = vault_crypto.encrypt_secret(rot_in.new_password)
     cred.password_updated_at = utcnow()
@@ -208,9 +226,7 @@ def rotate_credential_password_by_name(
     External automated password rotation endpoint by Credential Name (ideal for Active Directory / CyberArk
     webhooks updating domain account passwords stored internally without modifying job IDs).
     """
-    cred = db.query(Credential).filter(Credential.name == cred_name).first()
-    if not cred:
-        raise HTTPException(status_code=404, detail=f"Credential '{cred_name}' not found.")
+    cred = _scoped_credential(db, principal, name=cred_name)
 
     cred.encrypted_secret = vault_crypto.encrypt_secret(rot_in.new_password)
     cred.password_updated_at = utcnow()
@@ -234,9 +250,7 @@ def reveal_credential_secret(
     db: Session = Depends(get_db),
 ):
     """RBAC-protected endpoint allowing authorized Administrators to retrieve/decrypt a stored secret (audited)."""
-    cred = db.query(Credential).filter(Credential.id == cred_id).first()
-    if not cred:
-        raise HTTPException(status_code=404, detail="Credential not found.")
+    cred = _scoped_credential(db, principal, cred_id=cred_id)
 
     dec_secret = vault_crypto.decrypt_secret(cred.encrypted_secret)
     dec_extra = vault_crypto.decrypt_json(cred.encrypted_extra)
@@ -259,9 +273,7 @@ def reveal_credential_by_name(
     db: Session = Depends(get_db),
 ):
     """Controlled API to pull out decrypted credentials by name for authorized automation/administrators."""
-    cred = db.query(Credential).filter(Credential.name == cred_name).first()
-    if not cred:
-        raise HTTPException(status_code=404, detail=f"Credential '{cred_name}' not found.")
+    cred = _scoped_credential(db, principal, name=cred_name)
 
     dec_secret = vault_crypto.decrypt_secret(cred.encrypted_secret)
     dec_extra = vault_crypto.decrypt_json(cred.encrypted_extra)
@@ -283,9 +295,7 @@ def delete_credential(
     principal: Principal = Depends(require_permission("manage_credentials")),
     db: Session = Depends(get_db),
 ):
-    cred = db.query(Credential).filter(Credential.id == cred_id).first()
-    if not cred:
-        raise HTTPException(status_code=404, detail="Credential not found.")
+    cred = _scoped_credential(db, principal, cred_id=cred_id)
     from app.models import Job, Customer
     used_by = [f"job '{j.name}'" for j in db.query(Job).all()
                if j.run_as_credential_id == cred.id or cred.id in j.get_credential_ids_list()]

@@ -133,7 +133,7 @@ def run_all_enterprise_tests():
         import secrets as _sec
         test_pw = _sec.token_urlsafe(16)
         for uname, urole in ((f"t_viewer_{ts}", "viewer"), (f"t_operator_{ts}", "operator")):
-            ru = client.post(f"{BASE_URL}/api/auth/users", json={"username": uname, "password": test_pw, "role": urole})
+            ru = client.post(f"{BASE_URL}/api/auth/users", json={"username": uname, "password": test_pw, "role": urole, "must_change_password": False})
             assert ru.status_code == 201, ru.text
             created_user_ids.append(ru.json()["id"])
 
