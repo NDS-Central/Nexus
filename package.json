@@ -1,0 +1,11 @@
+{
+  "name": "nexus-orchestrator-ui",
+  "private": true,
+  "description": "Build tooling for the UI stylesheet only. The application itself is Python; Node is needed only to rebuild app/static/tailwind.css after changing classes in app/static/index.html or app.js.",
+  "scripts": {
+    "build:css": "node tailwind/build.js"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.17"
+  }
+}
