@@ -214,7 +214,7 @@ gcloud projects add-iam-policy-binding $PROJECT_ID --member="serviceAccount:${RU
 # 4. Build
 gcloud artifacts repositories create scheduler-repo --repository-format=docker --location=$REGION
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/scheduler-repo/jobscheduler:latest"
-gcloud builds submit --tag $IMAGE -f gcp/Dockerfile .
+gcloud builds submit --config gcp/cloudbuild.build.yaml --substitutions "_IMAGE=${IMAGE}" .
 
 # 5. Deploy: one always-on instance, sign-in required, secrets from Secret Manager
 gcloud run deploy jobscheduler-app \

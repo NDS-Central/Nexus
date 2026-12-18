@@ -67,7 +67,7 @@ echo "Cloud SQL Connection: ${INSTANCE_CONNECTION_NAME}"
 # 3. Build container image using Cloud Build
 echo "Building container image with Google Cloud Build..."
 cd "$(dirname "$0")/.."
-gcloud builds submit --tag "${IMAGE_NAME}" -f gcp/Dockerfile .
+gcloud builds submit --config gcp/cloudbuild.build.yaml --substitutions "_IMAGE=${IMAGE_NAME}" --project="${PROJECT_ID}" .
 
 # 4. Deploy to Google Cloud Run
 echo "Deploying to Cloud Run..."

@@ -1,0 +1,17 @@
+# Build-only Cloud Build config: builds the image from gcp/Dockerfile and pushes it.
+# Used by gcp/deploy-cloud-run.sh / .ps1 and the manual steps, because
+# "gcloud builds submit --tag" only works with a Dockerfile in the source root
+# and has no option to point at gcp/Dockerfile.
+#
+#   gcloud builds submit --config gcp/cloudbuild.build.yaml --substitutions _IMAGE=IMAGE_URL .
+#
+# (gcp/cloudbuild.yaml is the separate build-and-deploy pipeline for triggers.)
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['build', '-t', '$_IMAGE', '-f', 'gcp/Dockerfile', '.']
+
+substitutions:
+  _IMAGE: '' # full image URL including the tag
+
+images:
+  - '$_IMAGE'
