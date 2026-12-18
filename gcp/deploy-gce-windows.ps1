@@ -134,6 +134,8 @@ Copy-Item -Path (Join-Path $ProjectRoot "app") -Destination $TempStaging -Recurs
 Copy-Item -Path (Join-Path $ProjectRoot "scripts") -Destination $TempStaging -Recurse
 Copy-Item -Path (Join-Path $ProjectRoot "requirements.txt") -Destination $TempStaging
 Copy-Item -Path (Join-Path $ProjectRoot "run.py") -Destination $TempStaging
+# Needed on the VM to switch HTTPS on; without it the console answers on the VM only.
+Copy-Item -Path (Join-Path $ProjectRoot "enable_https_windows.ps1") -Destination $TempStaging
 Copy-Item -Path (Join-Path $ProjectRoot "README.md") -Destination $TempStaging
 
 Compress-Archive -Path "$TempStaging\*" -DestinationPath $ZipPath -Force

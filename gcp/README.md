@@ -124,7 +124,7 @@ These are the same steps the script performs. The four sensitive values go into 
        --no-allow-unauthenticated --iap \
        --service-account "$RUN_SA" \
        --add-cloudsql-instances "$INSTANCE_CONN" \
-       --set-env-vars "APP_ENV=production,AUTH_REQUIRED=true" \
+       --set-env-vars "APP_ENV=production,AUTH_REQUIRED=true,TLS_TERMINATED_BY_PROXY=true" \
        --set-secrets "DATABASE_URL=scheduler-database-url:latest,ENCRYPTION_MASTER_KEY=scheduler-master-key:latest,AUTH_SECRET_KEY=scheduler-auth-key:latest,DEFAULT_ADMIN_PASSWORD=scheduler-admin-password:latest" \
        --min-instances 1 --max-instances 1 --no-cpu-throttling \
        --memory 1Gi \

@@ -137,6 +137,25 @@ The last three split what **operator** combines, so writing, approving and runni
 
 **Is sign-in on?** Yes by default on a production install: the Windows installer and the cloud deploy scripts set `AUTH_REQUIRED=true`, and it is also the default whenever `APP_ENV=production`. If `.env` says `AUTH_REQUIRED=false`, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.
 
+## [security] Why can I only open the console on the server itself (localhost), and how do I turn on HTTPS?
+
+The console carries passwords, session tokens and revealed vault secrets, so it is offered to other machines **only over HTTPS**. If the server has no certificate and no HTTPS proxy is declared, it listens on `127.0.0.1` only: it still runs every scheduled job and you can open it on the server itself at `http://localhost:8080`, where a red **Connection security** banner explains this. The same message is written to `logs/nexus_server.log` at startup.
+
+
+**To let other machines connect, do one of these, then restart the service:**
+
+1. **Turn on HTTPS in the app (simplest on Windows):** run `.\enable_https_windows.ps1` as Administrator. It uses a trusted certificate from the server's certificate store if one can be exported, otherwise it creates a self-signed one valid for about 13 months (run the script again to renew), and sets `SSL_CERTFILE` / `SSL_KEYFILE` in `.env`. Restart the service afterwards (`.\\restart_nexus.ps1`). Users then browse to `https://SERVER:8080`.
+
+2. **Put an HTTPS proxy in front** (IIS with ARR, a load balancer, Cloud Run): keep the app on `HOST=127.0.0.1` where the proxy is on the same server, and set `TLS_TERMINATED_BY_PROXY=true` so the app knows browsers arrive over HTTPS.
+
+3. **Accept plain HTTP (not for production):** set `ALLOW_INSECURE_HTTP=true`. The banner stays as a warning.
+
+
+**Remote worker agents** follow the same rule: an agent target with no scheme is contacted over `https://` and its certificate is verified (set `AGENT_CA_BUNDLE` to your internal CA's PEM file if needed). An `http://` target fails with a clear error unless `AGENT_ALLOW_INSECURE_HTTP=true`. Requests to agents are signed, so the agent secret itself is never sent, and you can give each agent its own secret with `AGENT_SECRETS=host1=secretA;host2=secretB` on the primary (each agent keeps its own value in `AGENT_SHARED_SECRET`). Upgrade agents before the primary: a new agent still accepts an older primary, but an older agent does not understand signed requests. Every execution and every rejected request is written to the agent's own audit log.
+
+
+**PostgreSQL:** add `?sslmode=require` (or `verify-full` with a CA file) to `DATABASE_URL` when the database is on another server.
+
 ## [security] How do I see who changed a job, and require a second person to approve changes?
 
 **Version history (always on).** Every create, edit, restore and delete of a job is kept as a numbered version with the complete definition, who made the change, when, and a SHA-256 fingerprint of the script. On the **Jobs** tab click the **history** button (clock icon) on a job to list its versions, view exactly what changed (scripts are shown line by line) and **Restore** an earlier version. A restore is itself a new version; nothing is ever removed, and the history of a deleted job is kept. Every run records the version it used. Via API: `GET /api/job-changes/jobs/{id}/versions`.

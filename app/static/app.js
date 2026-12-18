@@ -208,6 +208,11 @@ async function checkStatus() {
         document.getElementById('stat-platform').textContent = data.platform;
         document.getElementById('jobs-count-tab').textContent = data.total_jobs_count;
         latestSystemStatus = data;
+        const transportBox = document.getElementById('transport-notice');
+        if (transportBox) {
+            document.getElementById('transport-notice-text').textContent = data.transport_notice || '';
+            transportBox.classList.toggle('hidden', !data.transport_notice);
+        }
         syncVersionBadges(data);
         const retSummary = document.getElementById('runs-retention-summary');
         if (retSummary) {
@@ -4107,6 +4112,18 @@ const FAQ_ITEMS = [
         The last three split what <b>operator</b> combines, so writing, approving and running a job can be given to different people (see &ldquo;How do I see who changed a job, and require a second person to approve changes?&rdquo;).<br/>
         <b>Domain users:</b> choose provider <code>active_directory</code> with no password; they sign in as <code>DOMAIN\\user</code>. You can also map AD groups to roles under SSO mappings. <b>Automation:</b> create an API key on the same screen and send it as an <code>X-API-Key</code> header. <br/><br/>
         <b>Is sign-in on?</b> Yes by default on a production install: the Windows installer and the cloud deploy scripts set <code>AUTH_REQUIRED=true</code>, and it is also the default whenever <code>APP_ENV=production</code>. If <code>.env</code> says <code>AUTH_REQUIRED=false</code>, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.`
+    },
+    {
+        id: 'faq-https-required',
+        category: 'security',
+        question: 'Why can I only open the console on the server itself (localhost), and how do I turn on HTTPS?',
+        answer: `The console carries passwords, session tokens and revealed vault secrets, so it is offered to other machines <b>only over HTTPS</b>. If the server has no certificate and no HTTPS proxy is declared, it listens on <code>127.0.0.1</code> only: it still runs every scheduled job and you can open it on the server itself at <code>http://localhost:8080</code>, where a red <b>Connection security</b> banner explains this. The same message is written to <code>logs/nexus_server.log</code> at startup.<br/><br/>
+        <b>To let other machines connect, do one of these, then restart the service:</b><br/>
+        1. <b>Turn on HTTPS in the app (simplest on Windows):</b> run <code>.\enable_https_windows.ps1</code> as Administrator. It uses a trusted certificate from the server's certificate store if one can be exported, otherwise it creates a self-signed one valid for about 13 months (run the script again to renew), and sets <code>SSL_CERTFILE</code> / <code>SSL_KEYFILE</code> in <code>.env</code>. Restart the service afterwards (<code>.\\restart_nexus.ps1</code>). Users then browse to <code>https://SERVER:8080</code>.<br/>
+        2. <b>Put an HTTPS proxy in front</b> (IIS with ARR, a load balancer, Cloud Run): keep the app on <code>HOST=127.0.0.1</code> where the proxy is on the same server, and set <code>TLS_TERMINATED_BY_PROXY=true</code> so the app knows browsers arrive over HTTPS.<br/>
+        3. <b>Accept plain HTTP (not for production):</b> set <code>ALLOW_INSECURE_HTTP=true</code>. The banner stays as a warning.<br/><br/>
+        <b>Remote worker agents</b> follow the same rule: an agent target with no scheme is contacted over <code>https://</code> and its certificate is verified (set <code>AGENT_CA_BUNDLE</code> to your internal CA's PEM file if needed). An <code>http://</code> target fails with a clear error unless <code>AGENT_ALLOW_INSECURE_HTTP=true</code>. Requests to agents are signed, so the agent secret itself is never sent, and you can give each agent its own secret with <code>AGENT_SECRETS=host1=secretA;host2=secretB</code> on the primary (each agent keeps its own value in <code>AGENT_SHARED_SECRET</code>). Upgrade agents before the primary: a new agent still accepts an older primary, but an older agent does not understand signed requests. Every execution and every rejected request is written to the agent's own audit log.<br/><br/>
+        <b>PostgreSQL:</b> add <code>?sslmode=require</code> (or <code>verify-full</code> with a CA file) to <code>DATABASE_URL</code> when the database is on another server.`
     },
     {
         id: 'faq-job-versions-approval',

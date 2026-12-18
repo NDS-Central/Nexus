@@ -15,6 +15,7 @@ from pathlib import Path
 import signal
 from typing import Any, Dict, List, Optional
 import httpx
+import json
 import logging
 
 from app.config import settings
@@ -551,11 +552,10 @@ async def _execute_via_remote_agent(
     timeout_seconds: int,
     result: ExecutionResult,
 ) -> ExecutionResult:
-    url_base = target_server.strip().rstrip("/")
-    if not url_base.startswith("http://") and not url_base.startswith("https://"):
-        url_base = f"http://{url_base}"
-        if ":" not in url_base.split("//", 1)[1]:
-            url_base = f"{url_base}:8080"
+    from app import transport
+
+    # https only (certificate verified) unless explicitly allowed: the request carries decrypted credentials.
+    url_base, agent_host = transport.normalize_agent_url(target_server)
 
     endpoint = f"{url_base}/api/agent/execute"
     payload = {
@@ -567,14 +567,18 @@ async def _execute_via_remote_agent(
         "env_vars": env_vars,
         "timeout_seconds": timeout_seconds,
     }
-    if not settings.AGENT_SHARED_SECRET:
+    agent_secret = transport.agent_secret_for(agent_host)
+    if not agent_secret:
         raise RuntimeError(
-            "Remote Nexus Worker Agent execution requires AGENT_SHARED_SECRET (>=16 chars, not a placeholder) in .env."
+            "Remote Nexus Worker Agent execution requires a secret for this agent: an entry in AGENT_SECRETS, or "
+            "AGENT_SHARED_SECRET (>=16 chars, not a placeholder) in .env."
         )
-    headers = {"X-Agent-Secret": settings.AGENT_SHARED_SECRET}
+    # The secret is never sent: the request is signed with it (timestamp + one-time value + body).
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", **transport.sign_agent_request(agent_secret, body)}
 
-    async with httpx.AsyncClient(timeout=float(timeout_seconds + 15)) as client:
-        resp = await client.post(endpoint, json=payload, headers=headers)
+    async with httpx.AsyncClient(timeout=float(timeout_seconds + 15), verify=transport.agent_tls_verify()) as client:
+        resp = await client.post(endpoint, content=body, headers=headers)
         if resp.status_code != 200:
             raise RuntimeError(f"Remote agent {url_base} returned HTTP {resp.status_code}: {resp.text}")
         data = resp.json()

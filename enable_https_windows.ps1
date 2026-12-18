@@ -4,7 +4,7 @@
 .DESCRIPTION
     Exports an existing trusted Windows Server certificate (if exportable in Cert:\LocalMachine\My)
     or generates a SAN TLS certificate covering the server's hostname, FQDN, and IP addresses,
-    configures SSL_CERTFILE and SSL_KEYFILE, and restarts NexusOrchestrator over HTTPS.
+    and configures SSL_CERTFILE and SSL_KEYFILE. Restart NexusOrchestrator afterwards to serve HTTPS.
 #>
 $ErrorActionPreference = "Stop"
 $ProjectDir = $PSScriptRoot
@@ -68,7 +68,7 @@ with open(r'$CertDir\server.key', 'wb') as kf:
     }
 }
 
-# 2. Fallback: Generate a 10-year SAN X.509 TLS certificate covering Hostname, FQDN, localhost & IPs
+# 2. Fallback: Generate a 13-month SAN X.509 TLS certificate (run this script again to renew) covering Hostname, FQDN, localhost & IPs
 if (-not $ExportedExisting) {
     $PyGen = @"
 import datetime, ipaddress, socket
@@ -99,13 +99,13 @@ cert = (
     .public_key(key.public_key())
     .serial_number(x509.random_serial_number())
     .not_valid_before(now - datetime.timedelta(minutes=5))
-    .not_valid_after(now + datetime.timedelta(days=3650))
+    .not_valid_after(now + datetime.timedelta(days=397))
     .add_extension(x509.SubjectAlternativeName(sans), critical=False)
     .sign(key, hashes.SHA256())
 )
 open(r'$CertDir\server.crt', 'wb').write(cert.public_bytes(serialization.Encoding.PEM))
 open(r'$CertDir\server.key', 'wb').write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
-print('Generated SAN certificate for:', fqdn or host)
+print('Generated self-signed SAN certificate for:', fqdn or host, '- valid for 397 days; run this script again before then to renew')
 "@
     & $VenvPython -c $PyGen
     if ($LASTEXITCODE -ne 0) { throw "TLS certificate generation failed." }
@@ -127,3 +127,5 @@ if ($EnvText -notmatch "SSL_CERTFILE=") {
 }
 
 Write-Host "HTTPS certificate ready in $CertDir!" -ForegroundColor Green
+Write-Host "Restart NexusOrchestrator to start serving HTTPS:  .\restart_nexus.ps1  (or restart its Windows service / scheduled task)." -ForegroundColor Yellow
+Write-Host "Users then browse to https://${Fqdn}:<port> instead of http://." -ForegroundColor Yellow

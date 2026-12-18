@@ -39,7 +39,7 @@ steps:
       - '--service-account'
       - '$_RUN_SERVICE_ACCOUNT'
       - '--set-env-vars'
-      - 'APP_ENV=production,AUTH_REQUIRED=true'
+      - 'APP_ENV=production,AUTH_REQUIRED=true,TLS_TERMINATED_BY_PROXY=true'
       # These four secrets are created by gcp/deploy-cloud-run.sh / .ps1 (run one of them once first).
       # Without a fixed master key every restart makes stored credentials unreadable; without DATABASE_URL
       # the service falls back to a SQLite file that is lost on restart.

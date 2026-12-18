@@ -235,7 +235,7 @@ gcloud run deploy jobscheduler-app \
   --no-allow-unauthenticated --iap \
   --service-account "$RUN_SA" \
   --add-cloudsql-instances $INSTANCE_CONN \
-  --set-env-vars "APP_ENV=production,AUTH_REQUIRED=true,PORT=8080" \
+  --set-env-vars "APP_ENV=production,AUTH_REQUIRED=true,TLS_TERMINATED_BY_PROXY=true,PORT=8080" \
   --set-secrets "DATABASE_URL=scheduler-database-url:latest,ENCRYPTION_MASTER_KEY=scheduler-master-key:latest,AUTH_SECRET_KEY=scheduler-auth-key:latest,DEFAULT_ADMIN_PASSWORD=scheduler-admin-password:latest" \
   --min-instances 1 --max-instances 1 --no-cpu-throttling \
   --cpu 2 --memory 4Gi
@@ -285,7 +285,7 @@ gcloud compute instances get-serial-port-output jobscheduler-win-server --zone=u
 
 After it is up:
 - **Back up the vault master key.** It is created on the VM in `C:\JobScheduler` (`.master.key`, or `ENCRYPTION_MASTER_KEY` in `.env`). Without it, stored credentials cannot be read after a rebuild.
-- **The VM serves plain HTTP on port 8080.** Keep the source ranges narrow, and add HTTPS before wider use: `enable_https_windows.ps1` on the VM, an IIS reverse proxy, or a Google HTTPS load balancer in front.
+- **The console is not reachable from other machines until HTTPS is on.** Without a certificate the service listens on `127.0.0.1` only (jobs still run). Over RDP, run `C:\JobScheduler\enable_https_windows.ps1`, restart the `CloudJobScheduler` scheduled task, and browse to `https://<VM address>:8080`; or put a Google HTTPS load balancer or IAP in front and set `TLS_TERMINATED_BY_PROXY=true` in `C:\JobScheduler\.env`. Keep the firewall source ranges narrow either way.
 - Run exactly one VM against the database (section 1.1).
 
 ---
@@ -408,6 +408,7 @@ Create `ecs-task-def.json`. Plain settings go in `environment`; the four sensiti
       "environment": [
         {"name": "APP_NAME", "value": "Cloud Job Scheduler"},
         {"name": "APP_ENV", "value": "production"},
+        {"name": "TLS_TERMINATED_BY_PROXY", "value": "true"},
         {"name": "AUTH_REQUIRED", "value": "true"},
         {"name": "PORT", "value": "8080"}
       ],

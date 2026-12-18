@@ -1044,6 +1044,8 @@ class RemoteAgentExecuteRequest(BaseModel):
 
 class SystemStatusResponse(BaseModel):
     app_name: str
+    # Set when the server started without HTTPS to the network (see app/transport.py); shown as a banner.
+    transport_notice: Optional[str] = None
     app_version: str = "2.1.0"
     release_date: str = "2026-12-03"
     version_history: List[Dict[str, Any]] = []

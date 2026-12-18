@@ -96,6 +96,12 @@ class Settings:
     DEBUG: bool = os.getenv("DEBUG", "false").lower() in ("true", "1", "yes")
     SSL_CERTFILE: str = os.getenv("SSL_CERTFILE", "").strip()
     SSL_KEYFILE: str = os.getenv("SSL_KEYFILE", "").strip()
+    # Transport security (see app/transport.py). Without a certificate the server listens on 127.0.0.1 only,
+    # unless one of these says otherwise:
+    #   TLS_TERMINATED_BY_PROXY  an HTTPS proxy / load balancer in front is the only thing that can reach the port
+    #   ALLOW_INSECURE_HTTP      serve plain HTTP to the network anyway (not for production)
+    TLS_TERMINATED_BY_PROXY: bool = os.getenv("TLS_TERMINATED_BY_PROXY", "false").lower() in ("true", "1", "yes")
+    ALLOW_INSECURE_HTTP: bool = os.getenv("ALLOW_INSECURE_HTTP", "false").lower() in ("true", "1", "yes")
 
     # Database
     # Recommended for production: postgresql://user:password@host:5432/dbname
@@ -130,6 +136,13 @@ class Settings:
     # also use this secret.
     AGENT_MODE_ENABLED: bool = os.getenv("AGENT_MODE_ENABLED", "false").lower() in ("true", "1", "yes")
     AGENT_SHARED_SECRET: str = _resolve_agent_secret()
+    # Per-agent secrets on the primary: "host1=secretA;host2=secretB". An agent not listed uses AGENT_SHARED_SECRET.
+    # Each agent's own AGENT_SHARED_SECRET must equal the value listed for it here.
+    AGENT_SECRETS: str = os.getenv("AGENT_SECRETS", "").strip()
+    # Agent targets must be https:// with a certificate this server trusts. For an internal CA, point
+    # AGENT_CA_BUNDLE at its PEM file. AGENT_ALLOW_INSECURE_HTTP=true permits http:// targets (labs only).
+    AGENT_CA_BUNDLE: str = os.getenv("AGENT_CA_BUNDLE", "").strip()
+    AGENT_ALLOW_INSECURE_HTTP: bool = os.getenv("AGENT_ALLOW_INSECURE_HTTP", "false").lower() in ("true", "1", "yes")
     # Cross-origin browser access. The bundled UI is served same-origin and needs none of this.
     # Comma-separated exact origins (e.g. https://portal.corp.local:8443) allowed to call the API from
     # another site / reverse-proxy hostname. Empty (default) = no cross-origin access.
