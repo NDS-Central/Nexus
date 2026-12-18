@@ -515,6 +515,15 @@
         <!-- ================================================================= -->
         <section id="view-security" class="space-y-6 hidden">
             <h2 class="sr-only">Security and audit</h2>
+            <!-- Job isolation: how well jobs are kept away from the server's own account and files (administrators) -->
+            <div id="isolation-card" class="hidden bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-3">
+                <div class="flex items-center justify-between flex-wrap gap-3">
+                    <h3 class="text-sm font-bold text-white flex items-center"><i aria-hidden="true" class="fa-solid fa-shield-halved mr-2 text-cyan-300"></i>Job isolation <span id="isolation-overall" class="ml-2 px-2 py-0.5 rounded text-[10px] font-semibold"></span></h3>
+                    <button type="button" onclick="loadIsolationReport()" class="px-3 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs">Check again</button>
+                </div>
+                <p class="text-xs text-slate-400">A job is code written by whoever can edit jobs. These checks show whether a job on this server could read the vault master key, the sign-in signing key, <code>.env</code> or the database. <span id="isolation-account"></span></p>
+                <div id="isolation-items" class="space-y-2 text-xs"></div>
+            </div>
             <!-- License -->
             <div id="license-card" class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-3">
                 <div class="flex items-center justify-between flex-wrap gap-3">

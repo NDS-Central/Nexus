@@ -724,6 +724,14 @@ def verify_audit_logs(
     return result
 
 
+@router.get("/isolation-report")
+def get_isolation_report(principal: Principal = Depends(require_permission("manage_users"))):
+    """How well jobs are kept away from the server's own account and files on this host, with what to fix.
+    (A plain `def`: the folder-permission checks run commands, so this stays off the event loop.)"""
+    from app.isolation import isolation_report
+    return isolation_report()
+
+
 @agent_router.post("/execute")
 async def execute_remote_agent_task(
     req: RemoteAgentExecuteRequest,

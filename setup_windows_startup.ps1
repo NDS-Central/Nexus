@@ -41,6 +41,10 @@ $Settings = New-ScheduledTaskSettingsSet `
     -RestartInterval (New-TimeSpan -Minutes 1) `
     -StartWhenAvailable
 
+if ($ServiceAccount -eq "SYSTEM") {
+    Write-Warning "The scheduler will run as SYSTEM. Any job that runs under the service account then has full control of this server. Prefer a dedicated account: -ServiceAccount 'DOMAIN\svc_nexus_orch' -ServicePassword '...' (see 'Job isolation' in WINDOWS_SERVER_INSTALLATION_GUIDE.md)."
+}
+
 if ($InstallMode -eq "AtStartup") {
     $Trigger = New-ScheduledTaskTrigger -AtStartup
     if ($ServiceAccount -eq "SYSTEM") {

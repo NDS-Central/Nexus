@@ -21,6 +21,7 @@ from app.models import (
 from app.executor import run_script, RunAsAccount, cancel_live_run, get_live_run_snapshot
 from app.audit import job_definition_sha256, prune_run_ledger
 from app.leader import SchedulerLease
+from app import isolation
 from app.security import log_audit_event, vault_crypto
 from app.license_service import automatic_runs_blocked
 
@@ -1559,6 +1560,16 @@ class JobSchedulerEngine:
                 for pk, pv in resolved_prompts.items():
                     env_vars[f"PARAM_{pk}"] = pv
 
+                # A local job that names no Run-As account uses the server-wide low-privilege job account, if one
+                # is configured, instead of the scheduler's own account. (Remote modes use Run-As as the remote
+                # login, so the default does not apply to them.)
+                run_as_is_default = False
+                if not effective_run_as_id and (effective_exec_mode or "local").lower() == "local":
+                    default_cred = isolation.default_run_as_credential(db)
+                    if default_cred is not None:
+                        effective_run_as_id = default_cred.id
+                        run_as_is_default = True
+
                 run_as_account: Optional[RunAsAccount] = None
                 if effective_run_as_id:
                     ra_cred = db.query(Credential).filter(Credential.id == effective_run_as_id).first()
@@ -1580,8 +1591,13 @@ class JobSchedulerEngine:
                             simulate_only=bool(extra_meta.get("simulate_only", False)),
                         )
 
+                # Fail closed when jobs may not run as the scheduler's own account.
+                isolation_problem = isolation.local_isolation_error(effective_exec_mode, run_as_account)
+                if isolation_problem:
+                    raise RuntimeError(isolation_problem)
+
                 attached_ids = set(job.get_credential_ids_list())
-                if effective_run_as_id:
+                if effective_run_as_id and not run_as_is_default:
                     attached_ids.add(effective_run_as_id)
 
                 for cid in attached_ids:

@@ -2047,6 +2047,37 @@ async function loadSecurityTab() {
     renderCredentialsTable();
     await loadUsersAndKeys();
     await loadAuditLogs();
+    loadIsolationReport();
+}
+
+// Job isolation report (administrators): what on this server still lets a job reach the server's own secrets.
+async function loadIsolationReport() {
+    const card = document.getElementById('isolation-card');
+    if (!card) return;
+    let report;
+    try {
+        const res = await apiFetch('/api/auth/isolation-report');
+        if (!res.ok) { card.classList.add('hidden'); return; }   // not an administrator
+        report = await res.json();
+    } catch (e) { card.classList.add('hidden'); return; }
+    const look = {
+        critical: ['bg-rose-950/60 border-rose-700/70', 'text-rose-300', 'fa-triangle-exclamation', 'Needs attention'],
+        warning: ['bg-amber-950/50 border-amber-700/60', 'text-amber-300', 'fa-circle-exclamation', 'Could be tighter'],
+        ok: ['bg-emerald-950/40 border-emerald-800/60', 'text-emerald-300', 'fa-circle-check', 'In place'],
+    };
+    const overall = document.getElementById('isolation-overall');
+    overall.textContent = (look[report.overall] || look.ok)[3];
+    overall.className = 'ml-2 px-2 py-0.5 rounded text-[10px] font-semibold border ' + (look[report.overall] || look.ok)[0] + ' ' + (look[report.overall] || look.ok)[1];
+    document.getElementById('isolation-account').textContent = `The scheduler runs as "${report.server_account}" on ${report.platform}.`;
+    document.getElementById('isolation-items').innerHTML = (report.items || []).map(item => {
+        const style = look[item.level] || look.ok;
+        return `<div class="border rounded-lg p-2.5 ${style[0]}">
+            <div class="font-semibold ${style[1]}"><i aria-hidden="true" class="fa-solid ${style[2]} mr-1.5"></i>${escapeHtml(item.title)}</div>
+            <div class="text-slate-300 mt-1">${escapeHtml(item.detail)}</div>
+            ${item.fix ? `<div class="text-slate-400 mt-1"><b>What to do:</b> ${escapeHtml(item.fix)}</div>` : ''}
+        </div>`;
+    }).join('');
+    card.classList.remove('hidden');
 }
 
 function renderCredentialsTable() {
@@ -4112,6 +4143,18 @@ const FAQ_ITEMS = [
         The last three split what <b>operator</b> combines, so writing, approving and running a job can be given to different people (see &ldquo;How do I see who changed a job, and require a second person to approve changes?&rdquo;).<br/>
         <b>Domain users:</b> choose provider <code>active_directory</code> with no password; they sign in as <code>DOMAIN\\user</code>. You can also map AD groups to roles under SSO mappings. <b>Automation:</b> create an API key on the same screen and send it as an <code>X-API-Key</code> header. <br/><br/>
         <b>Is sign-in on?</b> Yes by default on a production install: the Windows installer and the cloud deploy scripts set <code>AUTH_REQUIRED=true</code>, and it is also the default whenever <code>APP_ENV=production</code>. If <code>.env</code> says <code>AUTH_REQUIRED=false</code>, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.`
+    },
+    {
+        id: 'faq-job-isolation',
+        category: 'security',
+        question: 'Can a job read the server\'s own passwords and keys, and how do I stop it?',
+        answer: `A job is code written by whoever may edit jobs. If it runs under the scheduler's own Windows account, or the install folder is readable by ordinary users, it can read <code>.env</code>, the vault master key, the sign-in signing key and the database. Administrators see the current state under <b>Vault &amp; Access Control &rarr; Job isolation</b> (each item says what to do), and the same findings are logged at every start.<br/><br/>
+        <b>On a Windows server, in this order:</b><br/>
+        1. <b>Service account:</b> run the scheduler under its own account, not SYSTEM (<code>.\\setup_windows_startup.ps1 -ServiceAccount "CORP\\svc_nexus_orch" -ServicePassword "..."</code>).<br/>
+        2. <b>Folder permissions:</b> as Administrator run <code>.\\scripts\\lock_down_install_folder.ps1 -ServiceAccount "CORP\\svc_nexus_orch" -JobAccount "CORP\\svc_nexus_jobs"</code>. Only Administrators, SYSTEM and the service account can then read the folder; the program files become read-only for the service; the job account gets only <code>scripts</code>, <code>temp</code> and the Python interpreter. Add <code>-WhatIf</code> to preview.<br/>
+        3. <b>Job account:</b> store a low-privilege account in the Vault and set <code>JOB_DEFAULT_RUN_AS_CREDENTIAL=&lt;its name&gt;</code>. Local jobs that name no Run-As account then run as it.<br/>
+        4. <b>Enforce:</b> <code>JOB_RUN_AS_REQUIRED=true</code> refuses any local job that would still run as the service (the run fails with the reason and the script is not started). <code>JOB_ENV_MODE=allowlist</code> passes jobs only standard system variables. <code>JOB_SCRIPT_ROOTS=D:\\Jobs;E:\\Scripts</code> limits script files to those folders.<br/><br/>
+        All four settings are off by default so that an upgrade changes nothing until you choose to. <b>Limits:</b> running a job as another account exists only on Windows; on Linux or in a container, local jobs share the server's account, so run them on a separate worker (remote agent, SSH or WinRM). A job can always use the credentials attached to it, so attach only what it needs.`
     },
     {
         id: 'faq-https-required',

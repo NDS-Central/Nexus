@@ -15,6 +15,7 @@
    - [Step 5: Open Windows Defender Firewall Port](#step-5-open-windows-defender-firewall-port)
    - [Step 6: Register as a Persistent Windows Service (Auto-Start on Boot)](#step-6-register-as-a-persistent-windows-service-auto-start-on-boot)
 4. [HTTPS (required for access from other machines)](#4-https-required-for-access-from-other-machines)
+4a. [Job isolation (keep jobs away from the server's keys)](#4a-job-isolation-keep-jobs-away-from-the-servers-keys)
 5. [Post-Installation Verification, Backups & Upgrades](#5-post-installation-verification-backups--upgrades)
 
 ---
@@ -79,8 +80,8 @@ Verify that all of the following prerequisites exist **prior to starting deploym
   - **Log on as a service** (`SeServiceLogonRight`) — required for running the Windows Service headless at boot without an interactive user login.
   - **Log on as a batch job** (`SeBatchLogonRight`) — required if using Windows Task Scheduler boot mode or Domain Run-As child jobs.
   - **Adjust memory quotas for a process** & **Replace a process level token** — recommended if jobs impersonate secondary domain accounts via Run-As credentials.
-- [ ] Grant `CORP\svc_nexus_orch` **Modify / Read & Execute** NTFS permissions on:
-  - `C:\NexusOrchestrator` (application, `.venv`, `temp`, and logs)
+- [ ] Provision a **second, low-privilege account for jobs** (e.g., `CORP\svc_nexus_jobs`): not an administrator, with **Log on as a batch job**, and rights only on the folders and systems jobs need. Jobs run as this account, not as the service (section 4a).
+- [ ] NTFS permissions on `C:\NexusOrchestrator` are set for you by `scripts\lock_down_install_folder.ps1` (section 4a). Do not grant the folder to Users. The service account additionally needs **Modify / Read & Execute** on:
   - Customer script directories (e.g., `D:\Jobs\...`)
   - Any watched corporate UNC network shares (e.g., `\\fileserver\incoming` and `\\fileserver\archive`).
 
@@ -303,6 +304,40 @@ To serve NexusOrchestrator on **`https://scheduler.yourcompany.com` (Port 443)**
    - Create an IIS Site bound to `https` (`443` or custom HTTPS port such as `8090`) with your server's FQDN SSL certificate.
    - Add an Inbound URL Rewrite Rule forwarding `(.*)` to `http://127.0.0.1:8080/{R:1}` (or `http://127.0.0.1:8091/{R:1}` if running behind custom ports).
    - **Important:** When opening a custom HTTPS port in a browser (e.g. `:8090`), always include **`https://`** and the server's full FQDN (`https://server.domain.com:8090/`)—browsers default custom ports without `https://` to plain `http://`, which IIS `HTTP.sys` resets on an SSL-bound port.
+
+---
+
+## 4a. Job isolation (keep jobs away from the server's keys)
+
+A job is code written by whoever is allowed to edit jobs. If it runs under the service's own account, or if the install folder is readable by ordinary users, a job can read `.env`, the vault master key, the sign-in signing key and the database, and so reach every stored credential regardless of the author's role. Do all four steps on a production server. **Vault & Access Control > Job isolation** in the console shows which are still open, and the same findings are logged at each start.
+
+1. **Run the service under its own account, not SYSTEM.**
+   ```powershell
+   .\setup_windows_startup.ps1 -ServiceAccount "CORP\svc_nexus_orch" -ServicePassword "<password>"
+   ```
+   (or set the account on the Windows service: `nssm set NexusOrchestrator ObjectName CORP\svc_nexus_orch <password>`). With SYSTEM, every job that runs as the service owns the whole machine.
+
+2. **Lock down the install folder.** As Administrator:
+   ```powershell
+   .\scripts\lock_down_install_folder.ps1 -ServiceAccount "CORP\svc_nexus_orch" -JobAccount "CORP\svc_nexus_jobs"
+   ```
+   The folder stops inheriting permissions from `C:\`; Administrators and SYSTEM get Full control and the service account Modify; the program (`app\`, `.venv\`, `run.py`) becomes read-only for the service account; the job account gets Read & Execute on `scripts\`, `temp\` and `.venv\` only, and nothing on the folder itself. Add `-JobWritableFolder D:\Jobs\Out` for folders jobs write to, `-WhatIf` to preview. Run it again after an upgrade that replaces files. Undo with `icacls C:\NexusOrchestrator /reset /T /C`.
+
+3. **Give jobs their own account.** Store `CORP\svc_nexus_jobs` in the Vault as a *Domain Account* credential (say `Job Runner`), then in `.env`:
+   ```ini
+   JOB_DEFAULT_RUN_AS_CREDENTIAL=Job Runner
+   ```
+   Local jobs that name no Run-As account now run as that account. A job or Client Folder can still name a different Run-As account.
+
+4. **Enforce it.** Once jobs run correctly:
+   ```ini
+   JOB_RUN_AS_REQUIRED=true
+   JOB_ENV_MODE=allowlist
+   JOB_SCRIPT_ROOTS=D:\Jobs;E:\ClientScripts
+   ```
+   `JOB_RUN_AS_REQUIRED` refuses any local job that would still run as the service (no Run-As account, a simulated one, or the service's own account); the run fails with the reason instead of starting. `JOB_ENV_MODE=allowlist` passes jobs only standard system variables (add more with `JOB_ENV_ALLOW`). `JOB_SCRIPT_ROOTS` limits script files to those folders plus `scripts\` and each Client Folder's script folder.
+
+> **Limits.** Jobs that run on the scheduler host under Linux or in a container always share the server's account; run those on a separate worker instead. The master key file is protected by machine-scope DPAPI, which any account that can read the file can unwrap, so step 2 is what protects it. A job can always use the credentials attached to it: attach only what it needs.
 
 ---
 

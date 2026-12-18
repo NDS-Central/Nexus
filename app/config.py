@@ -167,6 +167,20 @@ class Settings:
     # Scheduler & Execution Log Retention settings
     SCHEDULER_CHECK_INTERVAL_SECONDS: int = int(os.getenv("SCHEDULER_CHECK_INTERVAL_SECONDS", "5"))
     MAX_CONCURRENT_JOBS: int = int(os.getenv("MAX_CONCURRENT_JOBS", "10"))
+    # Job isolation (see app/isolation.py). A job script is operator-written code; these keep it away from the
+    # server's own account and files.
+    #   JOB_DEFAULT_RUN_AS_CREDENTIAL  name of a vault credential (a low-privilege Windows account) used for local
+    #                                  jobs that name no Run-As account
+    #   JOB_RUN_AS_REQUIRED            refuse to start a local job that would run as the server's own account
+    #   JOB_ENV_MODE                   inherit (server environment minus known secrets) or allowlist (a short list
+    #                                  of system variables, plus JOB_ENV_ALLOW)
+    #   JOB_SCRIPT_ROOTS               ';'-separated folders script files may be run from, in addition to the scripts
+    #                                  folder and each Client Folder's script folder. Empty = any path.
+    JOB_DEFAULT_RUN_AS_CREDENTIAL: str = os.getenv("JOB_DEFAULT_RUN_AS_CREDENTIAL", "").strip()
+    JOB_RUN_AS_REQUIRED: bool = os.getenv("JOB_RUN_AS_REQUIRED", "false").lower() in ("true", "1", "yes")
+    JOB_ENV_MODE: str = os.getenv("JOB_ENV_MODE", "inherit").strip().lower()
+    JOB_ENV_ALLOW: str = os.getenv("JOB_ENV_ALLOW", "").strip()
+    JOB_SCRIPT_ROOTS: str = os.getenv("JOB_SCRIPT_ROOTS", "").strip()
     # Segregation of duties: when true, creating, changing or deleting a job is saved as a change request and takes
     # effect only after a different person with the approve_jobs permission approves it. Set in the environment
     # on purpose, so it cannot be switched off from the console by the people it applies to.
