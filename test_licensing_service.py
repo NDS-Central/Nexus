@@ -107,13 +107,21 @@ class FakeTable:
             raise _CondFail()
         self.items[Item["pk"]] = dict(Item)
 
-    def update_item(self, Key, UpdateExpression, ExpressionAttributeNames=None, ExpressionAttributeValues=None):
+    def update_item(self, Key, UpdateExpression, ExpressionAttributeNames=None, ExpressionAttributeValues=None,
+                    ConditionExpression=None):
         names = ExpressionAttributeNames or {}
         vals = ExpressionAttributeValues or {}
         assert UpdateExpression.startswith("SET ")
+        item = self.items.get(Key["pk"])
+        if ConditionExpression is not None:
+            assert ConditionExpression == "attribute_not_exists(current_expiry) OR current_expiry < :e", ConditionExpression
+            if item and "current_expiry" in item and not (item["current_expiry"] < vals[":e"]):
+                raise _CondFail()
+        if item is None:  # like DynamoDB, update_item creates the item when it does not exist
+            item = self.items[Key["pk"]] = {"pk": Key["pk"]}
         for part in UpdateExpression[4:].split(","):
             lhs, rhs = [x.strip() for x in part.split("=")]
-            self.items[Key["pk"]][names.get(lhs, lhs)] = vals[rhs]
+            item[names.get(lhs, lhs)] = vals[rhs]
 
 
 def main():
@@ -262,6 +270,41 @@ def main():
     deps8["store"] = dd
     out = run(checkout_event("evt_full", licensee="BETA"), deps8)
     check("dynamo: full purchase flow works on the Dynamo store", out["result"] == "issued" and dd.get_customer("BETA")["current_expiry"] == "2027-12-07", out)
+
+    # --- purchases that need manual handling are recorded, and a failed alert makes Stripe retry
+    deps9, _ = make_deps()
+    bad = checkout_event("evt_manual", licensee="")
+    out = run(bad, deps9)
+    rec = deps9["store"].get_order("MANUAL#evt_manual")
+    check("manual: the event is recorded as needs_manual", out["result"] == "needs_manual" and rec and rec["status"] == "needs_manual" and rec.get("reason"), (out, rec))
+    deps9["alert"] = lambda subject, message: False  # the staff alert could not be delivered
+    try:
+        run(checkout_event("evt_manual2", licensee=""), deps9)
+        raised = False
+    except RuntimeError:
+        raised = True
+    check("manual: undeliverable alert raises so Stripe retries", raised and deps9["store"].get_order("MANUAL#evt_manual2") is not None)
+
+    # --- a failure while saving the customer leaves the order pending, and the retry records the expiry
+    deps10, _ = make_deps()
+    real_upsert = deps10["store"].upsert_customer
+    calls = {"n": 0}
+
+    def flaky_upsert(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("temporary store failure")
+        return real_upsert(*a, **k)
+
+    deps10["store"].upsert_customer = flaky_upsert
+    try:
+        run(checkout_event("evt_flaky", licensee="GAMMA"), deps10)
+    except RuntimeError:
+        pass
+    check("customer: order stays pending when the customer save fails", deps10["store"].get_order("evt_flaky")["status"] == "pending")
+    out = run(checkout_event("evt_flaky", licensee="GAMMA"), deps10)
+    cust = deps10["store"].get_customer("GAMMA")
+    check("customer: retry issues the key and records the expiry", out["result"] == "issued" and cust and cust["current_expiry"] == out["expiry"] and len(deps10["mailer"].sent) == 1, (out, cust))
 
     # --- packaging safety: nothing secret can be uploaded with the function
     bad = [p.name for p in (ROOT / "licensing_service").rglob("*") if p.is_file() and (p.suffix in (".key", ".pem") or p.name.startswith(".env"))]

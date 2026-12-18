@@ -20,6 +20,8 @@ certs/
 
 # Local SQLite databases
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 scheduler.db

@@ -1,7 +1,8 @@
 import json
 from typing import Dict, List, Optional, Set
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, defer
 
 from app.database import get_db
 from app.models import Job, JobRun, Customer, BatchQueue
@@ -41,6 +42,25 @@ def _assert_credentials_usable(db, principal: Principal, job_id: Optional[int], 
             wanted -= ({existing.run_as_credential_id} | set(existing.get_credential_ids_list()))
     if wanted - usable:
         raise HTTPException(status_code=403, detail="Access denied: a selected credential is not available to your Client Folders. Ask an administrator.")
+
+
+def _assert_dag_targets_in_scope(db, principal: Principal, job_id: Optional[int], on_success_json, on_failure_json) -> None:
+    """Client-scoped users may only chain to jobs in their own Client Folders (a chain starts the downstream job)."""
+    if not principal.is_customer_scoped:
+        return
+    wanted = set(_parse_id_list(on_success_json)) | set(_parse_id_list(on_failure_json))
+    if job_id is not None:  # targets already on the job (set earlier by an administrator) may stay
+        existing = db.query(Job).filter(Job.id == job_id).first()
+        if existing:
+            wanted -= set(existing.get_on_success_job_ids_list()) | set(existing.get_on_failure_job_ids_list())
+    if not wanted:
+        return
+    for target in db.query(Job).filter(Job.id.in_(wanted)).all():
+        if not principal.can_access_customer(target.customer_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: a downstream workflow job belongs to a Client Folder outside your assigned RBAC scope.",
+            )
 
 
 def _parse_id_list(raw: Optional[str]) -> List[int]:
@@ -106,12 +126,70 @@ def _validate_no_dag_cycle(
             )
 
 
-def _enrich_job_response(db: Session, job: Job, all_jobs_map: Optional[Dict[int, Job]] = None) -> JobResponse:
-    resp = JobResponse.model_validate(job)
-    if job.runs:
-        resp.latest_run = JobRunResponse.model_validate(job.runs[0])
+_RUN_OUTPUT_FIELDS = ("stdout", "stderr")
+_RUN_SUMMARY_FIELDS = tuple(f for f in JobRunResponse.model_fields if f not in _RUN_OUTPUT_FIELDS)
 
-    cust = db.query(Customer).filter(Customer.id == job.customer_id).first() if job.customer_id else None
+
+def run_summary_response(run: JobRun) -> JobRunResponse:
+    """A run without its stdout/stderr. List views never show output, and a single
+    run's output can be megabytes, so lists must not load or send it."""
+    return JobRunResponse.model_validate({f: getattr(run, f) for f in _RUN_SUMMARY_FIELDS})
+
+
+def _run_summary_query(db: Session):
+    return db.query(JobRun).options(defer(JobRun.stdout), defer(JobRun.stderr))
+
+
+def _latest_runs_by_job(db: Session, job_ids: List[int]) -> Dict[int, JobRun]:
+    """Newest run per job, in one query, without output columns."""
+    if not job_ids:
+        return {}
+    latest_ids = (
+        db.query(func.max(JobRun.id))
+        .filter(JobRun.job_id.in_(job_ids))
+        .group_by(JobRun.job_id)
+    )
+    return {r.job_id: r for r in _run_summary_query(db).filter(JobRun.id.in_(latest_ids)).all()}
+
+
+def _upstream_names_map(jobs_map: Dict[int, Job]) -> Dict[int, List[str]]:
+    """job id -> names of jobs that chain into it (one pass over all jobs)."""
+    upstream: Dict[int, List[str]] = {}
+    for other in jobs_map.values():
+        targets = set(other.get_on_success_job_ids_list()) | set(other.get_on_failure_job_ids_list())
+        for tid in targets:
+            if tid != other.id:
+                upstream.setdefault(tid, []).append(other.name)
+    return upstream
+
+
+class _ListContext:
+    """Lookups shared by every row of a job list, so the list costs a fixed
+    number of queries instead of several per job."""
+
+    def __init__(self, db: Session, jobs: List[Job]):
+        self.jobs_map: Dict[int, Job] = {j.id: j for j in db.query(Job).all()}
+        self.customers: Dict[int, Customer] = {c.id: c for c in db.query(Customer).all()}
+        self.queues: Dict[int, BatchQueue] = {q.id: q for q in db.query(BatchQueue).all()}
+        self.upstream = _upstream_names_map(self.jobs_map)
+        self.latest_runs = _latest_runs_by_job(db, [j.id for j in jobs])
+
+
+def _enrich_job_response(db: Session, job: Job, ctx: Optional[_ListContext] = None) -> JobResponse:
+    resp = JobResponse.model_validate(job)
+    if ctx is not None:
+        latest = ctx.latest_runs.get(job.id)
+    else:
+        latest = _run_summary_query(db).filter(JobRun.job_id == job.id).order_by(JobRun.id.desc()).first()
+    if latest is not None:
+        resp.latest_run = run_summary_response(latest)
+
+    if not job.customer_id:
+        cust = None
+    elif ctx is not None:
+        cust = ctx.customers.get(job.customer_id)
+    else:
+        cust = db.query(Customer).filter(Customer.id == job.customer_id).first()
     if cust:
         resp.customer_name = cust.name
         resp.customer_code = cust.code
@@ -133,18 +211,15 @@ def _enrich_job_response(db: Session, job: Job, all_jobs_map: Optional[Dict[int,
     resp.effective_log_retention_max_runs = eff_max_runs
     resp.log_retention_source = ret_source
 
-    jmap = all_jobs_map if all_jobs_map is not None else {j.id: j for j in db.query(Job).all()}
+    jmap = ctx.jobs_map if ctx is not None else {j.id: j for j in db.query(Job).all()}
     resp.on_success_job_names = [jmap[tid].name for tid in job.get_on_success_job_ids_list() if tid in jmap]
     resp.on_failure_job_names = [jmap[tid].name for tid in job.get_on_failure_job_ids_list() if tid in jmap]
-    resp.upstream_job_names = [
-        other.name
-        for other in jmap.values()
-        if other.id != job.id and (job.id in other.get_on_success_job_ids_list() or job.id in other.get_on_failure_job_ids_list())
-    ]
+    upstream = ctx.upstream if ctx is not None else _upstream_names_map(jmap)
+    resp.upstream_job_names = list(upstream.get(job.id, []))
 
     eff_q_id = job.queue_id or (cust.default_queue_id if cust else None)
     if eff_q_id:
-        q = db.query(BatchQueue).filter(BatchQueue.id == eff_q_id).first()
+        q = ctx.queues.get(eff_q_id) if ctx is not None else db.query(BatchQueue).filter(BatchQueue.id == eff_q_id).first()
         if q:
             resp.effective_queue_name = q.name
     if not resp.effective_queue_name:
@@ -176,8 +251,8 @@ def list_jobs(
         query = query.filter(Job.queue_id == queue_id)
 
     jobs = query.order_by(Job.id.asc()).all()
-    jmap = {j.id: j for j in db.query(Job).all()}
-    return [_enrich_job_response(db, job, jmap) for job in jobs]
+    ctx = _ListContext(db, jobs)
+    return [_enrich_job_response(db, job, ctx) for job in jobs]
 
 
 @router.post("", response_model=JobResponse, status_code=201)
@@ -200,6 +275,7 @@ def create_job(
     _assert_job_scope(principal, job_data.get("customer_id"))
     _assert_credentials_usable(db, principal, None, job_data.get("run_as_credential_id"), job_data.get("credential_ids"))
     _validate_no_dag_cycle(db, None, job_data.get("on_success_job_ids"), job_data.get("on_failure_job_ids"))
+    _assert_dag_targets_in_scope(db, principal, None, job_data.get("on_success_job_ids"), job_data.get("on_failure_job_ids"))
 
     job = Job(**job_data)
     db.add(job)
@@ -254,6 +330,7 @@ def update_job(
     next_succ = update_data.get("on_success_job_ids", job.on_success_job_ids)
     next_fail = update_data.get("on_failure_job_ids", job.on_failure_job_ids)
     _validate_no_dag_cycle(db, job.id, next_succ, next_fail)
+    _assert_dag_targets_in_scope(db, principal, job.id, next_succ, next_fail)
 
     if "name" in update_data and update_data["name"] != job.name:
         existing = db.query(Job).filter(Job.name == update_data["name"]).first()

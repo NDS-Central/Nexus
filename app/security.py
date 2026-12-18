@@ -966,7 +966,7 @@ def wrap_env_master_key_with_dpapi() -> str:
     """
     if not IS_WINDOWS:
         raise RuntimeError("Windows DPAPI wrapping is only supported on Windows.")
-    env_path = settings.ENV_FILE if hasattr(settings, "ENV_FILE") else (settings.PROJECT_DIR / ".env")
+    from app.config import ENV_FILE as env_path
     if not env_path.exists():
         raise FileNotFoundError(f"No .env file found at {env_path}")
 

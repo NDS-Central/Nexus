@@ -90,7 +90,19 @@ $DbName = "scheduler_db"
 
 try {
     $CloudSqlInstance = (Invoke-RestMethod -Uri "$MetadataBase/cloud-sql-instance" -Headers $Header -ErrorAction SilentlyContinue).Trim()
-    $DbPassword = (Invoke-RestMethod -Uri "$MetadataBase/db-password" -Headers $Header -ErrorAction SilentlyContinue).Trim()
+    # The password is read from Secret Manager with the VM's service account (attribute 'db-password-secret').
+    $DbPasswordSecret = ""
+    try { $DbPasswordSecret = (Invoke-RestMethod -Uri "$MetadataBase/db-password-secret" -Headers $Header -ErrorAction Stop).Trim() } catch { }
+    if ($DbPasswordSecret) {
+        $MetaRoot = "http://metadata.google.internal/computeMetadata/v1"
+        $GcpProject = (Invoke-RestMethod -Uri "$MetaRoot/project/project-id" -Headers $Header).Trim()
+        $GcpToken = (Invoke-RestMethod -Uri "$MetaRoot/instance/service-accounts/default/token" -Headers $Header).access_token
+        $SecretResp = Invoke-RestMethod -Uri "https://secretmanager.googleapis.com/v1/projects/$GcpProject/secrets/$DbPasswordSecret/versions/latest:access" -Headers @{ "Authorization" = "Bearer $GcpToken" }
+        $DbPassword = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($SecretResp.payload.data)).Trim()
+    } else {
+        # Older deployments passed the password directly as instance metadata.
+        $DbPassword = (Invoke-RestMethod -Uri "$MetadataBase/db-password" -Headers $Header -ErrorAction SilentlyContinue).Trim()
+    }
     $DbNameAttr = (Invoke-RestMethod -Uri "$MetadataBase/db-name" -Headers $Header -ErrorAction SilentlyContinue)
     if ($DbNameAttr) { $DbName = $DbNameAttr.Trim() }
 } catch {
@@ -118,6 +130,7 @@ if ($CloudSqlInstance) {
 $EnvContent = @"
 APP_NAME=Cloud Job Scheduler
 APP_ENV=production
+AUTH_REQUIRED=true
 HOST=0.0.0.0
 PORT=8080
 DATABASE_URL=$DbUrl
@@ -125,7 +138,13 @@ SCHEDULER_CHECK_INTERVAL_SECONDS=5
 MAX_CONCURRENT_JOBS=10
 DEFAULT_JOB_TIMEOUT_SECONDS=3600
 "@
-Set-Content -Path "$TargetDir\.env" -Value $EnvContent -Encoding UTF8
+# This script runs on EVERY boot. Only write .env the first time, so later hardening or settings made on the
+# server (keys, sign-in options, SMTP...) are never overwritten by a reboot.
+if (Test-Path "$TargetDir\.env") {
+    Write-Host "Existing $TargetDir\.env found - leaving it unchanged."
+} else {
+    Set-Content -Path "$TargetDir\.env" -Value $EnvContent -Encoding UTF8
+}
 
 # 7. Register Job Scheduler as an automatic Windows Task (SYSTEM level)
 Write-Host "Registering CloudJobScheduler Windows Scheduled Task..."

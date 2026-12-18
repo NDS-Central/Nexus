@@ -104,16 +104,20 @@ class SnsAlert:
             client = boto3.client("sns")
         self.client, self.topic_arn = client, topic_arn
 
-    def __call__(self, subject: str, message: str):
+    def __call__(self, subject: str, message: str) -> bool:
+        """True if the alert was published. Never raises: an alert failure must not hide the original problem."""
         try:
             self.client.publish(TopicArn=self.topic_arn, Subject=subject[:100], Message=message)
-        except Exception:  # an alert failure must never hide the original problem
+            return True
+        except Exception:
             log.exception("Could not publish staff alert: %s", subject)
+            return False
 
 
 class ListAlert:
     def __init__(self):
         self.items = []
 
-    def __call__(self, subject: str, message: str):
+    def __call__(self, subject: str, message: str) -> bool:
         self.items.append((subject, message))
+        return True

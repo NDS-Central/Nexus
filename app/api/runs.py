@@ -3,13 +3,15 @@ import json
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.database import get_db, get_db_context
 from app.executor import get_live_run_session, get_live_run_snapshot
+from app.config import settings
 from app.models import Job, JobRun
 from app.scheduler import prune_job_runs, scheduler_engine
 from app.schemas import JobRunResponse
+from app.api.jobs import run_summary_response
 from app.security import Principal, log_audit_event, require_permission
 
 router = APIRouter(prefix="/api/runs", tags=["Execution Runs"])
@@ -28,10 +30,17 @@ def list_runs(
     job_id: Optional[int] = None,
     status: Optional[str] = None,
     limit: int = Query(50, ge=1, le=500),
+    include_output: bool = Query(
+        False,
+        description="Include each run's stdout/stderr. Off by default: output can be megabytes per run; "
+                    "fetch GET /api/runs/{id} for one run's output.",
+    ),
     principal: Principal = Depends(require_permission("view")),
     db: Session = Depends(get_db),
 ):
     query = db.query(JobRun)
+    if not include_output:
+        query = query.options(defer(JobRun.stdout), defer(JobRun.stderr))
     if principal.is_customer_scoped:
         query = query.join(Job, Job.id == JobRun.job_id).filter(
             Job.customer_id.in_(principal.allowed_customer_ids or set())
@@ -42,7 +51,9 @@ def list_runs(
         query = query.filter(JobRun.status == status.lower())
 
     runs = query.order_by(JobRun.id.desc()).limit(limit).all()
-    return [JobRunResponse.model_validate(r) for r in runs]
+    if include_output:
+        return [JobRunResponse.model_validate(r) for r in runs]
+    return [run_summary_response(r) for r in runs]
 
 
 @router.post("/prune")
@@ -130,7 +141,7 @@ def get_live_run_console(
         raise HTTPException(status_code=404, detail="Execution run record not found")
     _assert_run_scope(db, principal, run)
 
-    live = get_live_run_snapshot(run_id)
+    live = get_live_run_snapshot(run_id, tail_chars=settings.LIVE_OUTPUT_TAIL_CHARS)
     if live and (live.get("is_live") or run.status == "running"):
         return {
             "run_id": run.id,
@@ -181,11 +192,13 @@ async def stream_live_run_sse(
         last_seq = -999
         while True:
             sess = get_live_run_session(run_id)
-            snap = get_live_run_snapshot(run_id)
+            snap = get_live_run_snapshot(run_id, tail_chars=settings.LIVE_OUTPUT_TAIL_CHARS)
             if snap:
                 if snap["seq"] != last_seq:
                     last_seq = snap["seq"]
                     yield f"data: {json.dumps(snap)}\n\n"
+                    if snap["is_live"]:
+                        await asyncio.sleep(0.25)  # at most ~4 updates a second for a chatty job
                 if not snap["is_live"]:
                     break
                 if sess is not None:

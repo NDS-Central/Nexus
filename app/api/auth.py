@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 import httpx
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -25,6 +26,39 @@ from app.security import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["RBAC & Access Control"])
+
+OIDC_STATE_COOKIE = "nexus_oidc_state"
+
+
+def _find_directory_user(db: Session, provider: str, *names: str):
+    """
+    Exact (case-insensitive) username match restricted to accounts of the SAME sign-in provider.
+    An AD or OIDC identity must never resolve to a local account (or to the other directory's account) that
+    merely shares its name, and LIKE wildcards (% _) in a directory name must not match other users.
+    """
+    for name in names:
+        if not name:
+            continue
+        user = db.query(User).filter(
+            func.lower(User.username) == name.lower(),
+            User.auth_provider == provider,
+        ).first()
+        if user:
+            return user
+    return None
+
+
+def _assert_username_free(db: Session, username: str, provider_label: str) -> None:
+    """Refuses to auto-create a directory user whose name is already taken by an account of another sign-in type."""
+    clash = db.query(User).filter(func.lower(User.username) == username.lower()).first()
+    if clash:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"{provider_label} identity '{username}' authenticated, but that username already belongs to a "
+                f"'{clash.auth_provider or 'local'}' account. Ask an admin to rename or remove one of them."
+            ),
+        )
 agent_router = APIRouter(prefix="/api/agent", tags=["Remote Execution Worker Agent"])
 
 
@@ -61,13 +95,8 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
         login_throttle.reset(client_ip, uname_raw)
 
         # Check existing pre-provisioned AD user OR DirectoryRoleMapping rules
-        user = db.query(User).filter(User.username.ilike(canonical_uname)).first()
-        if not user and "\\" in canonical_uname:
-            short_sam = canonical_uname.split("\\", 1)[1]
-            user = db.query(User).filter(
-                User.username.ilike(short_sam),
-                User.auth_provider == "active_directory",
-            ).first()
+        short_sam = canonical_uname.split("\\", 1)[1] if "\\" in canonical_uname else ""
+        user = _find_directory_user(db, "active_directory", canonical_uname, short_sam)
 
         mapped = resolve_directory_role_and_scope(db, "active_directory", canonical_uname, ad_groups)
         if not user and not mapped:
@@ -85,6 +114,7 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is disabled.")
 
         if not user:
+            _assert_username_free(db, canonical_uname, "AD")
             mapped_role, mapped_scope = mapped  # type: ignore[misc]
             user = User(
                 username=canonical_uname,
@@ -465,21 +495,32 @@ async def oidc_login_redirect(request: Request):
         disc = (await client.get(f"{issuer}/.well-known/openid-configuration")).json()
     auth_endpoint = disc["authorization_endpoint"]
     redirect_uri = settings.OIDC_REDIRECT_URI or str(request.url_for("oidc_callback"))
+    state = secrets.token_urlsafe(32)
     params = {
         "client_id": settings.OIDC_CLIENT_ID,
         "response_type": "code",
         "scope": "openid profile email",
         "redirect_uri": redirect_uri,
-        "state": secrets.token_urlsafe(16),
+        "state": state,
     }
-    return RedirectResponse(f"{auth_endpoint}?{urlencode(params)}")
+    resp = RedirectResponse(f"{auth_endpoint}?{urlencode(params)}")
+    # Bind this sign-in attempt to this browser: the callback only accepts a code whose state matches the cookie.
+    resp.set_cookie(
+        OIDC_STATE_COOKIE, state, max_age=600, httponly=True, samesite="lax",
+        secure=redirect_uri.lower().startswith("https://"), path="/api/auth/oidc",
+    )
+    return resp
 
 
 @router.get("/oidc/callback", name="oidc_callback")
-async def oidc_callback(code: str, request: Request, db: Session = Depends(get_db)):
+async def oidc_callback(code: str, request: Request, state: str = "", db: Session = Depends(get_db)):
     """Completes OIDC code exchange, resolves role/folder mappings, and signs the user into the console."""
     if not (settings.OIDC_ENABLED and settings.OIDC_ISSUER_URL and settings.OIDC_CLIENT_ID):
         raise HTTPException(status_code=400, detail="OIDC SSO is not enabled.")
+    # Reject a callback this browser did not start (login CSRF: an attacker's code signing the victim in as them).
+    expected_state = request.cookies.get(OIDC_STATE_COOKIE, "")
+    if not state or not expected_state or not secrets.compare_digest(state, expected_state):
+        raise HTTPException(status_code=400, detail="OIDC sign-in could not be verified (state mismatch or expired). Start the sign-in again.")
     issuer = settings.OIDC_ISSUER_URL.rstrip("/")
     redirect_uri = settings.OIDC_REDIRECT_URI or str(request.url_for("oidc_callback"))
     async with httpx.AsyncClient(timeout=12.0) as client:
@@ -503,12 +544,17 @@ async def oidc_callback(code: str, request: Request, db: Session = Depends(get_d
         )).json()
 
     email_or_upn = userinfo.get("preferred_username") or userinfo.get("email") or userinfo.get("sub")
+    if not email_or_upn:
+        raise HTTPException(status_code=403, detail="OIDC provider returned no usable identity (preferred_username, email or sub).")
     groups = userinfo.get("groups") or []
     mapped = resolve_directory_role_and_scope(db, "oidc", str(email_or_upn), groups, upn_or_email=str(email_or_upn))
-    user = db.query(User).filter(User.username.ilike(str(email_or_upn))).first()
+    user = _find_directory_user(db, "oidc", str(email_or_upn))
     if not user and not mapped:
         raise HTTPException(status_code=403, detail=f"OIDC user '{email_or_upn}' has no mapped NexusOrchestrator role.")
+    if user and not user.is_active:
+        raise HTTPException(status_code=403, detail="User account is disabled.")
     if not user and mapped:
+        _assert_username_free(db, str(email_or_upn), "OIDC")
         m_role, m_scope = mapped
         user = User(
             username=str(email_or_upn),
@@ -537,13 +583,15 @@ async def oidc_callback(code: str, request: Request, db: Session = Depends(get_d
         "window.location.replace('/');"
         "</script></body></html>"
     )
-    return HTMLResponse(content=html)
+    out = HTMLResponse(content=html)
+    out.delete_cookie(OIDC_STATE_COOKIE, path="/api/auth/oidc")
+    return out
 
 
 @router.get("/audit-logs", response_model=List[AuditLogResponse])
 def list_audit_logs(
     limit: int = Query(100, ge=1, le=500),
-    principal: Principal = Depends(require_permission("view")),
+    principal: Principal = Depends(require_permission("view_audit")),
     db: Session = Depends(get_db),
 ):
     logs = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(limit).all()

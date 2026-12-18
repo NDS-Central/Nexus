@@ -19,20 +19,35 @@ $Fqdn = ([System.Net.Dns]::GetHostEntry($env:COMPUTERNAME).HostName).ToLower()
 $ExportedExisting = $false
 
 # 1. Try to reuse an existing trusted corporate SSL certificate on this Windows Server if exportable
+#    Only a certificate issued for THIS server's own name (hostname or FQDN) is used. A wildcard or another
+#    system's certificate is never picked up: exporting it would copy that private key into this folder.
+$ServerAuthOid = "1.3.6.1.5.5.7.3.1"
 $ExistingCert = Get-ChildItem Cert:\LocalMachine\My |
-    Where-Object { $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) -and ($_.Subject -match $Hostname -or $_.DnsNameList.Unicode -match $Hostname -or $_.DnsNameList.Unicode -match '\*') } |
+    Where-Object {
+        $names = @($_.DnsNameList | ForEach-Object { $_.Unicode.ToLower() })
+        $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) -and $_.NotBefore -le (Get-Date) -and
+        (($names -contains $Hostname) -or ($names -contains $Fqdn)) -and
+        ((-not $_.EnhancedKeyUsageList) -or (@($_.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId }) -contains $ServerAuthOid))
+    } |
+    Sort-Object NotAfter -Descending |
     Select-Object -First 1
 
 if ($ExistingCert) {
     try {
         $TempPfx = Join-Path $CertDir "temp_export.pfx"
-        $PfxPass = ConvertTo-SecureString -String "NexusTempPfx123!" -Force -AsPlainText
+        # One-time random password for the short-lived temporary PFX (handed to Python via the environment).
+        $PfxBytes = New-Object byte[] 24
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($PfxBytes)
+        $PfxPlain = [Convert]::ToBase64String($PfxBytes)
+        $env:_NEXUS_PFX_PASS = $PfxPlain
+        $PfxPass = ConvertTo-SecureString -String $PfxPlain -Force -AsPlainText
         Export-PfxCertificate -Cert $ExistingCert -FilePath $TempPfx -Password $PfxPass -ErrorAction Stop | Out-Null
 
         $PyConvert = @"
+import os
 from cryptography.hazmat.primitives.serialization import pkcs12, Encoding, PrivateFormat, NoEncryption
 data = open(r'$TempPfx', 'rb').read()
-key, cert, addl = pkcs12.load_key_and_certificates(data, b'NexusTempPfx123!')
+key, cert, addl = pkcs12.load_key_and_certificates(data, os.environ['_NEXUS_PFX_PASS'].encode())
 with open(r'$CertDir\server.crt', 'wb') as cf:
     cf.write(cert.public_bytes(Encoding.PEM))
     if addl:
@@ -42,11 +57,13 @@ with open(r'$CertDir\server.key', 'wb') as kf:
     kf.write(key.private_bytes(Encoding.PEM, PrivateFormat.TraditionalOpenSSL, NoEncryption()))
 "@
         & $VenvPython -c $PyConvert
+        if ($LASTEXITCODE -ne 0) { throw "PFX to PEM conversion failed." }
         Remove-Item $TempPfx -Force -ErrorAction SilentlyContinue
         $ExportedExisting = $true
         Write-Host "Exported existing trusted server certificate: $($ExistingCert.Subject)" -ForegroundColor Green
     } catch {
         Remove-Item (Join-Path $CertDir "temp_export.pfx") -Force -ErrorAction SilentlyContinue
+        Remove-Item Env:\_NEXUS_PFX_PASS -ErrorAction SilentlyContinue
         Write-Host "Existing server cert private key is non-exportable; generating SAN TLS certificate..." -ForegroundColor Yellow
     }
 }
@@ -91,7 +108,15 @@ open(r'$CertDir\server.key', 'wb').write(key.private_bytes(serialization.Encodin
 print('Generated SAN certificate for:', fqdn or host)
 "@
     & $VenvPython -c $PyGen
+    if ($LASTEXITCODE -ne 0) { throw "TLS certificate generation failed." }
 }
+Remove-Item Env:\_NEXUS_PFX_PASS -ErrorAction SilentlyContinue
+
+# The private key is stored unencrypted (uvicorn needs it that way), so lock the folder down:
+# only SYSTEM, Administrators and the account running this script (normally the service installer) can read it.
+$Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+& icacls $CertDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${Me}:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Warning "Could not restrict permissions on $CertDir. Restrict access to server.key manually." }
 
 # 3. Ensure run.py supports SSL_CERTFILE / SSL_KEYFILE & configure .env
 $EnvFile = Join-Path $ProjectDir ".env"

@@ -117,7 +117,12 @@ class Settings:
     ENCRYPTION_MASTER_KEY: str = os.getenv("ENCRYPTION_MASTER_KEY", "")
     MASTER_KEY_FILE: Path = PROJECT_DIR / ".master.key"
     AUTH_SECRET_KEY: str = _resolve_auth_secret_key()
-    AUTH_REQUIRED: bool = os.getenv("AUTH_REQUIRED", "false").lower() in ("true", "1", "yes")
+    # Sign-in is required unless explicitly turned off. When AUTH_REQUIRED is not set at all it defaults to
+    # ON for APP_ENV=production (every cloud/server deploy path) and OFF for local development.
+    AUTH_REQUIRED: bool = (
+        os.getenv("AUTH_REQUIRED", "").strip().lower()
+        or ("true" if os.getenv("APP_ENV", "development").strip().lower() == "production" else "false")
+    ) in ("true", "1", "yes")
     # If unset or a well-known value, a random initial admin password is generated on first run.
     DEFAULT_ADMIN_PASSWORD: str = os.getenv("DEFAULT_ADMIN_PASSWORD", "")
     # Worker-agent mode (POST /api/agent/execute). Disabled unless explicitly enabled AND a strong
@@ -150,6 +155,19 @@ class Settings:
     SCHEDULER_CHECK_INTERVAL_SECONDS: int = int(os.getenv("SCHEDULER_CHECK_INTERVAL_SECONDS", "5"))
     MAX_CONCURRENT_JOBS: int = int(os.getenv("MAX_CONCURRENT_JOBS", "10"))
     DEFAULT_JOB_TIMEOUT_SECONDS: int = int(os.getenv("DEFAULT_JOB_TIMEOUT_SECONDS", "3600"))
+    # Browser security headers (CSP, nosniff, no framing, referrer policy; HSTS on https).
+    # Turn off only if a reverse proxy in front already sets them.
+    SECURITY_HEADERS: bool = os.getenv("SECURITY_HEADERS", "true").strip().lower() not in ("0", "false", "no", "off")
+    # SQLite only. WAL keeps two side files next to the database (<name>-wal, <name>-shm);
+    # back up or copy all three together, or stop the service first. Set SQLITE_WAL=false
+    # if the database file is on a network share (WAL needs a local disk).
+    SQLITE_WAL: bool = os.getenv("SQLITE_WAL", "true").strip().lower() not in ("0", "false", "no", "off")
+    SQLITE_BUSY_TIMEOUT_MS: int = max(0, int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "5000")))
+    # Most characters of stdout (and, separately, stderr) kept per run. Beyond this the
+    # start and the end of the output are kept and the middle is dropped. 0 = no limit.
+    MAX_JOB_OUTPUT_CHARS: int = max(0, int(os.getenv("MAX_JOB_OUTPUT_CHARS", "2000000")))
+    # While a run is still going, live console updates carry only this much of the end of the output.
+    LIVE_OUTPUT_TAIL_CHARS: int = max(1000, int(os.getenv("LIVE_OUTPUT_TAIL_CHARS", "200000")))
     MISFIRE_THRESHOLD_SECONDS: int = int(os.getenv("MISFIRE_THRESHOLD_SECONDS", "30"))
     # Default log retention (overridable per Client Folder and per Job; 0 = keep unlimited)
     LOG_RETENTION_DAYS: int = max(0, int(os.getenv("LOG_RETENTION_DAYS", "30")))
