@@ -20,6 +20,7 @@ import ctypes
 import logging
 import os
 import platform
+import secrets
 import subprocess
 import tempfile
 from pathlib import Path
@@ -30,7 +31,8 @@ logger = logging.getLogger("scheduler.secret_files")
 IS_WINDOWS = platform.system().lower() == "windows"
 DPAPI_PREFIX = "dpapi:"            # machine scope: any account on this server can unwrap it
 DPAPI_USER_PREFIX = "dpapiu:"      # user scope: only the account that wrapped it can
-_DPAPI_ENTROPY = b"NexusOrchestrator-MasterKey-Entropy-v2"
+_DPAPI_ENTROPY = b"NexusOrchestrator-MasterKey-Entropy-v2"   # legacy tokens only; new ones carry random entropy
+_DPAPI_V3 = "v3."   # token body "v3.<entropy>.<blob>": a random 32-byte entropy per wrapping, stored with the key
 
 
 def b64u_encode(data: bytes) -> str:
@@ -110,10 +112,11 @@ def dpapi_protect(raw_bytes: bytes, user_scope: bool = False) -> str:
     if not IS_WINDOWS:
         raise RuntimeError("Windows DPAPI is only available on Windows hosts.")
 
+    entropy = secrets.token_bytes(32)  # per-install random value, kept inside the token (no shared constant)
     in_buf = ctypes.create_string_buffer(raw_bytes, len(raw_bytes))
     in_blob = _DATA_BLOB(len(raw_bytes), in_buf)
-    ent_buf = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
-    ent_blob = _DATA_BLOB(len(_DPAPI_ENTROPY), ent_buf)
+    ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
+    ent_blob = _DATA_BLOB(len(entropy), ent_buf)
     out_blob = _DATA_BLOB()
     flags = _CRYPTPROTECT_UI_FORBIDDEN | (0 if user_scope else _CRYPTPROTECT_LOCAL_MACHINE)
     ok = _crypt32.CryptProtectData(
@@ -124,7 +127,8 @@ def dpapi_protect(raw_bytes: bytes, user_scope: bool = False) -> str:
         raise RuntimeError(f"Windows DPAPI CryptProtectData failed (error={ctypes.get_last_error()})")
     try:
         protected = ctypes.string_at(out_blob.pbData, out_blob.cbData)
-        return f"{DPAPI_USER_PREFIX if user_scope else DPAPI_PREFIX}{b64u_encode(protected)}"
+        return (f"{DPAPI_USER_PREFIX if user_scope else DPAPI_PREFIX}"
+                f"{_DPAPI_V3}{b64u_encode(entropy)}.{b64u_encode(protected)}")
     finally:
         if out_blob.pbData:
             _kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
@@ -133,6 +137,15 @@ def dpapi_protect(raw_bytes: bytes, user_scope: bool = False) -> str:
 def is_dpapi_token(text: str) -> bool:
     low = (text or "").strip().lower()
     return low.startswith(DPAPI_PREFIX) or low.startswith(DPAPI_USER_PREFIX)
+
+
+def is_legacy_entropy_token(text: str) -> bool:
+    """True for a DPAPI token wrapped with the old hard-coded entropy (it should be re-wrapped)."""
+    low = (text or "").strip().lower()
+    for prefix in (DPAPI_USER_PREFIX, DPAPI_PREFIX):
+        if low.startswith(prefix):
+            return not low[len(prefix):].lstrip().startswith(_DPAPI_V3)
+    return False
 
 
 def is_user_scope_token(text: str) -> bool:
@@ -146,12 +159,17 @@ def dpapi_unprotect(token: str) -> bytes:
     cleaned = token.strip()
     user_scope = is_user_scope_token(cleaned)
     encoded = cleaned[len(DPAPI_USER_PREFIX if user_scope else DPAPI_PREFIX):].strip()
+    entropy = _DPAPI_ENTROPY
+    if encoded.startswith(_DPAPI_V3):
+        _, ent_text, blob_text = encoded.split(".", 2)
+        entropy = b64u_decode(ent_text)
+        encoded = blob_text
     enc_bytes = b64u_decode(encoded)
 
     in_buf = ctypes.create_string_buffer(enc_bytes, len(enc_bytes))
     in_blob = _DATA_BLOB(len(enc_bytes), in_buf)
-    ent_buf = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
-    ent_blob = _DATA_BLOB(len(_DPAPI_ENTROPY), ent_buf)
+    ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
+    ent_blob = _DATA_BLOB(len(entropy), ent_buf)
     out_blob = _DATA_BLOB()
     ok = _crypt32.CryptUnprotectData(
         ctypes.byref(in_blob), None, ctypes.byref(ent_blob), None, None, _CRYPTPROTECT_UI_FORBIDDEN,
@@ -319,7 +337,15 @@ def read_protected_text(path: Union[str, Path]) -> Optional[str]:
     if not stored:
         return None
     if is_dpapi_token(stored):
-        return dpapi_unprotect(stored).decode("utf-8").strip()
+        plain = dpapi_unprotect(stored).decode("utf-8").strip()
+        if is_legacy_entropy_token(stored):
+            # Migration: same scope, fresh random entropy. Failure to re-wrap never blocks reading the key.
+            try:
+                write_secret_file(path, dpapi_protect(plain.encode("utf-8"), user_scope=is_user_scope_token(stored)))
+                logger.info("Re-wrapped %s with per-install DPAPI entropy.", path)
+            except Exception as err:  # noqa: BLE001
+                logger.warning("Could not re-wrap %s with per-install DPAPI entropy: %s", path, err)
+        return plain
     return stored
 
 

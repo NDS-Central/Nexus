@@ -237,6 +237,16 @@ class CredentialVaultCrypto:
                 os.replace(next_file, key_file)
             stored_text = key_file.read_text(encoding="utf-8").strip()
             current = self._key_from_text(stored_text, ".master.key")
+            if IS_WINDOWS and secret_files.is_legacy_entropy_token(stored_text):
+                # Migration: a key wrapped with the old hard-coded entropy is re-wrapped (same scope) with a
+                # random per-install value stored in the token. The key itself is unchanged.
+                try:
+                    secret_files.write_secret_file(key_file, dpapi_protect_bytes(
+                        secret_files.dpapi_unprotect(stored_text),
+                        user_scope=secret_files.is_user_scope_token(stored_text)))
+                    logger.info("Re-wrapped .master.key with per-install DPAPI entropy.")
+                except Exception as dp_err:
+                    logger.warning(f"Could not re-wrap .master.key with per-install DPAPI entropy: {dp_err}")
             if IS_WINDOWS and not secret_files.is_dpapi_token(stored_text):
                 # A plaintext key file on Windows is wrapped where it lies (machine scope: any process on this
                 # server could already read the plaintext, so nothing is lost by it).

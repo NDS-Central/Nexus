@@ -274,18 +274,18 @@ def test_run_prompt_and_explain_endpoint():
     check("explain-run 403 when feature off", c.post(f"/api/assistant/explain-run/{r_fail.id}").status_code == 403)
 
     settings.ASSISTANT_SEND_RUN_LOGS = True
-    fc = FakeClient(answer_text="Likely a permissions problem.")
+    fc = FakeClient(categories=["job_error"], answer_text="Likely a permissions problem.")
     api_mod.assistant_service = new_service(fc)
     check("status shows run-log feature when on", c.get("/api/assistant/status").json()["run_logs_enabled"] is True)
     r = c.post(f"/api/assistant/explain-run/{r_fail.id}")
     check("explain-run 200", r.status_code == 200 and r.json()["answered"] and "permissions" in r.json()["reply"], r.text)
     sent = fc.answer_calls[0]["messages"][-1]["content"]
     check("log text came from the database", "boom: access denied" in sent)
-    check("explain-run skips the topic gate (fixed server-built prompt)", fc.gate_calls == [])
+    check("explain-run passes the topic gate once before the answering model (C44)", len(fc.gate_calls) == 1)
     cid = r.json()["conversation_id"]
     fc.categories = ["job_error"]
     r2 = c.post("/api/assistant/chat", json={"message": "how do I grant that permission?", "conversation_id": cid})
-    check("follow-up goes through the gate and keeps the run context", r2.status_code == 200 and len(fc.gate_calls) == 1 and "boom: access denied" in fc.answer_calls[1]["messages"][0]["content"], r2.text)
+    check("follow-up goes through the gate and keeps the run context", r2.status_code == 200 and len(fc.gate_calls) == 2 and "boom: access denied" in fc.answer_calls[1]["messages"][0]["content"], r2.text)
     check("explain-run 404", c.post("/api/assistant/explain-run/99999").status_code == 404)
     check("explain-run 409 while running", c.post(f"/api/assistant/explain-run/{r_run.id}").status_code == 409)
     check("explain-run 403 outside Client Folder scope", c.post(f"/api/assistant/explain-run/{r_other.id}").status_code == 403)

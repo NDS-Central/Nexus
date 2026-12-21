@@ -26,7 +26,7 @@ from app.schemas import (
     RemoteAgentExecuteRequest, PasswordChangeRequest
 )
 from app.security import (
-    Principal, ROLE_PERMISSIONS, get_current_principal, require_permission, require_global_permission,
+    Principal, ROLE_PERMISSIONS, role_permissions, get_current_principal, require_permission, require_global_permission,
     validate_new_password, create_ws_ticket, _as_utc,
     hash_password, password_needs_rehash, verify_password, create_access_token, generate_api_key,
     is_auth_enforced, log_audit_event, vault_crypto, credential_context, wrap_env_master_key_with_dpapi,
@@ -288,7 +288,7 @@ def _finish_sign_in(db: Session, user: User, client_ip: Optional[str], action: s
         role=user.role,
         auth_provider=user.auth_provider or "local",
         allowed_customer_ids=scope_list,
-        permissions=sorted(list(ROLE_PERMISSIONS.get(user.role, set()))),
+        permissions=sorted(list(role_permissions(user.role))),
         must_change_password=bool(user.must_change_password),
     )
 
@@ -560,7 +560,7 @@ def get_me(
     principal: Principal = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
-    perms = sorted(list(ROLE_PERMISSIONS.get(principal.role, set())))
+    perms = sorted(list(role_permissions(principal.role)))
     me = db.query(User).filter(User.id == principal.id).first() if principal.auth_method == "bearer" else None
     return {
         "must_change_password": bool(me and me.must_change_password),

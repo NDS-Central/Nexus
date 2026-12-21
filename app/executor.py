@@ -1163,8 +1163,8 @@ async def _agent_post(target_server: str, path: str, payload: Dict[str, Any], ti
     agent_secret = transport.agent_secret_for(agent_host)
     if not agent_secret:
         raise RuntimeError(
-            "Remote Nexus Worker Agent execution requires a secret for this agent: an entry in AGENT_SECRETS, or "
-            "AGENT_SHARED_SECRET (>=16 chars, not a placeholder) in .env."
+            "Remote Nexus Worker Agent execution requires a secret for this agent: an entry in AGENT_SECRETS (or, "
+            "with AGENT_ALLOW_SHARED_SECRET=true, AGENT_SHARED_SECRET of >=16 chars, not a placeholder)."
         )
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json", **transport.sign_agent_request(agent_secret, body)}

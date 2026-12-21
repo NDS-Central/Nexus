@@ -14,7 +14,7 @@ What it does: Stripe tells it a payment succeeded, it works out the edition and 
 | `src/service.py` | The flow: parse, de-duplicate, sign, store, email. Safe to retry |
 | `src/store.py` | DynamoDB storage (and an in-memory twin used by tests) |
 | `src/adapters.py` | Signing (AWS KMS, or Secrets Manager), SES, SNS wrappers |
-| `src/license_core.py` | **Copy of `app/license.py`.** A test fails if they differ. After changing `app/license.py`, copy it here again |
+| `src/license_core.py` | Imports `app/license.py` (single source of the key code and public key). When packaging the Lambda outside the repo layout, copy `app/license.py` to `src/_license_impl.py` in the build folder; it is used only if the repo file is absent |
 | `template.yaml` | AWS SAM template: API, function, table, alarms |
 
 Test without AWS or Stripe: `python test_licensing_service.py` from the project folder.

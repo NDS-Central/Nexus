@@ -220,6 +220,19 @@ ROLE_PERMISSIONS: dict[str, Set[str]] = {
 }
 
 
+def role_permissions(role: str) -> Set[str]:
+    """
+    What a role may do right now. ROLE_PERMISSIONS is the table; one rule is applied on top of it: unless
+    ADMIN_CAN_APPROVE_JOBS is on, the admin role does NOT approve job changes. An administrator manages users and
+    API keys, so one who could also approve could approve their own change through a second account or key.
+    Approval is then the job_approver role's alone (a person who cannot write, run or administer anything).
+    """
+    perms = ROLE_PERMISSIONS.get(role, set())
+    if role == "admin" and not getattr(settings, "ADMIN_CAN_APPROVE_JOBS", False):
+        return perms - {"approve_jobs"}
+    return set(perms)
+
+
 @dataclass
 class Principal:
     id: Optional[int]
@@ -236,8 +249,7 @@ class Principal:
     session_id: Optional[str] = None
 
     def has_permission(self, perm: str) -> bool:
-        allowed = ROLE_PERMISSIONS.get(self.role, set())
-        return perm in allowed
+        return perm in role_permissions(self.role)
 
     @property
     def is_customer_scoped(self) -> bool:
@@ -474,6 +486,28 @@ _PASSWORD_CHANGE_PATHS = ("/api/auth/me", "/api/auth/change-password", "/api/aut
 BACKGROUND_HEADER = "X-Nexus-Background"
 
 
+def _recheck_directory_session(db: Session, user, payload: dict) -> None:
+    """
+    A directory (Active Directory / OIDC) account is confirmed against the directory only when it signs in. A
+    session of such an account is therefore good for DIRECTORY_SESSION_MAX_MINUTES at most (0 = no limit); after
+    that it is ended and the person signs in again, which repeats the directory check, the Role Mapping check
+    and the disabled-account check. The idle and absolute session limits apply as before.
+    """
+    limit = int(getattr(settings, "DIRECTORY_SESSION_MAX_MINUTES", 0) or 0)
+    if not limit or (user.auth_provider or "local") == "local" or payload.get("aud"):
+        return
+    from app.models import UserSession
+    row = db.query(UserSession).filter(UserSession.id == str(payload.get("sid"))).first()
+    created = _as_utc(row.created_at) if row is not None else None
+    if created is not None and datetime.now(timezone.utc) - created > timedelta(minutes=limit):
+        sign_in.end_session(db, payload.get("sid"), "directory_recheck")
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Your sign-in is older than {limit} minutes and must be confirmed with the directory again. Sign in again.",
+        )
+
+
 def _principal_from_session(db: Session, payload: dict, request=None) -> Principal:
     """Turns a verified session token (or live-output ticket) into the account it belongs to, as it is now."""
     from app.models import User
@@ -494,6 +528,7 @@ def _principal_from_session(db: Session, payload: dict, request=None) -> Princip
     background = bool(headers and str(headers.get(BACKGROUND_HEADER) or "").strip() in ("1", "true"))
     sign_in.check_session(db, payload.get("sid"), user.id,
                           counts_as_activity=not background and not payload.get("aud"))
+    _recheck_directory_session(db, user, payload)
     if user.must_change_password:
         path = getattr(getattr(request, "url", None), "path", "")
         if path not in _PASSWORD_CHANGE_PATHS:

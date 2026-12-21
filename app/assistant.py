@@ -448,6 +448,15 @@ class AssistantService:
         """
         self._check_limits(user_key)
         conversation_id, conv = self._get_conversation(user_key, None)
+        # The same topic gate as a chat message: output written by a job (or by a file it processed) is
+        # attacker-controllable text, so it must pass the gate before the answering model sees it. Fails closed.
+        try:
+            category = await self.classify(prompt, conv)
+        except Exception as exc:
+            logger.warning("Assistant gate failed on a run explanation (%s): %s", type(exc).__name__, exc)
+            return {"conversation_id": conversation_id, "reply": UNAVAILABLE_TEXT, "category": "error", "answered": False}
+        if category not in ALLOWED_CATEGORIES:
+            return {"conversation_id": conversation_id, "reply": REFUSAL_TEXT, "category": category, "answered": False}
         self._record_outbound(user_key, "run_explain", prompt)
         return await self._answer_and_store(conversation_id, conv, prompt, "run_explain")
 

@@ -218,6 +218,8 @@ def agent_secret_for(host: str) -> str:
     per_agent = parse_agent_secrets(settings.AGENT_SECRETS)
     if host in per_agent:
         return per_agent[host]
+    if not settings.AGENT_ALLOW_SHARED_SECRET:
+        return ""  # production default: no fleet-wide fallback, the agent needs its own AGENT_SECRETS entry
     return settings.AGENT_SHARED_SECRET if agent_host_is_approved(host) else ""
 
 
@@ -406,8 +408,8 @@ def _prepare_agent_call(target_server: str, path: str, payload: Dict[str, Any]):
     secret = agent_secret_for(host)
     if not secret:
         raise RuntimeError(
-            f"No secret is configured for remote agent '{host}': give it an entry in AGENT_SECRETS, or set "
-            "AGENT_SHARED_SECRET (16 characters or more, not a placeholder) in .env."
+            f"No secret is configured for remote agent '{host}': give it an entry in AGENT_SECRETS (the fleet-wide "
+            "AGENT_SHARED_SECRET is used only when AGENT_ALLOW_SHARED_SECRET=true, which is off in production)."
         )
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json", **sign_agent_request(secret, body, host, path)}

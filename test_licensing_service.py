@@ -127,9 +127,11 @@ class FakeTable:
 
 def main():
     # --- the service copy of the key code must match the app's
-    a = (ROOT / "app" / "license.py").read_text(encoding="utf-8").replace("\r\n", "\n")
-    b = (ROOT / "licensing_service" / "src" / "license_core.py").read_text(encoding="utf-8").replace("\r\n", "\n")
-    check("licensing_service/src/license_core.py is identical to app/license.py (copy it again if you changed the app's)", a == b)
+    import app.license as app_license
+    check("licensing_service license_core re-exports app/license.py (one implementation, not a copy)",
+          LC.parse_key is not None and LC.PUBLIC_KEY_B64 == app_license.PUBLIC_KEY_B64
+          and "import" in (ROOT / "licensing_service" / "src" / "license_core.py").read_text(encoding="utf-8")
+          and len((ROOT / "licensing_service" / "src" / "license_core.py").read_text(encoding="utf-8").splitlines()) < 60)
 
     # --- webhook signature
     body = b'{"x":1}'
