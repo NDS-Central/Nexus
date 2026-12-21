@@ -493,9 +493,17 @@ def _approve_request(req_id: int, body: Optional[DecisionBody], principal: Princ
     object_type = _object_type(req)
     before: Dict[str, Any] = {}
     after: Dict[str, Any] = {}
+    # A pause saved for approval (a job, queue, Client Folder or blackout window with no or a distant auto-resume
+    # time) was asked for by someone who holds 'operate'; that is the right the requester must still have, not the
+    # right to edit the record.
+    is_pause_request = (
+        req.kind == "update" and bool(payload)
+        and set(payload) <= {"is_enabled", "is_paused", "is_active", "state_revert_at"}
+        and (payload.get("is_enabled") is False or payload.get("is_paused") is True or payload.get("is_active") is False)
+    )
 
     if object_type == "job":
-        requester = _requester_principal(db, req, "manage_jobs")
+        requester = _requester_principal(db, req, "operate" if is_pause_request else "manage_jobs")
         if req.kind == "create":
             _approver_scope_checks(db, principal, None, payload)
             job = apply_job_create(db, payload, requester)
@@ -533,7 +541,7 @@ def _approve_request(req_id: int, body: Optional[DecisionBody], principal: Princ
         spec = GOVERNED_TYPES.get(object_type)
         if spec is None:
             raise HTTPException(status_code=400, detail=api_error("unknown_kind", f"Unknown kind of record '{object_type}'."))
-        requester = _requester_principal(db, req, spec.permission)
+        requester = _requester_principal(db, req, "operate" if is_pause_request else spec.permission)
         record = state["live"]
         before = state["live_snapshot"] or {}
         result = spec.apply(db, req.kind, record, payload, requester)

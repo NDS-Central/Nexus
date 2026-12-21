@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 from fastapi.exceptions import RequestValidationError
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
@@ -9,7 +10,7 @@ from sqlalchemy.orm import Session, defer
 
 from app.database import get_db
 from app.job_versions import (
-    JOB_COLUMNS, PENDING_APPROVAL_RESPONSES, approval_required, author_of, changed_fields, check_retention_floor, job_snapshot, record_revision,
+    JOB_COLUMNS, PENDING_APPROVAL_RESPONSES, approval_required, author_of, changed_fields, check_retention_floor, hold_needs_approval, job_snapshot, parse_revert_at, record_revision,
     submit_change_request, supersede_pending,
 )
 from app.models import Job, JobRun, Customer, BatchQueue, Credential, HolidayCalendar, JobChangeRequest, JobRevision
@@ -449,9 +450,19 @@ def apply_job_update(db: Session, job: Job, update_data: dict, scope_principal: 
         if required in update_data and update_data[required] is None:
             del update_data[required]
 
+    if isinstance(update_data.get("state_revert_at"), str):
+        # A pause saved for approval carries its auto-resume time as text.
+        update_data["state_revert_at"] = (
+            datetime.fromisoformat(update_data["state_revert_at"].replace("Z", "+00:00")) if update_data["state_revert_at"] else None
+        )
+        if update_data["state_revert_at"] is not None and update_data["state_revert_at"].tzinfo is None:
+            update_data["state_revert_at"] = update_data["state_revert_at"].replace(tzinfo=timezone.utc)
+
     for field, value in update_data.items():
         if field in JOB_COLUMNS and field not in ("id", "version"):
             setattr(job, field, value)
+    if job.is_enabled:
+        job.state_revert_at = None   # an auto-resume time only means something while the job is paused
 
     if job.is_enabled and job.schedule_type in ("cron", "interval", "daily"):
         job.next_run_at = calculate_job_next_run(db, job)
@@ -831,6 +842,22 @@ def _last_state_revision(db: Session, job_id: int) -> Optional[JobRevision]:
     )
 
 
+PAUSE_REQUEST_NOTE = "Pause job"
+_PAUSE_FIELDS = {"is_enabled", "state_revert_at"}
+
+
+def _is_governed_pause(rev: JobRevision) -> bool:
+    """True when the job's latest version is a pause made here: directly, or one approved as a change request."""
+    if rev.action == "paused":
+        return True
+    if rev.action == "updated" and rev.approved_by and (rev.note or "").startswith(PAUSE_REQUEST_NOTE):
+        try:
+            return set(json.loads(rev.changed_fields or "[]")) <= _PAUSE_FIELDS
+        except ValueError:
+            return False
+    return False
+
+
 @router.post("/{job_id}/toggle", response_model=JobResponse, responses=PENDING_APPROVAL_RESPONSES)
 def toggle_job(
     job_id: int,
@@ -856,12 +883,24 @@ def toggle_job(
         raise HTTPException(status_code=400, detail="'enabled' must be true or false.")
     target = (not job.is_enabled) if wanted is None else wanted
     reason = str((body or {}).get("reason") or "").strip()[:300] or None
+    revert_at = parse_revert_at(body)
+    if revert_at is not None and target:
+        raise HTTPException(status_code=400, detail="An auto-resume time only applies when pausing.")
     if target == bool(job.is_enabled):
         return _enrich_job_response(db, job)   # already in the wanted state: repeating the call changes nothing
 
+    if not target and hold_needs_approval(revert_at):
+        # Same rule as queues and blackout windows: with approval on, a pause that has no auto-resume time (or
+        # one beyond PAUSE_UNAPPROVED_MAX_HOURS) is a change request for a second person. Resuming never is.
+        return commit_job_update(
+            db, principal, job,
+            {"is_enabled": False, "state_revert_at": revert_at.isoformat() if revert_at else None},
+            note=PAUSE_REQUEST_NOTE + (f": {reason}" if reason else ""),
+        )
+
     if target and approval_required():
         last = _last_state_revision(db, job.id)
-        if last is None or last.action != "paused":
+        if last is None or not _is_governed_pause(last):
             if not principal.has_permission("manage_jobs"):
                 raise HTTPException(
                     status_code=403,
@@ -872,6 +911,7 @@ def toggle_job(
 
     before = job_snapshot(job)
     job.is_enabled = target
+    job.state_revert_at = None if target else revert_at
     if job.is_enabled and job.schedule_type in ("cron", "interval", "daily"):
         job.next_run_at = calculate_job_next_run(db, job)
     else:
@@ -882,7 +922,8 @@ def toggle_job(
     supersede_pending(db, job.id)
     log_audit_event(
         db, principal, "JOB_RESUMED" if target else "JOB_PAUSED", "job", job.name,
-        f"Job state set to {'Active' if target else 'Paused'} (version {job.version})" + (f"; reason: {reason}" if reason else ""),
+        f"Job state set to {'Active' if target else 'Paused'} (version {job.version})" + (f"; reason: {reason}" if reason else "")
+        + (f"; resumes automatically at {revert_at.isoformat(timespec='minutes')}" if revert_at and not target else ""),
         commit=False, before={"is_enabled": not target}, after={"is_enabled": target},
     )
     db.commit()

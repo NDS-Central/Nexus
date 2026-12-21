@@ -306,16 +306,16 @@ if settings.CORS_ALLOWED_ORIGINS:
     )
 
 # The UI has no inline script: handlers are data-action attributes dispatched by one delegated listener in
-# app.js, so script-src is 'self' only and an HTML injection cannot run as script. style-src still allows
-# 'unsafe-inline' (CSS only, no script execution; the static markup no longer uses style attributes, so it can
-# be tightened once checked in a browser); every value written into the page is escaped as well. What this policy does: nothing is loaded from any other host
+# app.js, so script-src is 'self' only and an HTML injection cannot run as script. style-src is 'self' only too: the
+# static markup and the JS-built markup use classes (dynamic widths go through element.style, which CSP allows);
+# every value written into the page is escaped as well. What this policy does: nothing is loaded from any other host
 # (scripts, styles, fonts and images are all served from here), the page can only connect back to this
 # server (connect-src 'self' covers the same-origin WebSocket; it used to allow a WebSocket to ANY host),
 # and the page cannot be framed.
 _CONTENT_SECURITY_POLICY = "; ".join([
     "default-src 'self'",
     "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
+    "style-src 'self'",
     "font-src 'self' data:",
     "img-src 'self' data: blob:",
     "media-src 'self' blob:",
@@ -808,8 +808,10 @@ def _stream_still_allowed(principal: Principal, run_id: int) -> bool:
             run_rec = db.query(JobRun).filter(JobRun.id == run_id).first()
             if run_rec is None:
                 return False
-            assert_run_scope(db, principal, run_rec)
-            return True
+            from app.api.runs import stream_view_still_allowed
+            # 'view' and the folder scope are derived again from the account's record, not from the copy taken
+            # when the stream opened.
+            return stream_view_still_allowed(db, principal, run_rec)
     except HTTPException:
         return False
     except Exception as exc:

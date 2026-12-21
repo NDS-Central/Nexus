@@ -381,6 +381,14 @@ class Settings:
     AD_LDAP_ALLOW_INSECURE: bool = env_bool("AD_LDAP_ALLOW_INSECURE", False)
     AD_LDAP_CA_BUNDLE: str = os.getenv("AD_LDAP_CA_BUNDLE", "").strip()
     AD_LDAP_BASE_DN: str = os.getenv("AD_LDAP_BASE_DN", "").strip()
+    # Live re-check of a signed-in Active Directory account (needs AD_LDAP_URL and a read-only service account):
+    # every DIRECTORY_RECHECK_MINUTES the directory is asked whether the account still exists, is enabled and
+    # still maps to a role, without its password. Gone / disabled / unmapped ends the session (reason
+    # directory_recheck). An unreachable directory does NOT end it (fail open, audited as AD_RECHECK_UNREACHABLE);
+    # DIRECTORY_SESSION_MAX_MINUTES still bounds the session. 0 = off (the default outside production).
+    AD_LDAP_BIND_USER: str = os.getenv("AD_LDAP_BIND_USER", "").strip()
+    AD_LDAP_BIND_PASSWORD: str = os.getenv("AD_LDAP_BIND_PASSWORD", "")
+    DIRECTORY_RECHECK_MINUTES: int = env_int("DIRECTORY_RECHECK_MINUTES", 15 if IS_PRODUCTION else 0, 0, 1440)
     # A role given to any directory account that authenticates but matches no mapping. Only "viewer" is
     # accepted, and only together with AD_AUTO_PROVISION_FOLDER_IDS (the Client Folders it may see).
     AD_AUTO_PROVISION_DEFAULT_ROLE: str = os.getenv("AD_AUTO_PROVISION_DEFAULT_ROLE", "").strip().lower()
@@ -429,6 +437,13 @@ class Settings:
     # Limits for one job's whole process tree (0 = no limit). Windows: a Job Object; Linux: resource limits.
     JOB_MAX_MEMORY_MB: int = env_int("JOB_MAX_MEMORY_MB", 0, 0)
     JOB_MAX_PROCESSES: int = env_int("JOB_MAX_PROCESSES", 0, 0)
+    # Job processes start below normal priority (Windows BELOW_NORMAL class, POSIX nice +5) so a heavy job cannot
+    # starve the scheduler and the web server of CPU.
+    JOB_LOWER_PRIORITY: bool = env_bool("JOB_LOWER_PRIORITY", True)
+    # A script FILE is hashed when the run starts. With change approval on, the run is refused unless the hash
+    # equals the one recorded when the current job version was approved; with approval off the version's first
+    # run records it and later runs must match. Default on in production.
+    JOB_SCRIPT_FILE_PIN: bool = env_bool("JOB_SCRIPT_FILE_PIN", IS_PRODUCTION)
     # SSH jobs. Host keys: "yes" refuses a server whose key is not already in the known-hosts file (add it
     # with ssh-keyscan after checking the fingerprint); "accept-new" trusts a server the first time it is seen.
     # Production defaults to yes. SSH_KNOWN_HOSTS_FILE names a managed file; empty = the service account's own.
@@ -466,6 +481,10 @@ class Settings:
     # are no longer the current one is reduced to hashes and lengths after this many days (0 = kept for ever).
     # The hash of each version and its who/when/why stay. The current version of a job is never reduced.
     JOB_VERSION_TEXT_RETENTION_DAYS: int = env_int("JOB_VERSION_TEXT_RETENTION_DAYS", 365, 0, 36500)
+    # Encrypts run output (stdout/stderr) and prompt values (runtime_params) in job_runs with the vault key
+    # (app/output_crypto.py). Off by default. Rows written before and after a change of this setting both stay
+    # readable. While on, the database cannot search that text, and live output is rewritten whole, not appended.
+    RUN_OUTPUT_ENCRYPTION: bool = env_bool("RUN_OUTPUT_ENCRYPTION", False)
     # With change approval on, pausing a queue or switching a blackout window off is an operator action only
     # when it ends by itself within this many hours (an auto-resume time is given); an open-ended or longer
     # one is saved as a change request for a second person (0 = always needs approval).

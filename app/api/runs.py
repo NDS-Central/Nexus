@@ -28,6 +28,42 @@ def _assert_run_scope(db: Session, principal: Principal, run: JobRun) -> None:
         raise HTTPException(status_code=403, detail="Access denied: run belongs to a Client Folder outside your RBAC scope.")
 
 
+def rederive_principal(db: Session, principal: Principal) -> Optional[Principal]:
+    """
+    The same account as it is NOW: role and Client Folder scope read again from the user or API key record, for
+    a stream that has been open for a while. None when the account or key is gone, disabled, or may no longer
+    hold that role. Principals that carry no record (development mode) are returned unchanged.
+    """
+    from app.models import ApiKey, User
+    from app.security import ROLE_PERMISSIONS, _parse_scope_set
+    from dataclasses import replace
+    if principal.auth_method == "bearer" and principal.id is not None:
+        user = db.query(User).filter(User.id == principal.id, User.is_active == True).first()  # noqa: E712
+        if user is None or user.role not in ROLE_PERMISSIONS:
+            return None
+        return replace(principal, role=user.role, allowed_customer_ids=_parse_scope_set(user.allowed_customer_ids))
+    if principal.auth_method == "api_key":
+        key = db.query(ApiKey).filter(ApiKey.id == principal.api_key_id, ApiKey.is_active == True).first()  # noqa: E712
+        if key is None or key.role not in ROLE_PERMISSIONS:
+            return None
+        if key.role == "admin" and not settings.API_KEY_ALLOW_ADMIN_ROLE:
+            return None
+        return replace(principal, role=key.role, allowed_customer_ids=_parse_scope_set(key.allowed_customer_ids))
+    return principal
+
+
+def stream_view_still_allowed(db: Session, principal: Principal, run: JobRun) -> bool:
+    """For an open live-output stream: does the account, as it is now, still hold 'view' and still reach this run's Client Folder?"""
+    fresh = rederive_principal(db, principal)
+    if fresh is None or not fresh.has_permission("view"):
+        return False
+    try:
+        _assert_run_scope(db, fresh, run)
+    except HTTPException:
+        return False
+    return True
+
+
 _RUN_STATUSES = ("queued", "running", "success", "failed", "timeout", "cancelled", "missed", "skipped")
 
 
@@ -343,9 +379,9 @@ async def stream_live_run_sse(
             current = cdb.query(JobRun).filter(JobRun.id == run_id).first()
             if current is None:
                 return False
-            try:
-                _assert_run_scope(cdb, principal, current)
-            except HTTPException:
+            # 'view' and the folder scope are derived again from the account's record, not from the copy taken
+            # when the stream opened: a role or folder restriction changed meanwhile ends the stream.
+            if not stream_view_still_allowed(cdb, principal, current):
                 return False
         return True
 

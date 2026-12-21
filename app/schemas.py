@@ -605,6 +605,7 @@ class BatchQueueResponse(BaseModel):
     description: Optional[str] = None
     max_concurrency: int
     is_paused: bool
+    state_revert_at: Optional[datetime] = None   # when a pause ends by itself
     active_running_count: int = 0
     waiting_queued_count: int = 0
     created_at: datetime
@@ -752,6 +753,7 @@ class MaintenanceWindowResponse(BaseModel):
     target_server_pattern: Optional[str] = None
     behavior: str
     is_active: bool
+    state_revert_at: Optional[datetime] = None   # when a switch-off ends by itself
     is_currently_active: bool = False
     created_at: datetime
 
@@ -879,6 +881,7 @@ class CustomerResponse(BaseModel):
     description: Optional[str] = None
     is_generic: bool
     is_paused: bool
+    state_revert_at: Optional[datetime] = None   # when a pause ends by itself
     default_script_folder: Optional[str] = None
     default_working_dir: Optional[str] = None
     default_watch_folder: Optional[str] = None
@@ -1272,6 +1275,7 @@ class JobResponse(JobBase):
     updated_at: datetime
     last_run_at: Optional[datetime] = None
     next_run_at: Optional[datetime] = None
+    state_revert_at: Optional[datetime] = None   # when a pause ends by itself
     last_status: Optional[str] = None
     latest_run: Optional[JobRunResponse] = None
     customer_name: Optional[str] = None

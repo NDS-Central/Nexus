@@ -7,6 +7,7 @@ from sqlalchemy import (
 from sqlalchemy import schema as sa_schema
 from sqlalchemy.orm import relationship
 from app.database import Base
+from app.output_crypto import EncryptedRunText
 
 
 def utcnow():
@@ -337,6 +338,8 @@ class Customer(Base):
     description = Column(Text, nullable=True)
     is_generic = Column(Boolean, default=False, nullable=False)
     is_paused = Column(Boolean, default=False, nullable=False)
+    # When set while paused, the folder resumes by itself at this time (see job_versions.release_expired_holds).
+    state_revert_at = Column(DateTime(timezone=True), nullable=True)
 
     # Customer-level defaults inherited by jobs unless overridden on the job
     default_script_folder = Column(String(500), nullable=True)
@@ -432,6 +435,8 @@ class Job(Base):
     # Execution controls & Pause support (is_enabled=False pauses the job)
     timeout_seconds = Column(Integer, default=3600, nullable=False)
     is_enabled = Column(Boolean, default=True, nullable=False)
+    # When set while paused, the job resumes by itself at this time (see job_versions.release_expired_holds).
+    state_revert_at = Column(DateTime(timezone=True), nullable=True)
     max_retries = Column(Integer, default=0, nullable=False)
     retry_delay_seconds = Column(Integer, default=10, nullable=False)
     alert_email = Column(String(500), nullable=True)  # Job-level error email(s); falls back to Customer.alert_email if blank
@@ -569,6 +574,24 @@ class JobRevision(Base):
     prev_hash = Column(String(64), nullable=True)
     row_hash = Column(String(64), nullable=True)
     chain_keyed = Column(Boolean, nullable=True)
+
+
+class ScriptFilePin(Base):
+    """
+    The hash of a job's script FILE that goes with one version of the job (JOB_SCRIPT_FILE_PIN). Written when a
+    version with a script_path is approved (or, with approval off, by the version's first run); a run whose file
+    differs is refused. One row per job.
+    """
+    __tablename__ = "script_file_pins"
+
+    id = Column(Integer, primary_key=True)
+    job_id = Column(Integer, nullable=False, unique=True, index=True)
+    job_version = Column(Integer, nullable=False)
+    script_path = Column(String(1000), nullable=True)   # the file's resolved path when the hash was taken
+    sha256 = Column(String(64), nullable=True)          # None: the file could not be read when it was approved
+    source = Column(String(20), nullable=False, default="approved")   # approved / first_run
+    approved_by = Column(String(120), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class ConfigRevision(Base):
@@ -713,7 +736,7 @@ class JobRun(Base):
     queue_name = Column(String(100), nullable=True)
     executed_on_server = Column(String(255), nullable=True)
     executed_as_user = Column(String(200), nullable=True)
-    runtime_params = Column(Text, nullable=True)  # JSON object of resolved prompt parameters
+    runtime_params = Column(EncryptedRunText("runtime_params"), nullable=True)  # JSON object of resolved prompt parameters
 
     queued_at = Column(DateTime(timezone=True), nullable=True)
     started_at = Column(DateTime(timezone=True), nullable=True)
@@ -721,8 +744,9 @@ class JobRun(Base):
     duration_seconds = Column(Float, nullable=True)
 
     exit_code = Column(Integer, nullable=True)
-    stdout = Column(Text, nullable=True)
-    stderr = Column(Text, nullable=True)
+    # Encrypted at rest when RUN_OUTPUT_ENCRYPTION is on (app/output_crypto.py); plain text to every caller.
+    stdout = Column(EncryptedRunText("stdout"), nullable=True)
+    stderr = Column(EncryptedRunText("stderr"), nullable=True)
     error_message = Column(Text, nullable=True)
     sla_alert_sent = Column(Boolean, default=False, nullable=False)
     parent_run_id = Column(Integer, nullable=True, index=True)

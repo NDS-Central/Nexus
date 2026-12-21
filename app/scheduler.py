@@ -2570,17 +2570,53 @@ class JobSchedulerEngine:
             # The script text that will actually run, fingerprinted: the file's bytes for a script on disk, the
             # filled-in text for inline code. The definition hash alone only covers the path.
             script_hash: Optional[str] = None
-            if raw_script_content:
-                script_hash = sha256_text(raw_script_content)
-            elif raw_script_path:
+            located_file: Optional[Path] = None
+            if raw_script_path:
+                # The executor runs the file when there is a path, whatever else the job carries.
                 try:
                     from app.executor import _locate_disk_script
                     located = _locate_disk_script(raw_script_path, effective_script_folder)
                     if located.is_file():
+                        located_file = located
                         script_hash = sha256_file(located)
                 except Exception:
                     script_hash = None
+            if script_hash is None and raw_script_content and not raw_script_path:
+                script_hash = sha256_text(raw_script_content)
             run_rec.script_sha256 = script_hash
+
+            # Script file pin (JOB_SCRIPT_FILE_PIN): the file must be the one approved for this job version (or,
+            # with approval off, the one the version's first run saw). Paths built from {{variables}} and files
+            # that are not on this server are not pinned. The executor checks the hash again as it starts.
+            expected_file_hash: Optional[str] = None
+            if (settings.JOB_SCRIPT_FILE_PIN and located_file is not None and effective_exec_mode == "local"
+                    and "{{" not in (job.script_path or "")):
+                from app.models import ScriptFilePin
+                pin = db.query(ScriptFilePin).filter(ScriptFilePin.job_id == job.id).first()
+                current = pin is not None and pin.job_version == job.version and pin.script_path == str(located_file)
+                if settings.JOB_CHANGE_APPROVAL_REQUIRED:
+                    if not current or not pin.sha256:
+                        raise RunRefused(
+                            "The script file has no approved fingerprint for this version of the job (JOB_SCRIPT_FILE_PIN). "
+                            "The run was not started. Have the job approved again (any approved change records the file as it is now)."
+                        )
+                    expected_file_hash = pin.sha256
+                elif current and pin.sha256:
+                    expected_file_hash = pin.sha256
+                elif script_hash:
+                    if pin is None:
+                        pin = ScriptFilePin(job_id=job.id)
+                        db.add(pin)
+                    pin.job_version, pin.script_path, pin.sha256 = job.version, str(located_file), script_hash
+                    pin.source, pin.approved_by, pin.created_at = "first_run", None, datetime.now(timezone.utc)
+                    expected_file_hash = script_hash
+                if expected_file_hash and script_hash != expected_file_hash:
+                    raise RunRefused(
+                        "The script file is not the one that was approved for this version of the job (its SHA-256 "
+                        f"is {script_hash[:16] if script_hash else 'unreadable'}..., expected {expected_file_hash[:16]}...). "
+                        "The run was not started. Save and approve the job again to accept the new file."
+                    )
+            prep["expected_script_sha256"] = expected_file_hash
 
             # 5. Inject Triggered File details if File Arrival Trigger
             triggered_file = run_rec.triggered_file
@@ -2636,6 +2672,8 @@ class JobSchedulerEngine:
             run_rec.error_message = result.error_message
             run_rec.executed_on_server = result.executed_on_server
             run_rec.executed_as_user = result.executed_as_user
+            if getattr(result, "script_file_sha256", None):
+                run_rec.script_sha256 = result.script_file_sha256   # the file as hashed when the run started
 
             info = {"job_name": f"job-{job_id}", "on_success": [], "on_failure": []}
             if target_job:
@@ -2703,9 +2741,15 @@ class JobSchedulerEngine:
         rewritten whole, which is always correct. The cursor is updated to match what these updates will store.
         """
         updates: Dict[str, Any] = {}
+        # With RUN_OUTPUT_ENCRYPTION on the stored value is one encrypted blob, which SQL cannot append to:
+        # always rewrite it whole. A change of the setting mid-run also forces one whole rewrite.
+        encrypting = bool(settings.RUN_OUTPUT_ENCRYPTION)
+        if cursor is not None and cursor.get("_enc") != encrypting:
+            cursor.clear()
+            cursor["_enc"] = encrypting
         for key, column in (("stdout", JobRun.stdout), ("stderr", JobRun.stderr)):
             text = snap[key] or ""
-            prev = cursor.get(key) if cursor is not None else None
+            prev = cursor.get(key) if cursor is not None and not encrypting else None
             if prev is not None and len(text) >= prev[0] and (prev[0] == 0 or text[max(0, prev[0] - len(prev[1])):prev[0]] == prev[1]):
                 if len(text) > prev[0]:
                     updates[key] = func.coalesce(column, "") + text[prev[0]:]
@@ -2805,6 +2849,7 @@ class JobSchedulerEngine:
                         secrets_to_redact=prep["secrets"],
                         run_id=run_record_id,
                         job_id=job_id,
+                        expected_script_sha256=prep.get("expected_script_sha256"),
                     )
                 finally:
                     sync_task.cancel()

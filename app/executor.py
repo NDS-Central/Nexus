@@ -342,8 +342,39 @@ class WindowsJobObject:
         self.handle = None
 
 
+# JOB_LOWER_PRIORITY: how much lower than the server a job process runs (POSIX nice increment).
+JOB_NICE_INCREMENT = 5
+
+
+def job_spawn_priority_kwargs(is_windows: bool) -> Dict[str, Any]:
+    """Process-creation arguments that start a job below normal priority (see JOB_LOWER_PRIORITY)."""
+    if not settings.JOB_LOWER_PRIORITY:
+        return {}
+    if is_windows:
+        return {"creationflags": getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)}
+    return {"preexec_fn": _posix_resource_limits}
+
+
+def file_sha256(path: Path) -> Optional[str]:
+    """SHA-256 of a file's bytes, or None when it cannot be read."""
+    import hashlib
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def _posix_resource_limits() -> None:
-    """Runs in the child before the job starts (POSIX): the optional memory and process-count limits."""
+    """Runs in the child before the job starts (POSIX): lower priority and the optional memory and process-count limits."""
+    if settings.JOB_LOWER_PRIORITY:
+        try:
+            os.nice(JOB_NICE_INCREMENT)
+        except Exception:
+            pass
     try:
         import resource
         if settings.JOB_MAX_MEMORY_MB > 0:
@@ -784,6 +815,8 @@ class ExecutionResult:
         self.error_message: Optional[str] = None
         self.executed_on_server: str = "localhost"
         self.executed_as_user: str = getpass.getuser()
+        # Hash of the script FILE as read when the run started (None for inline code or a file not read here).
+        self.script_file_sha256: Optional[str] = None
 
 
 # The server's own secrets (loaded from .env into os.environ). Job scripts must never inherit these: a script
@@ -1325,6 +1358,7 @@ async def run_script(
     secrets_to_redact: Optional[List[str]] = None,
     run_id: Optional[int] = None,
     job_id: Optional[int] = None,
+    expected_script_sha256: Optional[str] = None,
 ) -> ExecutionResult:
     """
     Executes a script locally or on a remote server (WinRM, SSH, or Remote Agent),
@@ -1336,6 +1370,7 @@ async def run_script(
     result.status = "running"
     run_dir: Optional[Path] = None
     shell_line: Optional[str] = None  # set only for a local Windows batch job (launched through cmd /c)
+    target_script = ""                # the script file or temp file a local run executes
     job_object: Optional[WindowsJobObject] = None
     stopper: Optional[_OnceStopper] = None
     force_kill_leftovers = False
@@ -1708,11 +1743,25 @@ async def run_script(
             result.error_message = f"Execution cancelled by {_cancelled_by()} before launch."
             return result
 
+        # The script file is hashed here, as close to starting it as this process can get. A pinned job
+        # (JOB_SCRIPT_FILE_PIN) is refused when the file is not the one that was approved.
+        if script_path and mode == "local" and target_script:
+            actual_hash = await asyncio.to_thread(file_sha256, Path(target_script))
+            result.script_file_sha256 = actual_hash
+            if expected_script_sha256 and actual_hash != expected_script_sha256:
+                raise PermissionError(
+                    "The script file changed after the job version was approved or first run "
+                    f"(expected SHA-256 {expected_script_sha256[:16]}..., found {(actual_hash or 'unreadable')[:16]}...). "
+                    "The run was not started. Save and approve the job again to accept the new file."
+                )
+
         popen_kwargs: Dict[str, Any] = {}
         if not IS_WINDOWS:
             popen_kwargs["start_new_session"] = True
-            if settings.JOB_MAX_MEMORY_MB > 0 or settings.JOB_MAX_PROCESSES > 0:
+            if settings.JOB_MAX_MEMORY_MB > 0 or settings.JOB_MAX_PROCESSES > 0 or settings.JOB_LOWER_PRIORITY:
                 popen_kwargs["preexec_fn"] = _posix_resource_limits
+        else:
+            popen_kwargs.update(job_spawn_priority_kwargs(True))
 
         spawn_kwargs: Dict[str, Any] = dict(
             stdin=asyncio.subprocess.PIPE if stdin_payload is not None else None,

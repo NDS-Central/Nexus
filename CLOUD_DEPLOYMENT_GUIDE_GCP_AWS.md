@@ -749,6 +749,13 @@ Do not use SQLite in a container: the file is lost when the container is replace
 - [ ] Restrict who can push to the release branch and who can edit the Cloud Build trigger; keep "Require approval before build executes" on the trigger.
 - [ ] Set the `_PYTHON_IMAGE` trigger substitution to the base image pinned by digest; `gcp/cloudbuild.yaml` refuses to build without it.
 
+### What CI covers beyond the offline suite
+
+- `postgres-smoke` runs `test_remaining_postgres_smoke.py` against a PostgreSQL service container (schema creation, `init_db` twice, a run with an out-of-range exit code and NUL characters in its output). The rest of the offline suite uses a temporary SQLite database, so it is not run on PostgreSQL. Locally: set `NEXUS_TEST_POSTGRES_URL` to an empty, disposable database.
+- `mypy` type-checks `app/` (`mypy.ini`) as an advisory job (`continue-on-error`); do not make it a required check until the findings are cleared.
+- The tests are standalone scripts run by `run_tests.py`, not pytest modules, so pytest collection is deliberately not used.
+- `battery_tests.py` (the live battery) is **not** in CI: it drives a running server at `http://localhost:8080` and needs an administrator sign-in, so it cannot run without credentials. Run it by hand against a staging server after a deploy.
+
 ---
 
 ## 7. Backup, Recovery and Monitoring
@@ -778,6 +785,10 @@ GRANT  SELECT, INSERT ON audit_logs, run_ledger, job_revisions, config_revisions
 GRANT  UPDATE (chain_index, prev_hash, row_hash, chain_keyed, exported_at) ON audit_logs, run_ledger TO scheduler_app;
 GRANT  UPDATE (chain_index, prev_hash, row_hash, chain_keyed, redacted_at, redacted_by, snapshot) ON job_revisions TO scheduler_app;
 ```
+The server also installs a trigger on `job_revisions` that refuses DELETE and any UPDATE except to `snapshot`, `redacted_at` and `redacted_by` (and, once, the chain columns of a row not yet sealed). It is created when the server starts as the table owner; a restricted role cannot create it, so run one start (or upgrade) as the owner role. The trigger does not stop the owner or a superuser, who can drop it; the chain still reports what they change.
+
+**Encrypting run output (optional).** `RUN_OUTPUT_ENCRYPTION=true` encrypts run stdout, stderr and prompt values (`job_runs`) with the vault master key. Rows written before or after switching it stay readable. While it is on: SQL cannot search that text (no `LIKE`/reporting over output), stored output is about 40% larger, long runs rewrite their whole output at each live sync instead of appending, and losing the master key loses the output. Script text, arguments and variables are not covered (use the vault); keep disk or database encryption (BitLocker / CMEK) as the baseline.
+
 Limits to plan for: pruning the run ledger after `RUN_LEDGER_RETENTION_DAYS` deletes rows, so run that with a separate maintenance role that has `DELETE` on `run_ledger` (set `RUN_LEDGER_RETENTION_DAYS=0` for the server and prune on a schedule with that role), and administrators' *redact* actions on job versions need the `snapshot` column grant above. Give your security team, not the application account, ownership of these tables, and send PostgreSQL's own audit log (pgAudit) to the SIEM. Test the grants on the restore-test copy first.
 
 **Monitoring.** `/health` answers HTTP 200 with `"status": "ok"` only when the database is reachable, start-up completed and the scheduler loop is turning; otherwise 503 with the reasons. Point the platform at it:

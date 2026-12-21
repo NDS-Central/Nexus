@@ -216,7 +216,59 @@ def record_revision(
     )
     db.add(rev)
     mark_revision_pending(db)
+    try:
+        sync_script_file_pin(db, job, action, approved=bool(rev.approved_by))
+    except Exception as exc:  # pragma: no cover - the pin must never block a version being written
+        logger.warning("Could not update the script file pin of job %s: %s", job.id, exc)
     return rev
+
+
+def pinnable_script_file(db, job: Job):
+    """The job's script file on this server when it can be pinned (a plain path to a file that exists here), else None."""
+    from app.models import Customer
+    path = (job.script_path or "").strip()
+    if not path or "{{" in path:
+        return None
+    from app.executor import _locate_disk_script
+    folder = None
+    if job.customer_id:
+        cust = db.query(Customer).filter(Customer.id == job.customer_id).first()
+        folder = cust.default_script_folder if cust else None
+    if folder and "{{" in folder:
+        return None
+    located = _locate_disk_script(path, folder)
+    return located if located.is_file() else None
+
+
+def sync_script_file_pin(db, job: Job, action: str, approved: bool) -> None:
+    """
+    Keeps the script-file pin (hash of the file that goes with this job version) in step with the versions. An
+    approved version records the file's hash as it is now; a pause, resume or move carries the pin to the new
+    version; other versions leave it behind (stale), so the next run establishes it (approval off) or is
+    refused (approval on).
+    """
+    from app.executor import file_sha256
+    from app.models import ScriptFilePin
+    pin = db.query(ScriptFilePin).filter(ScriptFilePin.job_id == job.id).first()
+    if action == "deleted" or not (job.script_path or "").strip():
+        if pin is not None:
+            db.delete(pin)
+        return
+    if approved:
+        located = pinnable_script_file(db, job)
+        if located is None and "{{" in (job.script_path or ""):
+            if pin is not None:
+                db.delete(pin)
+            return
+        digest = file_sha256(located) if located is not None else None
+        if pin is None:
+            pin = ScriptFilePin(job_id=job.id)
+            db.add(pin)
+        pin.job_version, pin.script_path, pin.sha256 = job.version, (str(located) if located else None), digest
+        pin.source, pin.approved_by, pin.created_at = "approved", None, utcnow()
+        return
+    if pin is not None and action in ("paused", "resumed", "moved"):
+        pin.job_version = job.version
 
 
 def lifetime_revisions(db, job_id: int):
@@ -434,6 +486,47 @@ def hold_needs_approval(revert_at: Optional[datetime]) -> bool:
     return when - datetime.now(timezone.utc) > timedelta(hours=settings.PAUSE_UNAPPROVED_MAX_HOURS)
 
 
+def _release_expired_job_pauses(session, now) -> int:
+    """Resumes the jobs whose pause has an auto-resume time that has come, each as a 'resumed' version of the job."""
+    from sqlalchemy import update as sql_update
+    from app.scheduler import calculate_job_next_run
+    from app.security import log_audit_event
+
+    released = 0
+    for job in session.query(Job).filter(Job.state_revert_at.isnot(None), Job.state_revert_at <= now).all():
+        job_id, job_name = job.id, job.name
+        if job.is_enabled:
+            job.state_revert_at = None   # already back by hand; just clear the stale timer
+            session.commit()
+            continue
+        before = job_snapshot(job)
+        claimed = session.execute(
+            sql_update(Job).where(Job.id == job_id, Job.state_revert_at.isnot(None), Job.is_enabled == False)  # noqa: E712
+            .values(is_enabled=True, state_revert_at=None)
+        ).rowcount
+        if not claimed:
+            session.rollback()
+            continue
+        session.expire(job)
+        job = session.query(Job).filter(Job.id == job_id).first()
+        if job.schedule_type in ("cron", "interval", "daily"):
+            job.next_run_at = calculate_job_next_run(session, job)
+        record_revision(
+            session, job, "resumed", before=before, author={"username": "system (auto-resume)"},
+            note="Auto-resume time reached.",
+        )
+        supersede_pending(session, job_id)
+        log_audit_event(
+            session, None, "JOB_RESUMED", "job", job_name,
+            f"Auto-resume time reached; job state returned to Active (version {job.version})", commit=False,
+            before={"is_enabled": False}, after={"is_enabled": True}, actor_name="system (auto-resume)",
+        )
+        session.commit()
+        released += 1
+        state_change_alert(None, "Job", job_name, "active (auto-resume)", "Auto-resume time reached")
+    return released
+
+
 def release_expired_holds(db=None) -> int:
     """
     Ends the pauses and switched-off windows whose auto-resume time has come (state_revert_at), each with a
@@ -442,7 +535,7 @@ def release_expired_holds(db=None) -> int:
     """
     from sqlalchemy import update as sql_update
     from app.database import SessionLocal
-    from app.models import BatchQueue, MaintenanceWindow
+    from app.models import BatchQueue, Customer, MaintenanceWindow
     from app.security import log_audit_event
 
     own = db is None
@@ -452,6 +545,7 @@ def release_expired_holds(db=None) -> int:
         now = utcnow()
         for object_type, model, column, audit_action, what, label in (
             ("queue", BatchQueue, "is_paused", "QUEUE_RESUMED", "Batch queue", "active"),
+            ("customer", Customer, "is_paused", "CUSTOMER_RESUMED", "Client Folder", "active"),
             ("maintenance_window", MaintenanceWindow, "is_active", "MAINTENANCE_WINDOW_TOGGLED", "Blackout window", "ON"),
         ):
             spec = GOVERNED_TYPES.get(object_type)
@@ -474,6 +568,9 @@ def release_expired_holds(db=None) -> int:
                     session.rollback()
                     continue
                 session.expire(rec)
+                if object_type == "customer":
+                    from app.api.customers import skip_catchup_after_resume
+                    skip_catchup_after_resume(session, rec_id)   # no catch-up burst for what came due while paused
                 record_config_revision(
                     session, object_type, rec_id, rec_name, "resumed", before=before, after=spec.snapshot(session, rec),
                     author={"username": "system (auto-resume)"}, note="Auto-resume time reached.",
@@ -491,6 +588,7 @@ def release_expired_holds(db=None) -> int:
                     except Exception:  # pragma: no cover
                         pass
                 state_change_alert(None, what, rec_name, label + " (auto-resume)", "Auto-resume time reached")
+        released += _release_expired_job_pauses(session, now)
     except Exception as exc:
         try:
             session.rollback()

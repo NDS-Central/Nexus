@@ -376,6 +376,11 @@ def test_no_inline_script():
     main_py = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
     csp = re.search(r'"script-src ([^"]*)"', main_py)
     check("C32: the Content-Security-Policy script-src has no 'unsafe-inline'", bool(csp) and "unsafe-inline" not in csp.group(1), csp.group(1) if csp else "")
+    sty = re.search(r'"style-src ([^"]*)"', main_py)
+    check("C34: the Content-Security-Policy style-src has no 'unsafe-inline'", bool(sty) and "unsafe-inline" not in sty.group(1), sty.group(1) if sty else "")
+    check("C34: index.html has no style= attribute and no <style> element", not re.search(r"<[a-zA-Z][^>]*\sstyle\s*=|<style[\s>]", HTML), "")
+    check("C34: app.js has no style= in built markup, setAttribute('style') or cssText",
+          not re.search(r"""\sstyle\s*=\s*["'\\]|<style[\s>]|setAttribute\(\s*["']style["']|cssText""", JS), "")
 
 
 def main():

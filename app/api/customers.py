@@ -10,7 +10,8 @@ from app.audit import snapshot_columns
 from app.config import PROJECT_DIR, settings
 from app.database import get_db
 from app.job_versions import (
-    PENDING_APPROVAL_RESPONSES, GovernedType, author_of, check_retention_floor, governed_change, is_pending_response, job_snapshot, record_config_revision,
+    PENDING_APPROVAL_RESPONSES, GovernedType, author_of, check_retention_floor, governed_change, hold_needs_approval,
+    is_pending_response, job_snapshot, parse_revert_at, record_config_revision,
     record_revision, register_governed_type, state_change_alert, supersede_pending_object,
 )
 from app.models import (
@@ -197,8 +198,21 @@ def apply_customer_change(db: Session, kind: str, cust: Optional[Customer], payl
 
     if kind == "update":
         updates = {k: v for k, v in payload.items() if k in Customer.__table__.columns.keys()}
-        for forbidden in ("id", "is_generic", "created_at", "updated_at", "is_paused"):
+        for forbidden in ("id", "is_generic", "created_at", "updated_at"):
             updates.pop(forbidden, None)
+        # is_paused / state_revert_at only arrive from a pause that was saved for approval (the routes take them
+        # out of an ordinary edit and handle them through _pause_or_request).
+        if "is_paused" in updates:
+            updates["is_paused"] = bool(updates["is_paused"])
+        else:
+            updates.pop("state_revert_at", None)
+        if isinstance(updates.get("state_revert_at"), str):
+            # Approval may come after the time passed; then the hold simply ends at the next check.
+            raw = updates["state_revert_at"]
+            when = datetime.fromisoformat(raw.replace("Z", "+00:00")) if raw else None
+            updates["state_revert_at"] = when.replace(tzinfo=timezone.utc) if (when and when.tzinfo is None) else when
+        if updates.get("is_paused") is False:
+            updates["state_revert_at"] = None
         for required in ("name", "code", "default_execution_mode"):
             if required in updates and (updates[required] is None or not str(updates[required]).strip()):
                 raise HTTPException(status_code=400, detail=f"'{required}' cannot be empty.")
@@ -282,7 +296,7 @@ register_governed_type(GovernedType(
     snapshot=customer_snapshot, apply=apply_customer_change,
     display_name=lambda cust: cust.name,
     governed_kinds=frozenset({"update", "delete"}),
-    governed_fields=EXECUTION_DEFAULT_FIELDS,
+    governed_fields=EXECUTION_DEFAULT_FIELDS | {"is_paused"},
     customer_of=lambda cust: cust.id,
     audit_prefix="CUSTOMER",
 ))
@@ -343,7 +357,9 @@ def update_customer(
     if wanted_pause is not None and bool(wanted_pause) != bool(cust.is_paused):
         if not principal.has_permission("operate"):
             raise HTTPException(status_code=403, detail="Pausing or resuming a Client Folder needs the 'operate' permission.")
-        _set_customer_pause(db, principal, cust, bool(wanted_pause), None)
+        pending = _pause_or_request(db, principal, cust, bool(wanted_pause), None, None)
+        if pending is not None:
+            return pending
         db.refresh(cust)
     if not updates:
         return _to_customer_resp(db, cust)
@@ -356,24 +372,52 @@ def update_customer(
     return _to_customer_resp(db, result)
 
 
-def _set_customer_pause(db: Session, principal: Principal, cust: Customer, paused: bool, reason: Optional[str]) -> None:
+def skip_catchup_after_resume(db: Session, customer_id: int) -> int:
+    """
+    Jobs that came due while the folder was paused would otherwise look overdue and fire a catch-up run the
+    moment it resumes. Moves each to its next regular occurrence (no commit); returns how many were moved.
+    """
+    from app.scheduler import calculate_job_next_run
+    moved = 0
+    now = datetime.now(timezone.utc)
+    for job in db.query(Job).filter(Job.customer_id == customer_id, Job.is_enabled == True).all():  # noqa: E712
+        if job.schedule_type not in ("cron", "interval", "daily") or job.next_run_at is None:
+            continue
+        due = job.next_run_at if job.next_run_at.tzinfo else job.next_run_at.replace(tzinfo=timezone.utc)
+        if due < now:
+            job.next_run_at = calculate_job_next_run(db, job)
+            moved += 1
+    db.flush()
+    return moved
+
+
+def _pause_or_request(db: Session, principal: Principal, cust: Customer, paused: bool, reason: Optional[str],
+                      revert_at: Optional[datetime]):
+    """
+    Pauses or resumes a Client Folder. With change approval on, a pause that has no auto-resume time (or one
+    further away than PAUSE_UNAPPROVED_MAX_HOURS) is saved as a change request and nothing changes yet: the
+    202 response is returned. Resuming never needs approval. Returns None when the state was set directly.
+    """
+    if paused and hold_needs_approval(revert_at):
+        result = governed_change(
+            db, principal, "customer", "update", cust,
+            {"is_paused": True, "state_revert_at": revert_at.isoformat() if revert_at else None}, note=reason,
+            audit_action="CUSTOMER_PAUSED", audit_detail="Client Folder pause approved" + (f"; reason: {reason}" if reason else ""),
+        )
+        return result if is_pending_response(result) else None
+    _set_customer_pause(db, principal, cust, paused, reason, revert_at)
+    return None
+
+
+def _set_customer_pause(db: Session, principal: Principal, cust: Customer, paused: bool, reason: Optional[str],
+                        revert_at: Optional[datetime] = None) -> None:
     before = customer_snapshot(db, cust)
     cust.is_paused = paused
+    cust.state_revert_at = revert_at if paused else None
     db.flush()
     skipped_catchup = 0
     if not paused:
-        # Jobs that came due while the folder was paused would otherwise look overdue and fire a catch-up run
-        # the moment it resumes. Move each to its next regular occurrence and say so in the audit entry.
-        from app.scheduler import calculate_job_next_run
-        now = datetime.now(timezone.utc)
-        for job in db.query(Job).filter(Job.customer_id == cust.id, Job.is_enabled == True).all():  # noqa: E712
-            if job.schedule_type not in ("cron", "interval", "daily") or job.next_run_at is None:
-                continue
-            due = job.next_run_at if job.next_run_at.tzinfo else job.next_run_at.replace(tzinfo=timezone.utc)
-            if due < now:
-                job.next_run_at = calculate_job_next_run(db, job)
-                skipped_catchup += 1
-        db.flush()
+        skipped_catchup = skip_catchup_after_resume(db, cust.id)
     after = customer_snapshot(db, cust)
     record_config_revision(
         db, "customer", cust.id, cust.name, "paused" if paused else "resumed",
@@ -382,14 +426,18 @@ def _set_customer_pause(db: Session, principal: Principal, cust: Customer, pause
     log_audit_event(
         db, principal, "CUSTOMER_PAUSED" if paused else "CUSTOMER_RESUMED", "customer", cust.name,
         f"Customer folder set to {'Paused' if paused else 'Active'}" + (f"; reason: {reason}" if reason else "")
-        + (f"; {skipped_catchup} job(s) that came due while paused were moved to their next scheduled time (no catch-up run)" if skipped_catchup else ""),
+        + (f"; {skipped_catchup} job(s) that came due while paused were moved to their next scheduled time (no catch-up run)" if skipped_catchup else "")
+        + (f"; resumes automatically at {revert_at.isoformat(timespec='minutes')}" if paused and revert_at else ""),
         commit=False, before={"is_paused": not paused}, after={"is_paused": paused},
     )
     db.commit()
-    state_change_alert(principal, "Client Folder", cust.name, "PAUSED" if paused else "active", reason)
+    state_change_alert(
+        principal, "Client Folder", cust.name, "PAUSED" if paused else "active",
+        (reason or "") + (f" (resumes automatically at {revert_at.isoformat(timespec='minutes')})" if paused and revert_at else "") or None,
+    )
 
 
-@router.post("/{customer_id}/toggle-pause", response_model=CustomerResponse)
+@router.post("/{customer_id}/toggle-pause", response_model=CustomerResponse, responses=PENDING_APPROVAL_RESPONSES)
 def toggle_customer_pause(
     customer_id: int,
     request: Request,
@@ -412,8 +460,13 @@ def toggle_customer_pause(
         raise HTTPException(status_code=400, detail="'paused' must be true or false.")
     target = (not cust.is_paused) if wanted is None else wanted
     reason = str((body or {}).get("reason") or "").strip()[:300] or None
+    revert_at = parse_revert_at(body)
+    if revert_at is not None and not target:
+        raise HTTPException(status_code=400, detail="An auto-resume time only applies when pausing.")
     if target != bool(cust.is_paused):
-        _set_customer_pause(db, principal, cust, target, reason)
+        pending = _pause_or_request(db, principal, cust, target, reason, revert_at)
+        if pending is not None:
+            return pending
         db.refresh(cust)
     return _to_customer_resp(db, cust)
 

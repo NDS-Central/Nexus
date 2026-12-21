@@ -162,6 +162,7 @@ async def run_browser_checks(debug_port, base_url, res):
     axe_src = AXE_PATH.read_text(encoding="utf-8")
     async with websockets.connect(page["webSocketDebuggerUrl"], max_size=None) as ws:
         counter = 0
+        browser_msgs = []  # console/log entries pushed by the browser, checked for CSP violations at the end
 
         async def cdp(method, params=None):
             nonlocal counter
@@ -172,6 +173,10 @@ async def run_browser_checks(debug_port, base_url, res):
                 msg = json.loads(await asyncio.wait_for(ws.recv(), 120))
                 if msg.get("id") == my_id:
                     return msg
+                if msg.get("method") == "Log.entryAdded":
+                    browser_msgs.append(msg["params"]["entry"].get("text", ""))
+                elif msg.get("method") == "Runtime.consoleAPICalled":
+                    browser_msgs.append(" ".join(str(a.get("value", a.get("description", ""))) for a in msg["params"].get("args", [])))
 
         async def ev(js):
             r = await cdp("Runtime.evaluate", {"expression": js, "awaitPromise": True, "returnByValue": True})
@@ -196,6 +201,8 @@ async def run_browser_checks(debug_port, base_url, res):
                 print(f"        {v['impact']:9} {v['id']:28} {v['target']}  {v['msg']}")
 
         await cdp("Page.enable")
+        await cdp("Log.enable")
+        await cdp("Runtime.enable")
         await cdp("Network.enable")
         await cdp("Network.setCacheDisabled", {"cacheDisabled": True})
         await cdp("Page.navigate", {"url": base_url + "/"})
@@ -307,6 +314,13 @@ async def run_browser_checks(debug_port, base_url, res):
             res.check(await ev(f"document.getElementById('{dlg}').classList.contains('hidden')"), f"Escape closes dialog [{label}]")
             res.check(not await ev("document.querySelector('main').hasAttribute('inert')"), f"page re-enabled after [{label}]")
             await ev(f"document.getElementById('{dlg}').classList.add('hidden'); 1")
+
+        # ---- CSP: the page is served by the real app with its real Content-Security-Policy header ----
+        header = httpx.get(base_url + "/", timeout=10).headers.get("content-security-policy", "")
+        style_src = next((d for d in header.split(";") if d.strip().startswith("style-src")), "")
+        res.check(bool(style_src) and "unsafe-inline" not in style_src, "served CSP style-src has no 'unsafe-inline'", style_src)
+        csp_hits = [m for m in browser_msgs if "Content Security Policy" in m or "Content-Security-Policy" in m]
+        res.check(not csp_hits, "no CSP violations reported in the browser console", "; ".join(csp_hits[:3]))
 
 
 def main():
