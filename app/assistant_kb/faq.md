@@ -280,7 +280,7 @@ Define default server names, script/watch/archive folders, domain accounts, queu
 
 Two supported options:
 
-1. **IIS Reverse Proxy (Recommended when sharing a Windows Server with existing IIS/HSTS sites):** Keep NexusOrchestrator listening locally on HTTP (e.g. `127.0.0.1:8091`) and add an IIS HTTPS site binding (e.g. port `443` or custom port `8090`) using your server's domain certificate with IIS URL Rewrite + Application Request Routing (ARR) forwarding to `http://127.0.0.1:8091`. Tip: When using a non-443 HTTPS port like `8090`, always include `https://` explicitly in the browser URL.
+1. **IIS Reverse Proxy (Recommended when sharing a Windows Server with existing IIS/HSTS sites):** Keep NexusOrchestrator listening locally on HTTP (e.g. `127.0.0.1:8091`) and add an IIS HTTPS site binding (e.g. port `443` or custom port `8090`) using your server's domain certificate with IIS URL Rewrite + Application Request Routing (ARR) forwarding to `http://127.0.0.1:8091`. Tip: When using a non-443 HTTPS port like `8090`, always include `https://` explicitly in the browser URL. Give the IIS site its own folder that holds only `web.config` (for example `C:\inetpub\nexus-proxy`), not the install folder: the install folder is locked down, so IIS cannot read a `web.config` there and shows `HTTP 500.19` (insufficient permissions). Do not set `SSL_CERTFILE`/`SSL_KEYFILE` when a proxy is in front: the app would then serve TLS itself and IIS's plain-HTTP forwarding would be dropped.
 
 2. **Direct Native TLS:** Set `SSL_CERTFILE` and `SSL_KEYFILE` in `.env` (helper script: `enable_https_windows.ps1`).
 
