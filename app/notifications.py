@@ -13,7 +13,7 @@ import httpx
 from app.config import settings
 from app.database import get_db_context
 from app.models import AuditLog, Credential, Customer, Job, JobRun
-from app.security import vault_crypto
+from app.security import credential_context, vault_crypto
 
 logger = logging.getLogger("scheduler.notifications")
 
@@ -62,6 +62,29 @@ def parse_sms_numbers(raw: Optional[str]) -> List[str]:
     return result
 
 
+def _one_line(value: Any, limit: int = 200) -> str:
+    """Text that is safe in a mail header or a one-line summary: no line breaks or other control characters.
+    A job or Client Folder name with a line break in it used to make building the message fail, and the
+    alert was dropped without a trace."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(value if value is not None else "")).strip()[:limit]
+
+
+def allowed_alert_domains() -> List[str]:
+    return [d.strip().lower().lstrip("@") for d in (settings.ALERT_ALLOWED_DOMAINS or "").replace(";", ",").split(",") if d.strip()]
+
+
+def split_allowed_recipients(addresses: List[str]) -> Tuple[List[str], List[str]]:
+    """(allowed, refused) by ALERT_ALLOWED_DOMAINS. With no list configured every address is allowed."""
+    domains = allowed_alert_domains()
+    if not domains:
+        return list(addresses), []
+    allowed, refused = [], []
+    for addr in addresses:
+        domain = addr.rsplit("@", 1)[-1].lower()
+        (allowed if any(domain == d or domain.endswith("." + d) for d in domains) else refused).append(addr)
+    return allowed, refused
+
+
 def resolve_alert_recipients(
     job_alert_email: Optional[str],
     customer_alert_email: Optional[str],
@@ -73,11 +96,16 @@ def resolve_alert_recipients(
       2. Client / Customer Folder's alert_email (if job's alert_email is blank)
       3. Optional system-wide SMTP_FALLBACK_TO (if neither job nor client has an address)
     """
-    job_addrs = parse_email_addresses(job_alert_email)
+    # An address typed on a job or a Client Folder must be in a domain the administrator allows (when a list
+    # is set): otherwise anyone who may edit a job could have its failures, and with them its output, mailed
+    # to an outside mailbox. The system fallback address is the administrator's own setting.
+    job_addrs, job_refused = split_allowed_recipients(parse_email_addresses(job_alert_email))
+    cust_addrs, cust_refused = split_allowed_recipients(parse_email_addresses(customer_alert_email))
+    for refused in (job_refused, cust_refused):
+        if refused:
+            logger.warning("Alert address(es) outside ALERT_ALLOWED_DOMAINS were not used: %s", ", ".join(refused))
     if job_addrs:
         return job_addrs, "job"
-
-    cust_addrs = parse_email_addresses(customer_alert_email)
     if cust_addrs:
         return cust_addrs, "client"
 
@@ -149,8 +177,8 @@ def _load_smtp_runtime_config(db) -> Dict[str, Any]:
     cred = db.query(Credential).filter(Credential.name == cred_name).first()
     if cred:
         try:
-            dec_pw = vault_crypto.decrypt_secret(cred.encrypted_secret) or ""
-            extra = vault_crypto.decrypt_json(cred.encrypted_extra)
+            dec_pw = vault_crypto.decrypt_secret(cred.encrypted_secret, credential_context(cred.id, "secret")) or ""
+            extra = vault_crypto.decrypt_json(cred.encrypted_extra, credential_context(cred.id, "extra"))
         except ValueError:
             dec_pw, extra = "", {}
         if cred.host and not cfg["host"]:
@@ -188,8 +216,8 @@ def _load_sms_runtime_config(db) -> Dict[str, Any]:
     cred = db.query(Credential).filter(Credential.name == cred_name).first()
     if cred:
         try:
-            dec_secret = vault_crypto.decrypt_secret(cred.encrypted_secret) or ""
-            extra = vault_crypto.decrypt_json(cred.encrypted_extra)
+            dec_secret = vault_crypto.decrypt_secret(cred.encrypted_secret, credential_context(cred.id, "secret")) or ""
+            extra = vault_crypto.decrypt_json(cred.encrypted_extra, credential_context(cred.id, "extra"))
         except ValueError:
             dec_secret, extra = "", {}
 
@@ -272,7 +300,10 @@ def _build_error_email_message(
 ) -> EmailMessage:
     status_upper = "TEST ALERT" if is_test else (status or "FAILED").upper()
     run_tag = f"Run #{run_id}" if run_id is not None else "Test Notification"
-    subject = f"[{settings.APP_NAME} {status_upper}] [{customer_code}] Job '{job_name}' ({run_tag})"
+    job_name = _one_line(job_name)
+    customer_code = _one_line(customer_code, 60)
+    customer_name = _one_line(customer_name)
+    subject = _one_line(f"[{settings.APP_NAME} {status_upper}] [{customer_code}] Job '{job_name}' ({run_tag})", 250)
 
     source_desc = {
         "job": "Job-Level Alert Email (Override)",
@@ -284,8 +315,16 @@ def _build_error_email_message(
     finished_str = finished_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if finished_at else "-"
     dur_str = f"{duration_seconds:.2f}s" if duration_seconds is not None else "-"
     exit_str = str(exit_code) if exit_code is not None else "-"
-    stderr_tail = (stderr or "").strip()[-4000:] or "(No stderr output)"
-    stdout_tail = (stdout or "").strip()[-2000:] or "(No stdout output)"
+    if settings.ALERT_INCLUDE_OUTPUT or is_test:
+        # Job output can hold customer data. It goes into the mail only when ALERT_INCLUDE_OUTPUT says so, and
+        # then with the obvious personal-data shapes (numbers that look like cards or SSNs, addresses) masked.
+        stderr_tail = _mask_for_alert((stderr or "").strip()[-4000:]) or "(No stderr output)"
+        stdout_tail = _mask_for_alert((stdout or "").strip()[-2000:]) or "(No stdout output)"
+    else:
+        stderr_tail = stdout_tail = (
+            "(Job output is not included in alerts on this server. Open the run in the console to read it. "
+            "ALERT_INCLUDE_OUTPUT=true includes the end of the output.)"
+        )
     diag_line = (error_message or "").strip() or ("Simulated test alert email." if is_test else "Job exited with an error status.")
     dash_line = f"\nDashboard URL : {settings.DASHBOARD_BASE_URL}" if settings.DASHBOARD_BASE_URL else ""
 
@@ -352,6 +391,14 @@ def _build_error_email_message(
     return msg
 
 
+def _mask_for_alert(text: str) -> str:
+    try:
+        from app.assistant import redact_run_text
+        return redact_run_text(text)
+    except Exception:
+        return text
+
+
 def _build_sms_text(
     *,
     customer_code: str,
@@ -367,11 +414,12 @@ def _build_sms_text(
     status_upper = "TEST" if is_test else (status or "FAILED").upper()
     run_tag = f"#{run_id}" if run_id is not None else "Test"
     exit_part = f" exit={exit_code}" if exit_code is not None else ""
-    snippet = ((error_message or "").strip() or (stderr or "").strip().splitlines()[-1:] or ["Job error"])
-    if isinstance(snippet, list):
-        snippet = snippet[0] if snippet else "Job error"
+    # Never the job's own output: a text message goes through an outside provider. The scheduler's own
+    # one-line reason (exit code, timeout, "not started because ...") is all it carries.
+    snippet = (error_message or "").strip() or "Job error"
     snippet_clean = re.sub(r"\s+", " ", str(snippet))[:110]
-    text = f"[{settings.APP_NAME} {status_upper}] [{customer_code}] {job_name} ({run_tag}{exit_part} on {server}): {snippet_clean}"
+    text = (f"[{settings.APP_NAME} {status_upper}] [{_one_line(customer_code, 40)}] {_one_line(job_name, 80)} "
+            f"({run_tag}{exit_part} on {_one_line(server, 60)}): {snippet_clean}")
     return text[:300]
 
 
@@ -431,6 +479,21 @@ def tls_verification_warnings() -> List[str]:
                    "messages can be intercepted. Prefer SMS_WEBHOOK_CA_BUNDLE for an internal certificate authority.")
     if settings.SMTP_ALLOW_PLAINTEXT_AUTH:
         out.append("SMTP_ALLOW_PLAINTEXT_AUTH=true: a mail login may be sent over an unencrypted connection.")
+    # The mail settings in force can come from the SMTP_RELAY vault credential, not only from the environment.
+    try:
+        with get_db_context() as db:
+            smtp_cfg = _load_smtp_runtime_config(db)
+            sms_cfg = _load_sms_runtime_config(db)
+    except Exception:
+        smtp_cfg, sms_cfg = {"enabled": settings.SMTP_ENABLED, "host": settings.SMTP_HOST,
+                             "use_tls": settings.SMTP_USE_TLS, "use_ssl": settings.SMTP_USE_SSL}, {}
+    if smtp_cfg.get("enabled") and smtp_cfg.get("host") and not (smtp_cfg.get("use_tls") or smtp_cfg.get("use_ssl")):
+        out.append("Alert mail is sent without encryption (neither STARTTLS nor SSL is on): what it says about "
+                   "failed jobs crosses the network readable. Set SMTP_USE_TLS=true (port 587) or SMTP_USE_SSL=true (port 465).")
+    webhook = str(sms_cfg.get("webhook_url") or settings.SMS_WEBHOOK_URL or "")
+    if settings.SMS_ENABLED and settings.SMS_PROVIDER == "webhook" and webhook.lower().startswith("http://"):
+        out.append("SMS_WEBHOOK_URL is http://: text alerts (and the webhook's token) would be sent unencrypted, "
+                   "so they are refused. Use an https:// address.")
     return out
 
 
@@ -504,6 +567,9 @@ async def _send_sms_async(
 
     elif provider == "webhook":
         url = sms_cfg["webhook_url"]
+        if not str(url).lower().startswith("https://") and not re.match(r"^http://(localhost|127\.0\.0\.1)([:/]|$)", str(url).lower()):
+            # The request carries the webhook's bearer token and the alert text.
+            raise RuntimeError("The SMS webhook address must be https:// (only a webhook on this machine may be http://).")
         headers = {"Content-Type": "application/json"}
         if sms_cfg.get("webhook_token"):
             headers["Authorization"] = f"Bearer {sms_cfg['webhook_token']}"
@@ -544,20 +610,101 @@ async def _send_sms_async(
 
 
 def _record_notification_audit(action: str, target_name: str, details: str) -> None:
+    """Goes through log_audit_event so the row is sealed into the hash chain like any other audit row."""
+    try:
+        from app.security import log_audit_event
+        with get_db_context() as db:
+            log_audit_event(
+                db, None, action, "notification", (target_name or "")[:200], details, commit=False,
+                actor_name="system-notifier",
+            )
+    except TypeError:
+        # log_audit_event without the actor_name parameter: record it as the system.
+        try:
+            from app.security import log_audit_event
+            with get_db_context() as db:
+                log_audit_event(db, None, action, "notification", (target_name or "")[:200], details, commit=False)
+        except Exception as exc:
+            logger.error(f"Could not write notification audit entry: {exc}")
+    except Exception as exc:
+        logger.error(f"Could not write notification audit entry: {exc}")
+
+
+# ==============================================================================
+# 3b. SECURITY AND OPERATIONS ALERTS (not tied to one job)
+# ==============================================================================
+# Audit actions that are mailed to SECURITY_ALERT_TO as soon as they are recorded. log_audit_event calls
+# queue_security_alert for every row it writes; anything not listed here is ignored.
+SECURITY_ALERT_ACTIONS = {
+    "AUDIT_CHAIN_BROKEN", "AUDIT_CHAIN_INCOMPLETE", "CREDENTIAL_SECRET_REVEALED", "STRICT_AUTH_CHANGED",
+    "LOGIN_THROTTLED", "ACCOUNT_LOCKED", "JOB_CHANGE_SELF_APPROVAL_BLOCKED", "AGENT_AUTH_FAILED",
+    "USER_CREATED", "USER_ROLE_RAISED", "API_KEY_CREATED", "ISOLATION_CRITICAL", "SCHEDULER_LEASE_LOST",
+    "SCHEDULER_STALLED", "LICENSE_BLOCKING_RUNS", "CONTROL_SETTINGS_CHANGED", "BLACKOUT_OVERRIDDEN",
+    "RUN_LEDGER_PRUNED", "MASTER_KEY_ROTATED", "BREAK_GLASS_SIGN_IN",
+}
+_recent_security_alerts: Dict[Tuple[str, str], float] = {}
+_SECURITY_ALERT_REPEAT_SECONDS = 600.0
+
+
+def _security_alert_recipients() -> List[str]:
+    return parse_email_addresses(settings.SECURITY_ALERT_TO)
+
+
+def send_system_alert_sync(subject: str, body: str, recipients: Optional[List[str]] = None) -> bool:
+    """Sends one plain-text operations / security mail. Returns False (never raises) when it could not be sent."""
+    to = recipients if recipients is not None else _security_alert_recipients()
+    if not to:
+        return False
     try:
         with get_db_context() as db:
-            db.add(
-                AuditLog(
-                    actor="system-notifier",
-                    actor_role="system",
-                    action=action,
-                    target_type="notification",
-                    target_name=target_name,
-                    details=details,
-                )
-            )
+            smtp_cfg = _load_smtp_runtime_config(db)
+        if not (smtp_cfg.get("enabled") and smtp_cfg.get("host")):
+            return False
+        msg = EmailMessage()
+        msg["Subject"] = re.sub(r"[\r\n]+", " ", subject)[:200]
+        msg["From"] = smtp_cfg["from_addr"]
+        msg["To"] = ", ".join(to)
+        msg.set_content(body)
+        _send_smtp_sync(msg, smtp_cfg)
+        return True
     except Exception as exc:
-        logger.debug(f"Could not write notification audit entry: {exc}")
+        logger.error(f"System alert '{subject}' could not be sent: {exc}")
+        return False
+
+
+def queue_security_alert(action: str, target: Optional[str] = None, details: Optional[str] = None,
+                         actor: Optional[str] = None) -> None:
+    """
+    Called for every audit row. Mails the ones listed in SECURITY_ALERT_ACTIONS to SECURITY_ALERT_TO, off the
+    caller's thread, at most once per ten minutes for the same action and target. Never raises and never
+    blocks: an alert that cannot be sent must not fail the action that was being audited.
+    """
+    try:
+        if action not in SECURITY_ALERT_ACTIONS or not _security_alert_recipients():
+            return
+        import threading
+        import time as _time
+        now = _time.monotonic()
+        key = (action, (target or "")[:120])
+        last = _recent_security_alerts.get(key)
+        if last is not None and now - last < _SECURITY_ALERT_REPEAT_SECONDS:
+            return
+        if len(_recent_security_alerts) > 2000:
+            _recent_security_alerts.clear()
+        _recent_security_alerts[key] = now
+        subject = f"[{settings.APP_NAME}] Security event: {action}" + (f" ({target})" if target else "")
+        body = (
+            f"Event:   {action}\n"
+            f"Target:  {target or '-'}\n"
+            f"Actor:   {actor or '-'}\n"
+            f"Server:  {socket.gethostname()}\n"
+            f"Time:    {datetime.utcnow().isoformat(timespec='seconds')}Z\n\n"
+            f"{(details or '')[:4000]}\n\n"
+            "The full record is in the console's audit trail."
+        )
+        threading.Thread(target=send_system_alert_sync, args=(subject, body), name="security-alert", daemon=True).start()
+    except Exception as exc:
+        logger.error(f"Security alert for {action} could not be queued: {exc}")
 
 
 # ==============================================================================
@@ -587,49 +734,64 @@ async def notify_job_error_async(job_id: int, run_record_id: int) -> Dict[str, A
         sms_cfg = _load_sms_runtime_config(db)
         eff_server = run_rec.executed_on_server or job.target_server or (cust.default_target_server if cust else None) or "localhost"
         job_name = job.name
+        run_status = run_rec.status
 
-        email_msg = (
-            _build_error_email_message(
-                from_addr=smtp_cfg["from_addr"],
-                recipients=email_recipients,
-                source=email_source or "job",
-                job_name=job.name,
-                script_type=job.script_type,
-                customer_name=cust_name,
-                customer_code=cust_code,
-                run_id=run_rec.id,
-                trigger_type=run_rec.trigger_type,
-                status=run_rec.status,
-                exit_code=run_rec.exit_code,
-                server=eff_server,
-                queue_name=run_rec.queue_name or "Default-MultiThread",
-                started_at=run_rec.started_at,
-                finished_at=run_rec.finished_at,
-                duration_seconds=run_rec.duration_seconds,
-                error_message=run_rec.error_message,
-                stderr=run_rec.stderr,
-                stdout=run_rec.stdout,
-                is_test=False,
+        build_error: Optional[str] = None
+        email_msg = None
+        sms_text = None
+        try:
+            email_msg = (
+                _build_error_email_message(
+                    from_addr=smtp_cfg["from_addr"],
+                    recipients=email_recipients,
+                    source=email_source or "job",
+                    job_name=job.name,
+                    script_type=job.script_type,
+                    customer_name=cust_name,
+                    customer_code=cust_code,
+                    run_id=run_rec.id,
+                    trigger_type=run_rec.trigger_type,
+                    status=run_rec.status,
+                    exit_code=run_rec.exit_code,
+                    server=eff_server,
+                    queue_name=run_rec.queue_name or "Default-MultiThread",
+                    started_at=run_rec.started_at,
+                    finished_at=run_rec.finished_at,
+                    duration_seconds=run_rec.duration_seconds,
+                    error_message=run_rec.error_message,
+                    stderr=run_rec.stderr,
+                    stdout=run_rec.stdout,
+                    is_test=False,
+                )
+                if email_recipients
+                else None
             )
-            if email_recipients
-            else None
-        )
 
-        sms_text = (
-            _build_sms_text(
-                customer_code=cust_code,
-                job_name=job.name,
-                run_id=run_rec.id,
-                status=run_rec.status,
-                exit_code=run_rec.exit_code,
-                server=eff_server,
-                error_message=run_rec.error_message,
-                stderr=run_rec.stderr,
-                is_test=False,
+            sms_text = (
+                _build_sms_text(
+                    customer_code=cust_code,
+                    job_name=job.name,
+                    run_id=run_rec.id,
+                    status=run_rec.status,
+                    exit_code=run_rec.exit_code,
+                    server=eff_server,
+                    error_message=run_rec.error_message,
+                    stderr=run_rec.stderr,
+                    is_test=False,
+                )
+                if sms_recipients
+                else None
             )
-            if sms_recipients
-            else None
-        )
+        except Exception as exc:
+            # A message that cannot be built must not vanish: say so in the log and in the audit trail.
+            build_error = f"{type(exc).__name__}: {exc}"
+
+    if build_error is not None:
+        detail = f"The alert for run #{run_record_id} ('{run_status}') could not be built and was not sent: {build_error}"
+        logger.error(detail)
+        _record_notification_audit("JOB_ERROR_ALERT_FAILED", _one_line(job_name), detail)
+        return {"email": {"sent": False, "skipped": False, "error": build_error},
+                "sms": {"sent": False, "skipped": False, "error": build_error}}
 
     async def _dispatch_email() -> Dict[str, Any]:
         if not email_recipients or email_msg is None:
@@ -672,6 +834,14 @@ async def notify_job_error_async(job_id: int, run_record_id: int) -> Dict[str, A
             return {"sent": False, "skipped": False, "error": str(exc), "recipients": sms_recipients, "source": sms_source, "detail": detail}
 
     email_res, sms_res = await asyncio.gather(_dispatch_email(), _dispatch_sms())
+    if email_res.get("reason") == "no_recipient_configured" and sms_res.get("reason") == "no_recipient_configured":
+        # Nobody was told. Record it, so a job with no address is visible instead of failing in silence.
+        detail = (
+            f"Run #{run_record_id} ended as '{run_status}' but no alert was sent: neither the job nor its Client "
+            "Folder has an alert e-mail address or SMS number, and SMTP_FALLBACK_TO / SMS_FALLBACK_TO are not set."
+        )
+        logger.warning(detail)
+        _record_notification_audit("JOB_ERROR_ALERT_NO_RECIPIENT", job_name, detail)
     return {"email": email_res, "sms": sms_res}
 
 

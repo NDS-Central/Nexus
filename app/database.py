@@ -1,23 +1,43 @@
 import logging
 import secrets
 import sys
+import time
 from contextlib import contextmanager
-from typing import Generator
-from sqlalchemy import create_engine, event
+from typing import Generator, List, Optional
+from sqlalchemy import create_engine, event, inspect as sa_inspect
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
+from sqlalchemy.sql import sqltypes
 from app.config import settings, INSECURE_ADMIN_PASSWORDS
 
 logger = logging.getLogger("scheduler.database")
 
+# Raised by one whenever a release changes the schema in a way older code cannot work with. The value a
+# database was last brought to is kept in system_state; a database newer than the code refuses to start.
+SCHEMA_VERSION = 3
+
+# Things that went wrong while the database was being prepared but did not stop the start. /health reports
+# them (status "degraded"), so a restart script or monitor sees them instead of a green light.
+startup_problems: List[str] = []
+
 connect_args = {}
 if "sqlite" in settings.DATABASE_URL:
     connect_args["check_same_thread"] = False
+elif settings.is_postgres:
+    # A connection that hangs (failover, a dropped network path) must fail, not block the scheduler and the
+    # lease heartbeat for ever.
+    connect_args["connect_timeout"] = settings.DB_CONNECT_TIMEOUT_SECONDS
+    connect_args.update({"keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3})
+    if settings.DB_STATEMENT_TIMEOUT_SECONDS:
+        _ms = settings.DB_STATEMENT_TIMEOUT_SECONDS * 1000
+        connect_args["options"] = f"-c statement_timeout={_ms} -c lock_timeout={min(_ms, 30000)}"
 
 engine = create_engine(
     settings.DATABASE_URL,
     pool_pre_ping=True,
     pool_size=10 if settings.is_postgres else 5,
     max_overflow=20 if settings.is_postgres else 10,
+    pool_timeout=settings.DB_POOL_TIMEOUT_SECONDS,
     connect_args=connect_args,
     echo=False
 )
@@ -31,6 +51,9 @@ if "sqlite" in settings.DATABASE_URL:
         cur = dbapi_conn.cursor()
         try:
             cur.execute(f"PRAGMA busy_timeout={settings.SQLITE_BUSY_TIMEOUT_MS}")
+            # Without this SQLite ignores every foreign key: ON DELETE rules do nothing and a row can point
+            # at a record that no longer exists.
+            cur.execute("PRAGMA foreign_keys=ON")
             if settings.SQLITE_WAL:
                 # WAL: readers no longer block the writer. Persistent per file; a no-op for
                 # in-memory databases. synchronous=NORMAL is the safe setting for WAL.
@@ -74,6 +97,133 @@ def _ensure_column(conn, table_name: str, col_name: str, col_def_sql: str, exist
     else:
         if col_name not in existing_cols:
             conn.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def_sql}")
+
+
+def _column_default_sql(col) -> Optional[str]:
+    """The model's fixed default for a column as SQL text, or None when it has none (or a computed one)."""
+    default = col.default
+    if default is None or not getattr(default, "is_scalar", False):
+        return None
+    value = default.arg
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    return None
+
+
+def sync_schema_with_models(conn) -> List[str]:
+    """
+    Brings an existing database up to the models and then proves it: every column a model maps must exist.
+
+    create_all() only creates missing tables; it never alters one. A column added to a model therefore used to
+    need a hand-written ALTER in init_db, and forgetting it (jobs.version) broke every query on an upgraded
+    database while the server still started. This adds whatever is missing straight from the model (type,
+    fixed default), creates missing indexes, converts PostgreSQL timestamp columns that were added without a
+    time zone, and raises if anything mapped is still absent, so a mismatch stops the start instead of
+    surfacing later as failed queries.
+    """
+    changes: List[str] = []
+    inspector = sa_inspect(conn)
+    for table in Base.metadata.sorted_tables:
+        if not inspector.has_table(table.name):
+            continue
+        live = {c["name"]: c for c in inspector.get_columns(table.name)}
+        for col in table.columns:
+            if col.name not in live:
+                ddl = f"ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(dialect=conn.dialect)}"
+                default_sql = _column_default_sql(col)
+                if default_sql is not None:
+                    ddl += f" DEFAULT {default_sql}"
+                    if not col.nullable:
+                        ddl += " NOT NULL"
+                conn.exec_driver_sql(ddl)
+                changes.append(f"added {table.name}.{col.name}")
+            elif (
+                settings.is_postgres
+                and isinstance(col.type, sqltypes.DateTime) and col.type.timezone
+                and isinstance(live[col.name]["type"], sqltypes.DateTime) and not live[col.name]["type"].timezone
+            ):
+                # Added by an older release as a plain TIMESTAMP; the values were always written as UTC.
+                try:
+                    with conn.begin_nested():
+                        conn.exec_driver_sql(
+                            f"ALTER TABLE {table.name} ALTER COLUMN {col.name} TYPE TIMESTAMP WITH TIME ZONE "
+                            f"USING {col.name} AT TIME ZONE 'UTC'"
+                        )
+                    changes.append(f"converted {table.name}.{col.name} to a time-zone-aware timestamp")
+                except Exception as exc:
+                    logger.warning("Could not convert %s.%s to a time-zone-aware timestamp: %s", table.name, col.name, exc)
+
+        live_indexes = {i["name"] for i in inspector.get_indexes(table.name)}
+        for index in table.indexes:
+            if not index.name or index.name in live_indexes:
+                continue
+            try:
+                with conn.begin_nested():
+                    index.create(bind=conn)
+                changes.append(f"created index {index.name}")
+            except Exception as exc:  # e.g. a unique index over rows that are not unique yet
+                logger.warning("Could not create index %s on %s: %s", index.name, table.name, exc)
+
+    inspector = sa_inspect(conn)
+    missing = [
+        f"{table.name}.{col.name}"
+        for table in Base.metadata.sorted_tables if inspector.has_table(table.name)
+        for col in table.columns
+        if col.name not in {c["name"] for c in inspector.get_columns(table.name)}
+    ]
+    if missing:
+        raise RuntimeError(
+            "The database does not match this version of the application; missing column(s): "
+            + ", ".join(missing) + ". The server will not start against it."
+        )
+    return changes
+
+
+def _check_and_record_schema_version() -> None:
+    """Refuses a database that a newer release has already changed, then records this release's level."""
+    from app.models import SystemState
+    from app.version import APP_VERSION
+    with get_db_context() as db:
+        row = db.query(SystemState).filter(SystemState.key == "schema_version").first()
+        stored = int(row.value) if row and (row.value or "").strip().isdigit() else 0
+        if stored > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"This database was last used by a newer release (schema level {stored}; this build understands "
+                f"{SCHEMA_VERSION}). Install the newer release or restore the database backup taken before the upgrade."
+            )
+        if row is None:
+            db.add(SystemState(key="schema_version", value=str(SCHEMA_VERSION)))
+        elif stored != SCHEMA_VERSION:
+            row.value = str(SCHEMA_VERSION)
+        ver = db.query(SystemState).filter(SystemState.key == "app_version").first()
+        if ver is None:
+            db.add(SystemState(key="app_version", value=APP_VERSION))
+        elif ver.value != APP_VERSION:
+            db.add(SystemState(key="previous_app_version", value=ver.value)) if not db.query(SystemState).filter(
+                SystemState.key == "previous_app_version").first() else db.query(SystemState).filter(
+                SystemState.key == "previous_app_version").update({"value": ver.value})
+            ver.value = APP_VERSION
+
+
+def _wait_for_database() -> None:
+    """Keeps trying to reach the database for DB_STARTUP_RETRY_SECONDS before letting the start fail."""
+    deadline = time.monotonic() + settings.DB_STARTUP_RETRY_SECONDS
+    delay = 2.0
+    while True:
+        try:
+            with engine.connect() as conn:
+                conn.exec_driver_sql("SELECT 1")
+            return
+        except OperationalError as exc:
+            if settings.is_postgres is False or time.monotonic() + delay > deadline:
+                raise
+            logger.warning("Database not reachable yet (%s); trying again in %.0fs.", str(exc).splitlines()[0][:200], delay)
+            time.sleep(delay)
+            delay = min(delay * 1.5, 20.0)
 
 
 def _seed_defaults() -> None:
@@ -162,7 +312,19 @@ def _seed_defaults() -> None:
         if db.query(User).count() == 0:
             admin_pw = settings.DEFAULT_ADMIN_PASSWORD
             generated = False
-            if admin_pw.strip().lower() in INSECURE_ADMIN_PASSWORDS or len(admin_pw) < 10:
+            too_weak = admin_pw.strip().lower() in INSECURE_ADMIN_PASSWORDS or len(admin_pw) < settings.PASSWORD_MIN_LENGTH
+            if not too_weak:
+                try:
+                    from app.security import validate_new_password
+                    validate_new_password(admin_pw)
+                except Exception:
+                    too_weak = True
+            if too_weak:
+                if admin_pw.strip():
+                    logger.warning(
+                        "DEFAULT_ADMIN_PASSWORD does not meet the password rule (at least %d characters, not a "
+                        "known default); a random password was generated instead.", settings.PASSWORD_MIN_LENGTH,
+                    )
                 admin_pw = secrets.token_urlsafe(18)
                 generated = True
             db.add(User(
@@ -171,8 +333,10 @@ def _seed_defaults() -> None:
                 password_hash=hash_password(admin_pw),
                 role="admin",
                 is_active=True,
-                # A generated password sits in a file on disk, so it is replaced at first sign-in.
-                must_change_password=generated,
+                # A generated password sits in a file on disk, so it is always replaced at first sign-in. One
+                # supplied at deploy time sits in a secret store or environment file that others can read, so
+                # on a production server it is replaced too (DEFAULT_ADMIN_FORCE_CHANGE).
+                must_change_password=bool(generated or settings.DEFAULT_ADMIN_FORCE_CHANGE),
             ))
             if generated:
                 _announce_generated_admin_password(admin_pw)
@@ -197,20 +361,31 @@ def _announce_generated_admin_password(password: str) -> None:
     """Saves the one-time generated admin password to a local file. It is echoed to the
     console only when someone is watching one: a service or container has its output
     captured into log files / cloud logging, where a password must not end up."""
-    from app.config import PROJECT_DIR
-    pw_file = PROJECT_DIR / ".initial_admin_password.txt"
-    try:
-        pw_file.write_text(
-            "username: admin\n"
-            f"password: {password}\n"
-            "(Delete this file after signing in and changing the password.)\n",
-            encoding="utf-8",
-        )
-        where = str(pw_file)
-        saved = True
-    except OSError:
-        where = "(could not write file)"
-        saved = False
+    from app.config import state_file_candidates
+    content = (
+        "username: admin\n"
+        f"password: {password}\n"
+        "(Delete this file after signing in and changing the password.)\n"
+    )
+    where = "(could not write file)"
+    saved = False
+    # Beside run.py when this account may write there; otherwise (a locked-down install folder, a read-only
+    # image) in the server's data folder. Without the second place the password of a locked-down install
+    # could only be printed, and what a service prints ends up in a log file.
+    for index, pw_file in enumerate(state_file_candidates(".initial_admin_password.txt")):
+        try:
+            if index > 0:   # the data folder may not exist yet; the install folder is never created here
+                pw_file.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                from app import secret_files
+                secret_files.write_secret_file(pw_file, content)   # this account, SYSTEM and Administrators only
+            except ImportError:
+                pw_file.write_text(content, encoding="utf-8")
+            where = str(pw_file)
+            saved = True
+            break
+        except Exception:
+            continue
     try:
         interactive = bool(sys.stdout and sys.stdout.isatty())
     except Exception:
@@ -228,18 +403,31 @@ def _announce_generated_admin_password(password: str) -> None:
 
 
 def warn_on_known_default_accounts() -> None:
-    """Startup check for upgraded installs that still carry the old seeded default passwords."""
+    """
+    Startup check for upgraded installs that still carry the old seeded default passwords. Those passwords were
+    published (older releases, this repository's history), so logging a warning was not enough: the account is
+    made to choose a new password at its next sign-in and every session it has open is ended.
+    """
     from app.models import User
-    from app.security import verify_password
+    from app.security import log_audit_event, verify_password
     known = {"admin": "Admin123!", "operator": "Operator123!", "viewer": "Viewer123!"}
     try:
         with get_db_context() as db:
             for u in db.query(User).filter(User.username.in_(list(known)), User.is_active == True).all():  # noqa: E712
                 if (u.auth_provider or "local") == "local" and verify_password(known[u.username], u.password_hash):
                     logger.warning(
-                        "SECURITY: account '%s' still uses its publicly-known default password. Change it or disable the account.",
+                        "SECURITY: account '%s' still uses its publicly-known default password. It must choose a new "
+                        "one at its next sign-in, and its open sessions were ended.",
                         u.username,
                     )
+                    if not u.must_change_password:
+                        u.must_change_password = True
+                        u.token_version = int(u.token_version or 0) + 1
+                        log_audit_event(
+                            db, None, "DEFAULT_PASSWORD_FLAGGED", "user", u.username,
+                            "The account still had a publicly known default password: a password change is now "
+                            "required at next sign-in and its sessions were ended.", commit=False,
+                        )
     except Exception as exc:  # never block startup
         logger.debug("Default-account check skipped: %s", exc)
 
@@ -247,13 +435,12 @@ def warn_on_known_default_accounts() -> None:
 def _backfill_job_revisions() -> None:
     """One-time catch-up after upgrading: every existing job gets a starting row in its version history."""
     from app.job_versions import backfill_baselines
-    try:
-        with get_db_context() as db:
-            count = backfill_baselines(db)
-        if count:
-            logger.info(f"Job version history: recorded a starting version for {count} existing job(s).")
-    except Exception as exc:
-        logger.error(f"Job version history catch-up failed: {exc}")
+    # Not swallowed: this is the first query on the jobs table after an upgrade, and an error here means the
+    # database does not match the code. Starting anyway would leave a server that answers but runs nothing.
+    with get_db_context() as db:
+        count = backfill_baselines(db)
+    if count:
+        logger.info(f"Job version history: recorded a starting version for {count} existing job(s).")
 
 
 def _backfill_run_ledger() -> None:
@@ -261,12 +448,16 @@ def _backfill_run_ledger() -> None:
     One-time catch-up after upgrading: runs that finished before the ledger existed get a ledger row, and audit
     rows written before the hash chain existed are sealed. Both are no-ops once done.
     """
+    from sqlalchemy.orm import defer
     from app import audit
     from app.models import JobRun
     try:
         with get_db_context() as db:
+            # The ledger needs neither stdout nor stderr; loading them (up to megabytes per run) made the
+            # first start after an upgrade slow and memory-hungry.
             missing = (
                 db.query(JobRun)
+                .options(defer(JobRun.stdout), defer(JobRun.stderr))
                 .filter(JobRun.status.notin_(["queued", "running"]), JobRun.ledger_id.is_(None))
                 .order_by(JobRun.id.asc())
             )
@@ -277,14 +468,21 @@ def _backfill_run_ledger() -> None:
                     break
                 audit._write_ledger_rows(db.connection(), batch)
                 db.commit()
+                db.expunge_all()
                 total += len(batch)
             if total:
                 logger.info("Run ledger: recorded %d run(s) that finished before the ledger existed.", total)
+    except Exception as exc:
+        logger.error("Run ledger catch-up failed: %s", exc)
+        startup_problems.append(f"run ledger catch-up failed: {exc}")
+    # Separate from the ledger step, so a ledger error does not also skip sealing the audit trail.
+    try:
         sealed = audit.seal_audit_chain()
         if sealed:
             logger.info("Audit chain: sealed %d existing audit row(s).", sealed)
-    except Exception as exc:  # never block startup
-        logger.error("Run ledger / audit chain catch-up failed: %s", exc)
+    except Exception as exc:
+        logger.error("Audit chain catch-up failed: %s", exc)
+        startup_problems.append(f"audit chain sealing failed: {exc}")
 
 
 def _upgrade_legacy_vault_encryption() -> None:
@@ -295,7 +493,7 @@ def _upgrade_legacy_vault_encryption() -> None:
     and skips it instead of blocking server startup (can be re-keyed via Rotate in the Vault UI).
     """
     from app.models import Credential
-    from app.security import vault_crypto
+    from app.security import credential_context, vault_crypto
 
     upgraded_count = 0
     skipped_count = 0
@@ -305,12 +503,12 @@ def _upgrade_legacy_vault_encryption() -> None:
             changed = False
             try:
                 if cred.encrypted_secret and not vault_crypto.is_current_format(cred.encrypted_secret):
-                    plain_sec = vault_crypto.decrypt_secret(cred.encrypted_secret)
-                    cred.encrypted_secret = vault_crypto.encrypt_secret(plain_sec)
+                    plain_sec = vault_crypto.decrypt_secret(cred.encrypted_secret, credential_context(cred.id, "secret"))
+                    cred.encrypted_secret = vault_crypto.encrypt_secret(plain_sec, credential_context(cred.id, "secret"))
                     changed = True
                 if cred.encrypted_extra and not vault_crypto.is_current_format(cred.encrypted_extra):
-                    extra_dict = vault_crypto.decrypt_json(cred.encrypted_extra)
-                    cred.encrypted_extra = vault_crypto.encrypt_json(extra_dict)
+                    extra_dict = vault_crypto.decrypt_json(cred.encrypted_extra, credential_context(cred.id, "extra"))
+                    cred.encrypted_extra = vault_crypto.encrypt_json(extra_dict, credential_context(cred.id, "extra"))
                     changed = True
                 if changed:
                     upgraded_count += 1
@@ -332,6 +530,8 @@ def init_db() -> None:
     try:
         from app import models  # noqa: F401
         logger.info(f"Connecting to database ({'PostgreSQL' if settings.is_postgres else 'SQLite'})...")
+        del startup_problems[:]
+        _wait_for_database()
         Base.metadata.create_all(bind=engine)
 
         user_columns = [
@@ -358,6 +558,7 @@ def init_db() -> None:
         ]
 
         job_columns = [
+            ("version", "INTEGER DEFAULT 1"),
             ("customer_id", "INTEGER"),
             ("queue_id", "INTEGER"),
             ("execution_mode", "VARCHAR(30)"),
@@ -446,9 +647,17 @@ def init_db() -> None:
             conn.exec_driver_sql(
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_audit_logs_chain_index ON audit_logs (chain_index)"
             )
-
+            conn.exec_driver_sql("UPDATE jobs SET version = 1 WHERE version IS NULL")
             conn.commit()
 
+        # The lists above are the columns older releases added by hand. From here on a new column only has to
+        # be added to its model: this adds it, and stops the start if the database still does not match.
+        with engine.connect() as conn:
+            for change in sync_schema_with_models(conn):
+                logger.info("Schema upgrade: %s", change)
+            conn.commit()
+
+        _check_and_record_schema_version()
         _seed_defaults()
         _backfill_run_ledger()
         _backfill_job_revisions()

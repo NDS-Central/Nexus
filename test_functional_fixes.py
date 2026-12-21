@@ -143,7 +143,10 @@ async def test_backlog():
     for _ in range(3):
         make_due()
         await engine._check_and_run_due_jobs()
-    check("backlog: only one scheduled run waits, however often it comes due", len(runs_of(job_id)) == 1, str(runs_of(job_id)))
+    rows = runs_of(job_id)
+    check("backlog: only one scheduled run waits, however often it comes due", [r[0] for r in rows].count("queued") == 1, str(rows))
+    check("backlog: each occurrence that was dropped is recorded as skipped, not lost",
+          [(r[0], r[1]) for r in rows if r[0] != "queued"] == [("skipped", "overlap_skipped")] * 3, str(rows))
     with get_db_context() as db:
         nxt = db.query(Job).filter(Job.id == job_id).first().next_run_at
     check("backlog: the schedule still advances", nxt is not None and nxt.replace(tzinfo=timezone.utc) > utcnow())
@@ -158,6 +161,10 @@ async def test_file_watch_restart():
     f.write_text("a,b\n")
     job_id = make_job(name="watcher", schedule_type="file_watch", watch_folder=str(folder), watch_pattern="*.csv")
 
+    # A file is normally left alone until it has been unchanged for a while; these checks are about what
+    # happens after that, so the wait is switched off.
+    from app.config import settings
+    settings.FILE_WATCH_SETTLE_SECONDS = 0
     engine = JobSchedulerEngine()
     await engine._check_file_triggers()
     check("watch: a new file starts a run", len(runs_of(job_id)) == 1, str(runs_of(job_id)))

@@ -3,7 +3,7 @@ Syntax check for scripts typed into the job editor. Parses only - nothing here e
 the script, so it is safe to call on every save.
 
   PowerShell  the language's own parser (reports every error with line and column)
-  Python      compile()
+  Python      compile(), in a short-lived child process
   Bash/shell  `bash -n` (parse without executing)
   Batch       cmd.exe has no parse-only mode, so this is a set of common-mistake checks
               that produce warnings, never errors
@@ -21,7 +21,7 @@ import re
 import subprocess
 import sys
 import tempfile
-import warnings
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -31,6 +31,9 @@ logger = logging.getLogger("scheduler.script_check")
 
 MAX_CHECK_CHARS = 1_000_000
 CHECK_TIMEOUT_SECONDS = 30
+# At most this many checks at once (each holds a worker thread and a parser process for up to
+# CHECK_TIMEOUT_SECONDS). Further requests are told the checker is busy instead of queueing up.
+_CHECK_SLOTS = threading.BoundedSemaphore(2)
 _PLACEHOLDER = re.compile(r"\{\{[^{}\r\n]+\}\}")
 
 
@@ -69,17 +72,60 @@ def _remove(path: Optional[Path]) -> None:
 
 
 # ------------------------------------------------------------------ Python
+# Runs in a short-lived child process, isolated from the environment (-I) and from this folder. The text was
+# compiled inside the scheduler process itself before; compile() never runs the script, but CPython warns that
+# sufficiently large or deeply nested source can crash the interpreter, and that would have been the scheduler
+# and every running job.
+_PY_CHECKER = r"""
+import json, sys, warnings
+with open(sys.argv[1], 'r', encoding='utf-8', newline='') as handle:
+    source = handle.read()
+out = {"ok": True}
+try:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        compile(source, "<script>", "exec", dont_inherit=True)
+except SyntaxError as exc:
+    out = {"ok": False, "line": exc.lineno, "column": exc.offset, "message": exc.msg or "invalid syntax"}
+except (ValueError, RecursionError, MemoryError) as exc:
+    out = {"ok": False, "line": None, "column": None, "message": str(exc) or type(exc).__name__}
+print("NEXUS_CHECK_RESULT=" + json.dumps(out))
+"""
+
+
 def _check_python(text: str) -> Dict[str, Any]:
+    from app.executor import build_job_environment
+
     checker = f"Python {sys.version_info.major}.{sys.version_info.minor} parser on the scheduler server"
+    python_exe = settings.PYTHON_PATH if (settings.PYTHON_PATH and os.path.exists(settings.PYTHON_PATH)) else sys.executable
+    temp_path = _write_temp(text, ".txt")
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            compile(text, "<script>", "exec", dont_inherit=True)
-    except SyntaxError as exc:
-        return _result("errors", checker, [_issue(exc.lineno, exc.offset, exc.msg or "invalid syntax")])
-    except (ValueError, RecursionError, MemoryError) as exc:  # e.g. null bytes, absurd nesting
-        return _result("errors", checker, [_issue(None, None, str(exc) or type(exc).__name__)])
-    return _result("ok", checker)
+        proc = subprocess.run(
+            [python_exe, "-I", "-c", _PY_CHECKER, str(temp_path.resolve())],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=CHECK_TIMEOUT_SECONDS, env=build_job_environment({}), stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return _result("unavailable", checker, notes=["The Python parser did not answer in time."])
+    except OSError as exc:
+        return _result("unavailable", checker, notes=[f"The Python parser could not be started: {exc}"])
+    finally:
+        _remove(temp_path)
+    payload = None
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("NEXUS_CHECK_RESULT="):
+            payload = line.split("=", 1)[1]
+    if payload is None:
+        # The parser process ended without an answer: the source brought it down. That is a finding about the
+        # script, and the scheduler itself was never at risk.
+        return _result("errors", checker, [_issue(None, None, "The Python parser could not get through this script (it is too large or too deeply nested).")])
+    try:
+        found = json.loads(payload)
+    except ValueError:
+        return _result("unavailable", checker, notes=["The Python parser returned an unreadable answer."])
+    if found.get("ok"):
+        return _result("ok", checker)
+    return _result("errors", checker, [_issue(found.get("line"), found.get("column"), str(found.get("message") or "invalid syntax"))])
 
 
 # -------------------------------------------------------------- PowerShell
@@ -97,12 +143,31 @@ Write-Output ('NEXUS_CHECK_RESULT=' + (ConvertTo-Json -InputObject $found -Compr
 """
 
 
+# `using module <path>` and `using assembly <path>` are resolved by PowerShell's parser WHILE it parses: it
+# opens the named module or assembly (a path the script author chooses, including a network path) as the
+# account the check runs under, which is the scheduler's own. Those lines are blanked out, keeping line and
+# column numbers, before the text reaches the parser. `using namespace` loads nothing and is left alone.
+_PS_USING_LOAD = re.compile(r"^([ \t]*)(using[ \t]+(?:module|assembly)\b[^\r\n]*)", re.IGNORECASE | re.MULTILINE)
+
+
+def _neutralise_using_lines(text: str) -> tuple:
+    count = 0
+
+    def _blank(match) -> str:
+        nonlocal count
+        count += 1
+        return match.group(1) + "#" + " " * (len(match.group(2)) - 1)
+
+    return _PS_USING_LOAD.sub(_blank, text), count
+
+
 def _check_powershell(text: str) -> Dict[str, Any]:
     from app.executor import build_job_environment, find_powershell_executable
 
     ps_exe = find_powershell_executable()
     if not ps_exe:
         return _result("unavailable", "PowerShell", notes=["PowerShell was not found on the scheduler server, so the script could not be checked."])
+    text, using_lines = _neutralise_using_lines(text)
     temp_path = _write_temp(text, ".txt")
     try:
         env = build_job_environment({"_NEXUS_CHECK_FILE": str(temp_path.resolve())})
@@ -134,7 +199,11 @@ def _check_powershell(text: str) -> Dict[str, Any]:
     if isinstance(found, dict):
         found = [found]
     issues = [_issue(f.get("line"), f.get("column"), str(f.get("message") or "syntax error")) for f in (found or [])]
-    return _result("errors" if issues else "ok", checker, issues)
+    notes = []
+    if using_lines:
+        notes.append(f"{using_lines} 'using module' / 'using assembly' line(s) were left out of the check: checking "
+                     "them would load the named module or assembly on the scheduler server.")
+    return _result("errors" if issues else "ok", checker, issues, notes)
 
 
 # -------------------------------------------------------------- Bash / sh
@@ -265,6 +334,10 @@ def check_script_syntax(script_type: str, script_content: Optional[str]) -> Dict
         notes.append("{{VARIABLE}} placeholders were treated as plain words; their real values are filled in at run time.")
     masked = _mask_placeholders(text)
 
+    if not _CHECK_SLOTS.acquire(timeout=5):
+        return _result("unavailable", stype or "none", notes=[
+            "The syntax checker is busy with other checks. Try again in a moment (the job can be saved without it)."
+        ])
     try:
         if stype == "python":
             result = _check_python(masked)
@@ -284,6 +357,8 @@ def check_script_syntax(script_type: str, script_content: Optional[str]) -> Dict
     except Exception as exc:  # a broken checker must never block saving a job
         logger.warning("Syntax check failed for a %s script: %s", stype, exc, exc_info=True)
         result = _result("unavailable", stype or "none", notes=["The syntax check itself failed; the script was not checked."])
+    finally:
+        _CHECK_SLOTS.release()
 
     result["issues"].sort(key=lambda i: (i["line"] is None, i["line"] or 0, i["column"] or 0))
     result["notes"] = notes + result["notes"]

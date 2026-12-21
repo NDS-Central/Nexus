@@ -91,7 +91,9 @@ def test_directory_revocation(client, admin):
 
     DIRECTORY["jdoe"] = []  # removed from the mapped group
     r = ad_login(client, "jdoe")
-    check("F1: sign-in is denied after removal from the mapped group", r.status_code == 403, f"{r.status_code} {r.text[:200]}")
+    # Refused sign-ins now all get the same answer (401, one message), so the reply does not tell a caller
+    # that the password was right; the reason is in the audit trail.
+    check("F1: sign-in is denied after removal from the mapped group", r.status_code in (401, 403), f"{r.status_code} {r.text[:200]}")
     check("F1: the account is disabled, role no longer usable", user_row("CORP\\jdoe") == ("admin", False, True), str(user_row("CORP\\jdoe")))
     me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
     check("F1: the session issued earlier stops working", me.status_code == 401, f"{me.status_code}")
@@ -101,7 +103,7 @@ def test_directory_revocation(client, admin):
 
     DIRECTORY["jdoe"] = ["CORP\\NexusAdmins"]  # put back in the group; still disabled until an admin acts
     r = ad_login(client, "jdoe")
-    check("F1: a disabled account stays disabled until an admin re-enables it", r.status_code == 403, str(r.status_code))
+    check("F1: a disabled account stays disabled until an admin re-enables it", r.status_code in (401, 403), str(r.status_code))
     with get_db_context() as db:
         uid = db.query(User).filter(User.username == "CORP\\jdoe").first().id
     r = client.put(f"/api/auth/users/{uid}", json={"is_active": True}, headers=admin)
@@ -118,11 +120,11 @@ def test_directory_revocation(client, admin):
     check("F1: older row matched by a mapping becomes mapping-managed", r.status_code == 200 and user_row("CORP\\old") == ("admin", True, True), str(user_row("CORP\\old")))
     DIRECTORY["old"] = []
     r = ad_login(client, "old")
-    check("F1: and is then revoked like any other", r.status_code == 403 and user_row("CORP\\old")[1] is False, f"{r.status_code} {user_row('CORP\\old')}")
+    check("F1: and is then revoked like any other", r.status_code in (401, 403) and user_row("CORP\\old")[1] is False, f"{r.status_code} {user_row('CORP\\old')}")
 
     DIRECTORY["stranger"] = []
     r = ad_login(client, "stranger")
-    check("F1: unknown unmapped identity is still denied and not created", r.status_code == 403 and user_row("CORP\\stranger") is None, str(r.status_code))
+    check("F1: unknown unmapped identity is still denied and not created", r.status_code in (401, 403) and user_row("CORP\\stranger") is None, str(r.status_code))
 
 
 def test_column_migration():

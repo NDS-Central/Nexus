@@ -3,10 +3,50 @@ Single canonical version source of truth for NexusOrchestrator.
 Increment APP_VERSION (Semantic Versioning: MAJOR.MINOR.PATCH) and prepend to VERSION_HISTORY on each release.
 """
 
-APP_VERSION = "2.4.0"
-RELEASE_DATE = "2026-12-04"
+APP_VERSION = "2.5.0"
+RELEASE_DATE = "2026-12-21"
+
+
+def build_info() -> dict:
+    """
+    Which build this is: the commit it was made from and when. The packaging step writes app/build_info.json
+    (prepare_server_copy.ps1, the Docker build); NEXUS_BUILD_COMMIT in the environment overrides it. A server
+    run straight from a working folder has neither and says "unknown", which is itself worth knowing.
+    """
+    import json
+    import os
+    from pathlib import Path
+
+    info = {"version": APP_VERSION, "commit": "unknown", "built_at": None}
+    try:
+        stamp = Path(__file__).resolve().parent / "build_info.json"
+        if stamp.is_file():
+            loaded = json.loads(stamp.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                info["commit"] = str(loaded.get("commit") or "unknown")[:64]
+                info["built_at"] = loaded.get("built_at")
+    except Exception:
+        pass
+    env_commit = os.getenv("NEXUS_BUILD_COMMIT", "").strip()
+    if env_commit:
+        info["commit"] = env_commit[:64]
+    return info
+
 
 VERSION_HISTORY = [
+    {
+        "version": "2.5.0",
+        "date": "2026-12-21",
+        "highlights": [
+            "Upgrade safety: the database is brought up to the models automatically and checked at start (a missing column now stops the start instead of failing every job query); the schema level and version are recorded, and a database newer than the code is refused",
+            "Scheduler: one scheduler is enforced with run ownership (a replaced scheduler cannot overwrite a run the new one took over), a database outage no longer kills running jobs on a single server, schedules and their runs are written in one transaction, interval jobs no longer drift, and SCHEDULER_TIMEZONE sets the time zone schedules are read in",
+            "Runs: Stop reaches remote agents, WinRM and SSH targets and Run-As jobs; WinRM PowerShell jobs report their real exit code; a script that leaves a helper running is no longer recorded as a timeout; exit codes and output are stored safely on PostgreSQL; each run records the hash of the script text that actually ran",
+            "File triggers: handled files are remembered in their own table (a restart no longer re-processes old files), a file must stop changing for FILE_WATCH_SETTLE_SECONDS, large drops are worked through in batches, and watch / archive folders may not be the server's own folders",
+            "Job isolation: the check is on where a job really runs, script folders cannot be widened from a Client Folder, each run gets a private temp folder, Windows jobs run in a Job Object, SSH targets are validated and host keys can be required",
+            "Security defaults: sign-in is required unless switched off explicitly; with APP_ENV=production second-person approval, Run-As enforcement and the environment allow-list are on unless the setting says otherwise; the API explorer is off in production; proxy addresses must be named to be believed (TRUSTED_PROXY_IPS)",
+            "Evidence: server start and stop, the control settings in force, credential use by jobs, blackout overrides and skipped occurrences are recorded; missed, skipped and license-blocked runs are in the run ledger; /health reports degraded states with HTTP 503",
+        ],
+    },
     {
         "version": "2.4.0",
         "date": "2026-12-04",
