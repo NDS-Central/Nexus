@@ -497,7 +497,7 @@ Limits to plan for: pruning the run ledger after `RUN_LEDGER_RETENTION_DAYS` del
 ### Upgrades (release package, with a backup and a way back)
 Servers are upgraded from a release package. Do **not** pull from git on a server or copy a source folder over the install: files a release removed would stay behind, code would change under a running server, and nobody could say which commit is running.
 
-1. On a workstation, build the package from the release tag: `.\prepare_server_copy.ps1 -Ref v2.5.0`. Copy the zip to the server (**not** into the install folder), check its SHA-256 against the published one and extract it, for example to `D:\Staging\NexusOrchestrator_2.5.0_ab12cd34ef56`.
+1. On a workstation, build the package from the release tag: `.\prepare_server_copy.ps1 -Ref v2.5.0`. Copy the zip to the server (**not** into the install folder), check its SHA-256 against the published one and extract it, for example to `D:\Staging\NexusOrchestrator_2.5.0_ab12cd34ef56`. A zip built by this version holds one top-level folder named after the package, so `Expand-Archive <zip> -DestinationPath D:\Staging` creates that folder by itself. **Always extract into a folder that holds nothing else:** `upgrade_nexus.ps1` refuses a package folder that contains files that are not in its manifest, such as the zip itself. (Zips built by earlier versions have no top-level folder: extract those with `-DestinationPath D:\Staging\NexusOrchestrator_2.5.0_ab12cd34ef56`.)
 2. On the server, in an Administrator PowerShell:
    ```powershell
    D:\Staging\NexusOrchestrator_2.5.0_ab12cd34ef56\upgrade_nexus.ps1 -InstallDir C:\NexusOrchestrator

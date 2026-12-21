@@ -163,7 +163,10 @@ Write-Host "  version $Version, commit $Commit, $($Lines.Count) files" -Foregrou
 if (-not $NoZip) {
     $ZipPath = Join-Path $DistDir "$PackageName.zip"
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-    Compress-Archive -Path (Join-Path $OutDir "*") -DestinationPath $ZipPath
+    # The package FOLDER goes in (not its contents), so the zip has one top-level folder named after the package:
+    # Expand-Archive into any folder, even a shared staging folder, creates <package>\ and cannot spill loose files,
+    # which upgrade_nexus.ps1 would then refuse as "not in the manifest".
+    Compress-Archive -Path $OutDir -DestinationPath $ZipPath
     $ZipHash = Get-Sha256 $ZipPath
     [System.IO.File]::WriteAllText("$ZipPath.sha256", "$ZipHash  $PackageName.zip`n", $Utf8NoBom)
     Write-Host "  zip: $ZipPath" -ForegroundColor Green

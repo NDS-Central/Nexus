@@ -186,7 +186,11 @@ foreach ($File in (Get-ChildItem -Path $PackageDir -Recurse -File -Force)) {
 }
 if ($Problems.Count) {
     $Problems | Select-Object -First 20 | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
-    throw "The package does not match its manifest ($($Problems.Count) problem(s)). Nothing was changed. Copy the package again and compare the zip's SHA-256 with the published one."
+    $Hint = ""
+    if (@($Problems | Where-Object { $_ -like "not in the manifest:*" }).Count) {
+        $Hint = " Files that are not in the manifest usually mean the zip was extracted into a folder that holds other files (for example the zip itself): extract it into a folder of its own and run the script from there."
+    }
+    throw "The package does not match its manifest ($($Problems.Count) problem(s)). Nothing was changed. Copy the package again and compare the zip's SHA-256 with the published one.$Hint"
 }
 $NewBuild = Get-NexusExpectedBuild -ProjectDir $PackageDir
 $OldBuild = Get-NexusExpectedBuild -ProjectDir $InstallDir
