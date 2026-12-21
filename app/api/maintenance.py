@@ -106,7 +106,7 @@ def apply_window_change(db: Session, kind: str, mw: Optional[MaintenanceWindow],
             raise HTTPException(status_code=400, detail=api_error("invalid_request", "A window needs a name."))
         if db.query(MaintenanceWindow).filter(MaintenanceWindow.name == data["name"]).first():
             raise HTTPException(status_code=409, detail=api_error("conflict", f"Maintenance window '{data['name']}' already exists."))
-        if scoped and (data.get("customer_id") is None or not principal.can_access_customer(data.get("customer_id"))):
+        if scoped and (data.get("customer_id") is None or principal is None or not principal.can_access_customer(data.get("customer_id"))):
             raise HTTPException(status_code=403, detail=api_error("forbidden", "Scoped operators can only create blackout windows for their assigned Client Folder(s)."))
         data.setdefault("window_type", "weekly")
         data.setdefault("behavior", "hold")
@@ -118,7 +118,7 @@ def apply_window_change(db: Session, kind: str, mw: Optional[MaintenanceWindow],
 
     if mw is None:
         raise HTTPException(status_code=409, detail=api_error("conflict", "The maintenance window no longer exists."))
-    if scoped and (mw.customer_id is None or not principal.can_access_customer(mw.customer_id)):
+    if scoped and (mw.customer_id is None or principal is None or not principal.can_access_customer(mw.customer_id)):
         raise HTTPException(status_code=403, detail=api_error("forbidden", "Not permitted to modify this maintenance window."))
 
     if kind == "update":
@@ -130,7 +130,7 @@ def apply_window_change(db: Session, kind: str, mw: Optional[MaintenanceWindow],
         # The check above covers the window as it is; this covers what it would become. Without it, someone
         # limited to one Client Folder could clear the folder and turn their window into a blackout for everyone.
         if scoped and "customer_id" in data:
-            if data["customer_id"] is None or not principal.can_access_customer(data["customer_id"]):
+            if data["customer_id"] is None or principal is None or not principal.can_access_customer(data["customer_id"]):
                 raise HTTPException(
                     status_code=403,
                     detail=api_error("forbidden", "Scoped operators can only keep a blackout window in their assigned Client Folder(s)."),

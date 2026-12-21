@@ -3,7 +3,7 @@ import secrets
 import sys
 import time
 from contextlib import contextmanager
-from typing import Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional
 from sqlalchemy import create_engine, event, inspect as sa_inspect
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
@@ -20,7 +20,7 @@ SCHEMA_VERSION = 3
 # them (status "degraded"), so a restart script or monitor sees them instead of a green light.
 startup_problems: List[str] = []
 
-connect_args = {}
+connect_args: Dict[str, Any] = {}
 if "sqlite" in settings.DATABASE_URL:
     connect_args["check_same_thread"] = False
 elif settings.is_postgres:

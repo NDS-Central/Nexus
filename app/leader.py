@@ -36,7 +36,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -209,7 +209,7 @@ class SchedulerLease:
                     return False, "another instance took the lease at the same moment"
                 return self._acquired(new, "no scheduler was registered", "fresh")
 
-            holder = {}
+            holder: Dict[str, Any] = {}
             try:
                 holder = json.loads(current) if current else {}
             except ValueError:
@@ -331,7 +331,7 @@ class SchedulerLease:
                     current = self._read(db)
                     # The row is not what we last wrote. If it still names this instance, an earlier renewal
                     # did reach the database and only its reply was lost: adopt it instead of declaring a loss.
-                    holder = {}
+                    holder: Dict[str, Any] = {}
                     try:
                         holder = json.loads(current) if current else {}
                     except ValueError:

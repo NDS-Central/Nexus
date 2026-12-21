@@ -41,7 +41,7 @@ def _context(field: str) -> str:
 
 
 def is_encrypted(value: Optional[str]) -> bool:
-    return bool(value) and value.startswith(PREFIX)
+    return value is not None and value.startswith(PREFIX)
 
 
 def encrypt_value(value: Optional[str], field: str) -> Optional[str]:
@@ -49,12 +49,14 @@ def encrypt_value(value: Optional[str], field: str) -> Optional[str]:
         return value
     from app.vault import vault_crypto    # imported late: vault.py itself imports the models
     token = vault_crypto.encrypt_secret(value, _context(field))
+    if token is None:
+        raise RuntimeError("Run output could not be encrypted; it was not stored in clear text.")
     return PREFIX + token
 
 
 def decrypt_value(value: Optional[str], field: str) -> Optional[str]:
     """Plain text for a stored value. A plain (never encrypted) value is returned as it is."""
-    if not is_encrypted(value):
+    if value is None or not is_encrypted(value):
         return value
     from app.vault import vault_crypto
     token = value[len(PREFIX):]

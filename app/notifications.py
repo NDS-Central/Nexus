@@ -78,7 +78,8 @@ def split_allowed_recipients(addresses: List[str]) -> Tuple[List[str], List[str]
     domains = allowed_alert_domains()
     if not domains:
         return list(addresses), []
-    allowed, refused = [], []
+    allowed: List[str] = []
+    refused: List[str] = []
     for addr in addresses:
         domain = addr.rsplit("@", 1)[-1].lower()
         (allowed if any(domain == d or domain.endswith("." + d) for d in domains) else refused).append(addr)

@@ -218,7 +218,7 @@ class _WindowsEventLogHandler(logging.Handler):
         import ctypes
         from ctypes import wintypes
         self._wintypes = wintypes
-        self._advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+        self._advapi = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]  # Windows only
         self._advapi.RegisterEventSourceW.restype = wintypes.HANDLE
         self._advapi.RegisterEventSourceW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         self._advapi.ReportEventW.restype = wintypes.BOOL
@@ -1203,7 +1203,7 @@ def prune_run_ledger(db, retention_days: int) -> int:
 
 
 # Tells the scheduler that this function writes the RUN_LEDGER_PRUNED audit row itself (with the manifest).
-prune_run_ledger.records_its_own_audit = True
+setattr(prune_run_ledger, "records_its_own_audit", True)
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -1373,7 +1373,7 @@ def verify_export_lines(lines: Iterable[str], key: Optional[bytes] = None) -> Di
         if keyed and not key:
             problems.append(f"row {row['chain_index']} is keyed; pass the audit chain key to check it")
         else:
-            expected = _digest(_audit_material(row.get("prev_hash"), row["chain_index"], row), key if keyed else None)
+            expected = _digest(_audit_material(row.get("prev_hash") or "", row["chain_index"], row), key if keyed else None)
             if expected != row.get("row_hash"):
                 problems.append(f"row {row['chain_index']} (id {row.get('id')}) does not match its hash")
         if previous is not None and row["chain_index"] == previous["chain_index"] + 1 and row.get("prev_hash") != previous.get("row_hash"):

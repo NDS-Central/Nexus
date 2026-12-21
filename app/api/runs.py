@@ -245,7 +245,7 @@ def list_run_ledger(
         filters = {
             "job_id": job_id, "job_name": job_name, "status": status,
             "from": audit.to_utc_naive(from_ts), "to": audit.to_utc_naive(to_ts),
-            "folder_scope": sorted(principal.allowed_customer_ids) if principal.is_customer_scoped else "all",
+            "folder_scope": sorted(principal.allowed_customer_ids or ()) if principal.is_customer_scoped else "all",
         }
         log_audit_event(
             db, principal, "RUN_LEDGER_EXPORTED", "run_ledger", None,

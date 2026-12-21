@@ -579,8 +579,8 @@ def _dashboard_html() -> str:
     hashes: Dict[str, str] = {}
     for ref, local in stamps.items():
         digest = hashlib.sha256()
-        with open(local, "rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
+        with open(local, "rb") as asset:
+            for block in iter(lambda: asset.read(1024 * 1024), b""):
                 digest.update(block)
         hashes[ref] = digest.hexdigest()[:12]
 

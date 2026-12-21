@@ -1463,7 +1463,7 @@ async def run_script(
                 result=result,
                 run_id=run_id,
             ))
-            waiters = {agent_call}
+            waiters: "set[asyncio.Future[Any]]" = {agent_call}
             stop_wait = None
             if live_session is not None:
                 stop_wait = asyncio.ensure_future(live_session.cancel_event.wait())
