@@ -358,7 +358,8 @@ function Backup-NexusInstall {
         }
         Push-Location $ProjectDir
         try {
-            & $py $helper --project-dir $ProjectDir --dest $dbDir
+            # Out-Host: the helper's message must not become part of this function's return value (the backup folder).
+            & $py $helper --project-dir $ProjectDir --dest $dbDir | Out-Host
             $code = $LASTEXITCODE
         } finally { Pop-Location }
         if ($code -ne 0) {

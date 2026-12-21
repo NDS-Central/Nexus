@@ -356,6 +356,13 @@ def test_windows_scripts():
     check("backup: written outside the install folder, Administrators only, with a real database backup",
           "NexusOrchestratorBackups" in control and "S-1-5-32-544:(OI)(CI)F" in control and "backup_database.py" in control)
 
+    # Backup-NexusInstall RETURNS the backup folder. Anything a native command prints inside it would join the return
+    # value (found on a real upgrade: the helper's "Database backup written" line turned the folder into an array).
+    fn = control[control.index("function Backup-NexusInstall"):control.index("function Read-NexusInstallState")]
+    native = [ln for ln in code_lines(fn) if re.match(r"\s*&\s+(\$py|\$helper|robocopy)", ln)]
+    check("backup: every native command inside Backup-NexusInstall is kept out of its return value",
+          bool(native) and all("Out-Host" in ln or "Out-Null" in ln or "Set-Content" in ln for ln in native), str(native))
+
     check("https: only an ACTIVE setting counts, and the result is verified", "Set-EnvSetting" in https and '-notmatch "SSL_CERTFILE="' not in https and "plan_listener" in https)
     check("https: the service account is given read access to the key", "$ServiceSid" in https and "(OI)(CI)RX" in https)
 
