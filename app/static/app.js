@@ -24,10 +24,58 @@ let runSortDir = 'desc';
 
 let activeTab = 'jobs';
 let refreshTimer = null;
-let authToken = localStorage.getItem('nexus_auth_token') || '';
-let currentUser = { username: 'admin', role: 'admin', permissions: [], strict_auth_mode: false };
+// The session token lives in sessionStorage: it goes when the tab closes and is not shared with other tabs.
+// A token left in localStorage by an older version of this page is moved over once and removed there.
+function readStoredToken() {
+    try {
+        const legacy = localStorage.getItem('nexus_auth_token');
+        if (legacy) {
+            localStorage.removeItem('nexus_auth_token');
+            if (!sessionStorage.getItem('nexus_auth_token')) sessionStorage.setItem('nexus_auth_token', legacy);
+        }
+        return sessionStorage.getItem('nexus_auth_token') || '';
+    } catch (e) { return ''; }
+}
+
+function storeAuthToken(token) {
+    authToken = token || '';
+    try {
+        if (authToken) sessionStorage.setItem('nexus_auth_token', authToken);
+        else sessionStorage.removeItem('nexus_auth_token');
+    } catch (e) { /* storage unavailable: the token still works until the page is closed */ }
+}
+
+let authToken = readStoredToken();
+// Until the server says who this is, nobody is signed in: no role, no permissions, no admin label.
+const GUEST_USER = { username: 'Not signed in', role: 'guest', permissions: [], strict_auth_mode: true, idle_timeout_minutes: 0 };
+let currentUser = Object.assign({}, GUEST_USER);
+let sessionProblem = '';      // set when /api/auth/me could not be read for a reason other than "sign in"
 let latestSystemStatus = null;
 
+// May the signed-in user do this? The list comes from GET /api/auth/me. The server decides in the end; this
+// only keeps buttons that would be refused off the screen. A server too old to send the list hides nothing.
+function can(permission) {
+    if (currentUser.role === 'guest') return false;
+    if (!Array.isArray(currentUser.permissions)) return true;
+    return currentUser.permissions.includes(permission);
+}
+
+function isSignedIn() {
+    return currentUser.role !== 'guest';
+}
+
+// Whole numbers that go into markup or an inline handler (ids, counts) pass through here, so a value that is
+// not a number can never become markup.
+function intArg(value) {
+    const n = parseInt(value, 10);
+    return Number.isFinite(n) ? String(n) : '0';
+}
+
+// Every call to the server goes through here.
+//   options.background = true  marks a request made by a timer (polling), not by the person. The server does
+//                              not count it as activity, so an unattended console still times out.
+// A network failure does not throw: it comes back as a response with ok=false and a readable message, so
+// every caller's "if (!res.ok)" branch reports it instead of the click silently doing nothing.
 async function apiFetch(url, options = {}) {
     const headers = Object.assign({}, options.headers || {});
     if (authToken) {
@@ -36,27 +84,261 @@ async function apiFetch(url, options = {}) {
     if (options.body && !headers['Content-Type']) {
         headers['Content-Type'] = 'application/json';
     }
+    const fetchOptions = Object.assign({}, options, { headers });
+    if (options.background) {
+        headers['X-Nexus-Background'] = '1';
+    } else {
+        lastForegroundRequestAt = Date.now();
+    }
+    delete fetchOptions.background;
     const sentToken = authToken;
-    const res = await fetch(url, Object.assign({}, options, { headers }));
+    let res;
+    try {
+        res = await fetch(url, fetchOptions);
+    } catch (networkErr) {
+        res = new Response(JSON.stringify({ detail: 'Could not reach the server. Check the connection and try again.' }), {
+            status: 599, statusText: 'Network error', headers: { 'Content-Type': 'application/json' }
+        });
+        res.networkError = true;
+        return res;
+    }
     if (res.status === 401 && sentToken && sentToken === authToken) {
-        // The server no longer accepts this session (signed out elsewhere, expired, password or access
-        // changed): forget the token instead of keeping it in the browser, and show the signed-out state.
-        clearAuthToken();
-        setTimeout(() => { refreshAuthSession(); }, 0);
+        // The server no longer accepts this session (signed out elsewhere, expired, timed out, password or
+        // access changed): forget the token, take the previous user's data off the screen, and say why.
+        let why = '';
+        try { why = formatErrorDetail((await res.clone().json()).detail); } catch (e) {}
+        handleSessionEnded(/inactiv|idle/i.test(why) ? why || 'You were signed out after a period of inactivity.' : (why || 'Your session has ended. Sign in again.'));
     }
     return res;
 }
 
 function clearAuthToken() {
-    authToken = '';
-    localStorage.removeItem('nexus_auth_token');
+    storeAuthToken('');
+}
+
+// ---- One place that turns a failed response into text -----------------------------------------------------
+// `detail` can be a string, a list of validation problems ({msg, loc}), or an object ({code, message, ...}).
+function formatErrorDetail(detail) {
+    if (detail === null || detail === undefined || detail === '') return '';
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail)) {
+        return detail.map(d => {
+            if (d === null || d === undefined) return '';
+            if (typeof d === 'string') return d;
+            const where = Array.isArray(d.loc) ? d.loc.filter(x => x !== 'body').join('.') : '';
+            const msg = d.msg || d.message || JSON.stringify(d);
+            return where ? `${where}: ${msg}` : msg;
+        }).filter(Boolean).join('; ');
+    }
+    if (typeof detail === 'object') {
+        if (detail.message || detail.msg) return String(detail.message || detail.msg);
+        if (detail.detail) return formatErrorDetail(detail.detail);
+        try { return JSON.stringify(detail); } catch (e) { return String(detail); }
+    }
+    return String(detail);
+}
+
+// The body of a response as an object, whatever was sent (JSON, plain text, an HTML error page from a proxy,
+// nothing). Read once and remembered on the response, so several callers can ask.
+async function readJsonOrText(res) {
+    if (res._nexusBody !== undefined) return res._nexusBody;
+    let text = '';
+    try { text = await res.text(); } catch (e) { text = ''; }
+    let body;
+    try {
+        body = text ? JSON.parse(text) : {};
+        if (body === null || typeof body !== 'object') body = { detail: String(body) };
+    } catch (e) {
+        // Not JSON. An HTML page (a proxy's 502/504) is not worth showing; plain text is.
+        const plain = /^\s*</.test(text) ? '' : text.trim().slice(0, 300);
+        body = { detail: plain };
+    }
+    res._nexusBody = body;
+    return body;
+}
+
+async function errorText(res) {
+    const body = await readJsonOrText(res);
+    const text = formatErrorDetail(body.detail !== undefined ? body.detail : (body.message || body.error));
+    if (text) return text;
+    if (res.status === 401) return 'Sign in to do this.';
+    if (res.status === 403) return 'You do not have permission to do this.';
+    if (res.status === 502 || res.status === 503 || res.status === 504) return `The server is not responding (HTTP ${res.status}). Try again in a moment.`;
+    return res.statusText ? `${res.statusText} (HTTP ${res.status})` : `HTTP ${res.status}`;
+}
+
+// The object a refusal carries when the server wants a decision ({code, message, ...}), or null.
+async function errorCode(res) {
+    const body = await readJsonOrText(res);
+    return body && body.detail && typeof body.detail === 'object' && !Array.isArray(body.detail) ? body.detail : null;
+}
+
+async function alertError(prefix, res) {
+    alert(`${prefix}: ${await errorText(res)}`);
+}
+
+// For actions that change or remove something: optionally asks first, sends the request, and always tells
+// the person when the server refused. Returns the response when it succeeded (including "saved for approval"),
+// or null when it was cancelled or failed.
+async function confirmAndCall(confirmText, url, options, failPrefix) {
+    if (confirmText && !confirm(confirmText)) return null;
+    const res = await apiFetch(url, options);
+    if (!res.ok) {
+        await alertError(failPrefix || 'The action failed', res);
+        return null;
+    }
+    await notifyIfPendingApproval(res);
+    return res;
+}
+
+// ---- Inactivity ---------------------------------------------------------------------------------------------
+// The server ends a session that has not been used for idle_timeout_minutes (from /api/auth/me). The page does
+// the same on its own clock, so an unattended screen is cleared even when no request happens to be made.
+let lastUserActivityAt = Date.now();
+let lastForegroundRequestAt = Date.now();
+let idleWarningShown = false;
+
+function noteUserActivity() {
+    lastUserActivityAt = Date.now();
+    if (idleWarningShown) {
+        // The person answered the warning by doing something: stay signed in, here and on the server.
+        showIdleWarning(false);
+        keepSessionAlive();
+    }
+}
+['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(evt =>
+    document.addEventListener(evt, noteUserActivity, { passive: true, capture: true }));
+
+function showIdleWarning(show) {
+    idleWarningShown = show;
+    const box = document.getElementById('idle-warning-notice');
+    if (box) box.classList.toggle('hidden', !show);
+}
+
+// Someone typing in a form for a long time makes no request of their own, and the server would count that as
+// idle. While the person is active, one small request that is not marked as background keeps the two in step.
+function keepSessionAlive() {
+    if (!authToken) return;
+    apiFetch('/api/auth/me').catch(() => {});
+}
+
+function checkIdleTimeout() {
+    const minutes = Number(currentUser.idle_timeout_minutes) || 0;
+    if (!minutes || !authToken) { if (idleWarningShown) showIdleWarning(false); return; }
+    const limit = minutes * 60000;
+    const idleFor = Date.now() - lastUserActivityAt;
+    if (idleFor >= limit) {
+        showIdleWarning(false);
+        // Tell the server too, so the token is useless afterwards, then clear the screen.
+        fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${authToken}`, 'X-Nexus-Background': '1' } }).catch(() => {});
+        handleSessionEnded(`You were signed out after ${minutes} minute${minutes === 1 ? '' : 's'} of inactivity.`);
+        return;
+    }
+    // A minute's notice (WCAG 2.2.1): any key press or click keeps the session.
+    if (limit - idleFor <= 60000 && !idleWarningShown) {
+        showIdleWarning(true);
+        announce('You will be signed out in under a minute because of inactivity. Press a key or click to stay signed in.');
+    }
+    // Active recently, but no request of the person's own for a third of the idle time: refresh the server's timer.
+    if (lastUserActivityAt > lastForegroundRequestAt && Date.now() - lastForegroundRequestAt >= Math.max(30000, limit / 3)) {
+        keepSessionAlive();
+    }
+}
+setInterval(checkIdleTimeout, 15000);
+
+// The session is over (sign-out, expiry, inactivity, access changed). Nothing of the previous user may stay
+// on screen or in memory: every cached list is emptied and every view is drawn again, empty.
+let sessionEndNotice = '';
+function handleSessionEnded(message) {
+    const hadSession = !!authToken || isSignedIn();
+    clearAuthToken();
+    resetClientState();
+    sessionEndNotice = message || '';
+    if (hadSession) {
+        setTimeout(async () => {
+            await refreshAuthSession();
+            if (!isSignedIn()) openAuthModal();
+        }, 0);
+    }
+}
+
+function resetClientState() {
+    allJobs = []; allRuns = []; allCustomers = []; allQueues = []; allHolidays = [];
+    allMaintenanceWindows = []; allCredentials = []; allVariables = [];
+    lastJobsPayloadText = ''; lastRunsPayloadText = '';
+    _userEditCache = [];
+    latestSystemStatus = null;
+    currentUser = Object.assign({}, GUEST_USER);
+    stopLiveLogStreams();
+    activeLogRunId = null;
+    assistantConversationId = null;
+    clearNewApiKeyBanner();
+    clearRevealedSecret();
+    showIdleWarning(false);
+    setStaleNotice(false);
+    document.querySelectorAll('[id$="-modal"]').forEach(m => { if (m.id !== 'auth-modal') m.classList.add('hidden'); });
+    const signIn = text => `<tr><td colspan="10" class="px-5 py-8 text-center text-amber-400">${escapeHtml(text)}</td></tr>`;
+    const setHtml = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
+    setHtml('jobs-table-body', signIn('Sign in to see jobs. Use the user button in the top bar.'));
+    setHtml('runs-table-body', signIn('Sign in to see run history.'));
+    ['customers-grid', 'queues-list-container', 'holiday-dates-list', 'maintenance-list-container',
+     'variables-list-container', 'credentials-table-container', 'users-list-container', 'apikeys-list-container',
+     'sso-mappings-list-container', 'audit-logs-container', 'isolation-items', 'job-changes-body',
+     'customer-folder-pills', 'assistant-log', 'log-stdout', 'log-stderr', 'auth-session-info'].forEach(id => setHtml(id, ''));
+    const holSel = document.getElementById('holiday-cal-select');
+    if (holSel) holSel.innerHTML = '';
+    document.getElementById('isolation-card')?.classList.add('hidden');
+    document.getElementById('job-approval-banner')?.classList.add('hidden');
+    document.getElementById('active-maintenance-banner')?.classList.add('hidden');
+    ['stat-total-jobs', 'stat-active-jobs', 'stat-paused-jobs', 'stat-customers', 'stat-queues', 'stat-queued-runs',
+     'stat-total-runs', 'stat-missed-runs', 'stat-credentials', 'jobs-count-tab'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = '-';
+    });
+    syncShortCodeFilterUI('job');
+    syncShortCodeFilterUI('run');
+    applyPermissionVisibility();
+}
+
+// Static buttons and forms in index.html say which permission they need with data-requires="permission".
+function applyPermissionVisibility(root) {
+    (root || document).querySelectorAll('[data-requires]').forEach(el => {
+        const allowed = el.getAttribute('data-requires').split(/\s+/).filter(Boolean).some(can);
+        el.classList.toggle('perm-hidden', !allowed);
+        if (!allowed) el.setAttribute('aria-hidden', 'true'); else el.removeAttribute('aria-hidden');
+    });
+}
+
+// Replaces a table body (or any list) without losing the keyboard position: when the focused control is
+// inside, the same control in the same row gets the focus back after the new markup is in place. Rows carry
+// data-row-key so "the same row" survives sorting and refreshes.
+function replaceHtmlKeepingFocus(container, html) {
+    const active = document.activeElement;
+    let rowKey = null, index = -1;
+    if (active && container.contains(active)) {
+        const row = active.closest('[data-row-key]');
+        if (row) {
+            rowKey = row.getAttribute('data-row-key');
+            index = [...row.querySelectorAll(FOCUSABLE)].indexOf(active);
+        }
+    }
+    const scrollParent = container.closest('.overflow-x-auto, .overflow-y-auto');
+    const scrollTop = scrollParent ? scrollParent.scrollTop : 0;
+    container.innerHTML = html;
+    if (scrollParent) scrollParent.scrollTop = scrollTop;
+    if (rowKey !== null) {
+        const row = [...container.querySelectorAll('[data-row-key]')].find(r => r.getAttribute('data-row-key') === rowKey);
+        const items = row ? [...row.querySelectorAll(FOCUSABLE)] : [];
+        const target = items[index] || items[items.length - 1] || container.querySelector(FOCUSABLE);
+        if (target) target.focus({ preventScroll: true });
+    }
 }
 
 // Documentation downloads require sign-in, so plain <a href> links cannot be used (no Authorization header).
 async function fetchDocBlob(path) {
     const res = await apiFetch(path);
     if (!res.ok) {
-        throw new Error(res.status === 401 || res.status === 403 ? 'Sign in to download documentation.' : `Download failed (HTTP ${res.status}).`);
+        throw new Error(res.status === 401 || res.status === 403 ? 'Sign in to download documentation.' : `Download failed: ${await errorText(res)}`);
     }
     return res.blob();
 }
@@ -88,7 +370,7 @@ async function loadOverviewVideo() {
         video.src = URL.createObjectURL(blob);
         overviewVideoLoaded = true;
     } catch (e) {
-        video.insertAdjacentHTML('afterend', `<div class="p-4 text-sm text-slate-300">${e.message || 'Video unavailable.'}</div>`);
+        video.insertAdjacentHTML('afterend', `<div class="p-4 text-sm text-slate-300">${escapeHtml(e.message || 'Video unavailable.')}</div>`);
         video.classList.add('hidden');
     }
 }
@@ -108,49 +390,128 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     await refreshAuthSession();
-    await loadReferenceData();
-    await checkStatus();
-    initAssistant();
-    loadLicense();
-    setInterval(loadLicense, 300000);
-    await loadJobs();
-    await loadRuns();
+    if (isSignedIn()) {
+        await loadReferenceData();
+        await checkStatus();
+        initAssistant();
+        loadLicense();
+        await loadJobs();
+        await loadRuns();
+    } else {
+        resetClientState();
+        await refreshAuthSession();
+    }
 
     const urlParams = new URLSearchParams(window.location.search);
     if (urlParams.get('tab') === 'help' || window.location.pathname.includes('/help')) {
         switchTab('help');
     }
 
-    refreshTimer = setInterval(() => {
-        checkStatus();
-        if (activeTab === 'jobs') {
-            loadJobs(false);
-        } else if (activeTab === 'runs') {
-            loadRuns(false);
-        } else if (activeTab === 'orchestration') {
-            loadQueuesOnly();
+    scheduleNextPoll();
+    document.addEventListener('visibilitychange', () => {
+        // Coming back to the tab: catch up at once instead of waiting for the next tick.
+        if (document.visibilityState === 'visible' && isSignedIn()) {
+            pollFailures = 0;
+            scheduleNextPoll(300);
         }
-    }, 4000);
+    });
+    setInterval(() => { if (document.visibilityState === 'visible' && isSignedIn()) loadLicense(true); }, 300000);
 });
 
-async function refreshAuthSession() {
+// ---- Background refresh ---------------------------------------------------------------------------------------
+// The lists refresh on a timer only while this tab is visible and someone is signed in. A hidden tab or a
+// signed-out page asks the server for nothing. When the server stops answering, the gap between attempts
+// doubles (up to a minute) and a notice says the figures on screen may be out of date.
+const POLL_INTERVAL_MS = 5000;
+const POLL_MAX_INTERVAL_MS = 60000;
+let pollFailures = 0;
+
+function scheduleNextPoll(delayMs) {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    const delay = delayMs !== undefined ? delayMs : Math.min(POLL_MAX_INTERVAL_MS, POLL_INTERVAL_MS * Math.pow(2, pollFailures));
+    refreshTimer = setTimeout(pollTick, delay);
+}
+
+async function pollTick() {
     try {
-        const res = await apiFetch('/api/auth/me');
+        if (document.visibilityState !== 'visible' || !isSignedIn()) {
+            // Not signed in because the server could not be reached (not because sign-in is needed): keep
+            // trying, further and further apart, and load the page when it answers again.
+            if (document.visibilityState === 'visible' && sessionProblem) {
+                await refreshAuthSession();
+                if (isSignedIn()) {
+                    pollFailures = 0;
+                    await loadReferenceData();
+                    await checkStatus(true);
+                    await loadJobs();
+                } else {
+                    pollFailures = Math.min(pollFailures + 1, 6);
+                }
+            }
+            return;
+        }
+        const ok = await checkStatus(true);
+        if (!isSignedIn()) return;
+        if (activeTab === 'jobs') {
+            await loadJobs(false, true);
+        } else if (activeTab === 'runs') {
+            await loadRuns(false, true);
+        } else if (activeTab === 'orchestration') {
+            await loadQueuesOnly(true);
+        }
+        pollFailures = ok ? 0 : Math.min(pollFailures + 1, 6);
+        setStaleNotice(!ok);
+    } catch (e) {
+        pollFailures = Math.min(pollFailures + 1, 6);
+        setStaleNotice(true);
+    } finally {
+        scheduleNextPoll();
+    }
+}
+
+function setStaleNotice(show) {
+    const box = document.getElementById('stale-data-notice');
+    if (box) box.classList.toggle('hidden', !show);
+}
+
+async function refreshAuthSession() {
+    sessionProblem = '';
+    try {
+        const res = await apiFetch('/api/auth/me', { background: true });
         if (res.ok) {
-            currentUser = await res.json();
+            const me = await readJsonOrText(res);
+            currentUser = Object.assign({ permissions: [], idle_timeout_minutes: 0 }, me);
+            if (!Array.isArray(currentUser.permissions)) currentUser.permissions = [];
+            if (!currentUser.role) currentUser.role = 'guest';
         } else if (res.status === 401) {
-            currentUser = { username: 'Sign In Required', role: 'guest', permissions: [], strict_auth_mode: true };
+            currentUser = Object.assign({}, GUEST_USER);
+        } else {
+            // Not "sign in": the server is down, a proxy answered, or the request never arrived. Show that,
+            // not a made-up identity.
+            currentUser = Object.assign({}, GUEST_USER, { username: 'Server unavailable' });
+            sessionProblem = await errorText(res);
         }
     } catch (e) {
-        console.warn('Auth check warning:', e);
+        currentUser = Object.assign({}, GUEST_USER, { username: 'Server unavailable' });
+        sessionProblem = String(e && e.message ? e.message : e);
     }
     const lbl = document.getElementById('current-user-label');
     if (lbl) {
-        lbl.textContent = `${currentUser.username.replace(' (unauthenticated-dev)', '')} [${currentUser.role}]`;
+        const name = String(currentUser.username || '').replace(' (unauthenticated-dev)', '');
+        lbl.textContent = isSignedIn() ? `${name} [${currentUser.role}]` : (sessionProblem ? 'Server unavailable' : 'Sign in');
+    }
+    const problemBox = document.getElementById('session-problem-notice');
+    if (problemBox) {
+        problemBox.textContent = sessionProblem ? `The server could not be reached, so nothing is shown: ${sessionProblem}` : '';
+        problemBox.classList.toggle('hidden', !sessionProblem);
     }
     const strictBtn = document.getElementById('strict-auth-btn');
     if (strictBtn) {
-        strictBtn.textContent = currentUser.strict_auth_mode ? 'Strict Auth: ENFORCED' : 'Strict Auth: Optional';
+        // When sign-in is required by the server's configuration the switch cannot change anything.
+        const fixed = currentUser.auth_required_by_config === true;
+        strictBtn.textContent = currentUser.strict_auth_mode ? (fixed ? 'Sign-in: REQUIRED (set by configuration)' : 'Strict Auth: ENFORCED') : 'Strict Auth: Optional';
+        strictBtn.disabled = fixed;
+        strictBtn.title = fixed ? 'Sign-in is required by the server configuration (AUTH_REQUIRED) and cannot be switched off here.' : 'Switch sign-in enforcement on or off';
         strictBtn.className = currentUser.strict_auth_mode
             ? 'px-2.5 py-1 rounded-lg bg-emerald-900 text-emerald-300 border border-emerald-700 text-[11px] font-semibold'
             : 'px-2.5 py-1 rounded-lg bg-slate-700 text-slate-300 text-[11px] font-semibold';
@@ -164,6 +525,7 @@ async function refreshAuthSession() {
         const canWrap = currentUser.is_windows && currentUser.key_protection && !currentUser.key_protection.includes('DPAPI');
         dpapiBtn.classList.toggle('hidden', !canWrap);
     }
+    applyPermissionVisibility();
 }
 
 async function loadReferenceData() {
@@ -175,11 +537,18 @@ async function loadReferenceData() {
             apiFetch('/api/credentials'),
             apiFetch('/api/variables')
         ]);
-        if (cRes.ok) allCustomers = await cRes.json();
-        if (qRes.ok) allQueues = await qRes.json();
-        if (hRes.ok) allHolidays = await hRes.json();
-        if (crRes.ok) allCredentials = await crRes.json();
-        if (vRes.ok) allVariables = await vRes.json();
+        // A list that could not be read is emptied, not kept: after a sign-out, a role change or a lost
+        // connection the previous contents may no longer be this user's to see.
+        const listOrEmpty = async res => {
+            if (!res.ok) return [];
+            const body = await readJsonOrText(res);
+            return Array.isArray(body) ? body : [];
+        };
+        allCustomers = await listOrEmpty(cRes);
+        allQueues = await listOrEmpty(qRes);
+        allHolidays = await listOrEmpty(hRes);
+        allCredentials = await listOrEmpty(crRes);
+        allVariables = await listOrEmpty(vRes);
 
         renderCustomerFolderPills();
         populateQueueFilterDropdown();
@@ -190,12 +559,15 @@ async function loadReferenceData() {
     }
 }
 
-async function checkStatus() {
-    loadChangePolicy();
+// Returns true when the server answered. `background` marks the timer's own calls (see apiFetch).
+let statusChecks = 0;
+async function checkStatus(background = false) {
+    // The count of waiting change requests moves slowly: ask every fourth tick, not every tick.
+    if (!background || (statusChecks++ % 4) === 0) loadChangePolicy(background);
     try {
-        const res = await apiFetch('/api/status');
+        const res = await apiFetch('/api/status', { background });
         if (!res.ok) throw new Error('Status offline');
-        const data = await res.json();
+        const data = await readJsonOrText(res);
 
         const badge = document.getElementById('system-status-badge');
         if (badge) {
@@ -231,7 +603,7 @@ async function checkStatus() {
         if (retSummary) {
             const sysDays = data.default_log_retention_days ?? 30;
             const sysRuns = data.default_log_retention_max_runs ?? 200;
-            retSummary.innerHTML = `<i aria-hidden="true" class="fa-solid fa-recycle mr-1 text-cyan-400"></i>System Default Retention: <b>${formatRetentionLabel(sysDays, sysRuns)}</b>`;
+            retSummary.innerHTML = `<i aria-hidden="true" class="fa-solid fa-recycle mr-1 text-cyan-400"></i>System Default Retention: <b>${escapeHtml(formatRetentionLabel(sysDays, sysRuns))}</b>`;
         }
         const mwBanner = document.getElementById('active-maintenance-banner');
         const mwText = document.getElementById('active-maintenance-text');
@@ -244,12 +616,14 @@ async function checkStatus() {
                 mwBanner.classList.add('hidden');
             }
         }
+        return true;
     } catch (e) {
         const badge = document.getElementById('system-status-badge');
         if (badge) {
             badge.className = 'px-2.5 py-1 rounded-full bg-rose-950/70 border border-rose-700/60 text-rose-300 font-medium hidden md:flex items-center';
             badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-rose-400 mr-2"></span> Disconnected';
         }
+        return false;
     }
 }
 
@@ -351,7 +725,7 @@ function renderShortCodeMenuItems(scope) {
                 </label>
                 <div class="flex items-center space-x-1.5 shrink-0 ml-2">
                     <button type="button" onclick="selectOnlyShortCode('${scope}', ${jsArg(item.code)})" class="opacity-0 group-hover:opacity-100 text-[10px] text-indigo-400 hover:text-indigo-300 px-1 transition" title="Select only ${escapeHtml(item.code)}">only</button>
-                    <span class="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">${item.job_count}</span>
+                    <span class="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">${intArg(item.job_count)}</span>
                 </div>
             </div>
         `;
@@ -479,7 +853,7 @@ function renderCustomerFolderPills() {
                 <i aria-hidden="true" class="fa-solid ${icon} text-[11px]"></i>
                 <span class="font-mono text-[11px] ${active ? 'text-cyan-100 font-bold' : 'text-cyan-400'}">[${escapeHtml(code)}]</span>
                 <span>${escapeHtml(c.name)}</span>
-                <span class="text-[10px] px-1.5 py-0.2 rounded bg-black/40 text-slate-300">${c.job_count}</span>
+                <span class="text-[10px] px-1.5 py-0.2 rounded bg-black/40 text-slate-300">${intArg(c.job_count)}</span>
                 ${pausedTag}
             </button>
         `;
@@ -504,36 +878,52 @@ function populateQueueFilterDropdown() {
     if (!sel) return;
     const prev = sel.value;
     sel.innerHTML = '<option value="">All Batch Queues</option>' + allQueues.map(q =>
-        `<option value="${escapeHtml(q.name)}">${escapeHtml(q.name)} (${q.max_concurrency === 1 ? 'Single-Thread' : q.max_concurrency + ' Threads'})</option>`
+        `<option value="${escapeHtml(q.name)}">${escapeHtml(q.name)} (${q.max_concurrency === 1 ? 'Single-Thread' : intArg(q.max_concurrency) + ' Threads'})</option>`
     ).join('');
     sel.value = prev;
 }
 
-async function loadJobs(showLoading = true) {
+let lastJobsPayloadText = '';
+let lastRunsPayloadText = '';
+
+// The list comes without script text (?summary=true); the editor fetches the full job when it opens.
+async function loadJobs(showLoading = true, background = false) {
     const tbody = document.getElementById('jobs-table-body');
+    if (!isSignedIn()) {
+        tbody.innerHTML = `<tr><td colspan="8" class="px-5 py-8 text-center text-amber-400">Sign in to see jobs. Use the user button in the top bar.</td></tr>`;
+        return;
+    }
     if (showLoading && allJobs.length === 0) {
         tbody.innerHTML = `<tr><td colspan="8" class="px-5 py-8 text-center text-slate-400"><i aria-hidden="true" class="fa-solid fa-spinner fa-spin mr-2"></i> Loading jobs...</td></tr>`;
     }
 
-    try {
-        const res = await apiFetch('/api/jobs');
-        if (res.status === 401) {
-            tbody.innerHTML = `<tr><td colspan="8" class="px-5 py-8 text-center text-amber-400">Authentication required. Click the user shield button in the navbar to sign in.</td></tr>`;
-            return;
-        }
-        if (!res.ok) {
-            // Keep the last good list: an error body ({detail: ...}) is not an array and would break every table.
-            console.error('Loading jobs failed: HTTP ' + res.status);
-            return;
-        }
-        const jobsPayload = await res.json();
-        if (!Array.isArray(jobsPayload)) return;
-        allJobs = jobsPayload;
-        syncShortCodeFilterUI('job');
-        filterJobs();
-    } catch (e) {
-        console.error('Error loading jobs:', e);
+    const res = await apiFetch('/api/jobs?summary=true', { background });
+    if (res.status === 401) {
+        allJobs = [];
+        lastJobsPayloadText = '';
+        tbody.innerHTML = `<tr><td colspan="8" class="px-5 py-8 text-center text-amber-400">Sign in to see jobs. Use the user button in the top bar.</td></tr>`;
+        return;
     }
+    if (!res.ok) {
+        // Keep the last good list on screen, but say that it may be out of date and why.
+        const why = await errorText(res);
+        setStaleNotice(true);
+        if (!allJobs.length) {
+            tbody.innerHTML = `<tr><td colspan="8" class="px-5 py-8 text-center text-rose-300">The job list could not be loaded: ${escapeHtml(why)}</td></tr>`;
+        }
+        if (!background) announce('The job list could not be loaded: ' + why);
+        return;
+    }
+    const jobsPayload = await readJsonOrText(res);
+    if (!Array.isArray(jobsPayload)) return;
+    // Nothing changed since the last refresh: leave the table alone, so the keyboard position, the reading
+    // position of a screen reader and the row under the mouse all stay where they are.
+    const payloadText = JSON.stringify(jobsPayload);
+    if (background && payloadText === lastJobsPayloadText) return;
+    lastJobsPayloadText = payloadText;
+    allJobs = jobsPayload;
+    syncShortCodeFilterUI('job');
+    filterJobs();
 }
 
 function sortJobsBy(field) {
@@ -678,8 +1068,11 @@ function renderJobsTable(jobs) {
         tbody.innerHTML = `<tr><td colspan="8" class="px-5 py-8 text-center text-slate-400">No jobs match the current Short Code or filter selection.</td></tr>`;
         return;
     }
+    const mayRun = can('operate'), mayEdit = can('manage_jobs');
 
-    tbody.innerHTML = jobs.map(job => {
+    replaceHtmlKeepingFocus(tbody, jobs.map(job => {
+        const jobId = intArg(job.id);
+        const latestRunId = job.latest_run && job.latest_run.id ? intArg(job.latest_run.id) : '';
         const shortCode = getJobShortCode(job);
         const custName = getJobCustomerName(job);
         const effStatus = getJobEffectiveStatus(job);
@@ -693,7 +1086,7 @@ function renderJobsTable(jobs) {
             perl: 'bg-fuchsia-900/60 text-fuchsia-300 border-fuchsia-700',
             shell: 'bg-purple-900/60 text-purple-300 border-purple-700'
         };
-        const badgeClass = typeColors[job.script_type.toLowerCase()] || 'bg-slate-700 text-slate-300';
+        const badgeClass = typeColors[String(job.script_type || '').toLowerCase()] || 'bg-slate-700 text-slate-300';
 
         const statusColors = {
             queued: 'bg-purple-900/60 text-purple-300 border-purple-700',
@@ -720,22 +1113,23 @@ function renderJobsTable(jobs) {
             idle: 'IDLE'
         };
         const statusClasses = `px-2 py-0.5 rounded border text-[10px] font-semibold whitespace-nowrap ${statusColors[effStatus] || 'bg-slate-700 text-slate-300'}`;
-        const statusText = statusLabels[effStatus] || effStatus.toUpperCase();
+        // The status comes from the server and, for remote runs, from a worker agent: it is text, never markup.
+        const statusText = escapeHtml(statusLabels[effStatus] || String(effStatus).toUpperCase());
         // Clicking the status opens the log of the current run (live) or of the most recent run.
-        const statusBadge = (job.latest_run && job.latest_run.id)
-            ? `<button type="button" onclick="viewRunLog(${job.latest_run.id})" class="${statusClasses} hover:brightness-125 cursor-pointer underline decoration-dotted underline-offset-2" title="Click to view the ${(effStatus === 'running' || effStatus === 'queued') ? 'live log of the current run' : 'log of the last run'} (Run #${job.latest_run.id})" aria-label="${escapeHtml(statusText)} - view log of run ${job.latest_run.id}">${statusText}</button>`
+        const statusBadge = latestRunId
+            ? `<button type="button" onclick="viewRunLog(${latestRunId})" class="${statusClasses} hover:brightness-125 cursor-pointer underline decoration-dotted underline-offset-2" title="Click to view the ${(effStatus === 'running' || effStatus === 'queued') ? 'live log of the current run' : 'log of the last run'} (Run #${latestRunId})" aria-label="${statusText} - view log of run ${latestRunId}">${statusText}</button>`
             : `<span class="${statusClasses}">${statusText}</span>`;
 
         const prompts = parsePromptSchema(job.parameters_schema);
         const promptBadge = prompts.length > 0
-            ? `<span class="text-[10px] bg-amber-950 text-amber-300 border border-amber-800 px-1.5 py-0.5 rounded" title="Prompts user for ${prompts.length} parameter(s) when run"><i aria-hidden="true" class="fa-solid fa-sliders mr-0.5"></i>Prompt</span>`
+            ? `<span class="text-[10px] bg-amber-950 text-amber-300 border border-amber-800 px-1.5 py-0.5 rounded" title="Prompts user for ${intArg(prompts.length)} parameter(s) when run"><i aria-hidden="true" class="fa-solid fa-sliders mr-0.5"></i>Prompt</span>`
             : '';
 
         const custObj = allCustomers.find(c => c.id === job.customer_id);
         const effectiveAlertEmail = job.effective_alert_email || job.alert_email || (custObj && custObj.alert_email) || '';
         const alertSource = job.alert_email ? 'Job Override' : (effectiveAlertEmail ? 'Client Fallback' : '');
         const alertBadge = effectiveAlertEmail
-            ? `<button type="button" onclick="testJobAlertEmail(${job.id})" class="text-[10px] ${
+            ? `<button type="button" onclick="testJobAlertEmail(${jobId})" class="text-[10px] ${
                 job.alert_email ? 'bg-rose-950/80 text-rose-300 border-rose-800' : 'bg-slate-800 text-cyan-300 border-slate-700'
               } hover:border-rose-400 border px-1.5 py-0.5 rounded transition inline-flex items-center" title="Error Alert Email (${escapeHtml(alertSource)}): ${escapeHtml(effectiveAlertEmail)} — click to test"><i aria-hidden="true" class="fa-regular fa-envelope mr-1"></i>${job.alert_email ? 'Job Email' : 'Client Email'}</button>`
             : '';
@@ -743,7 +1137,7 @@ function renderJobsTable(jobs) {
         const effectiveAlertSms = job.effective_alert_sms || job.alert_sms || (custObj && custObj.alert_sms) || '';
         const smsSource = job.alert_sms ? 'Job Override' : (effectiveAlertSms ? 'Client Fallback' : '');
         const smsBadge = effectiveAlertSms
-            ? `<button type="button" onclick="testJobAlertSms(${job.id})" class="text-[10px] ${
+            ? `<button type="button" onclick="testJobAlertSms(${jobId})" class="text-[10px] ${
                 job.alert_sms ? 'bg-emerald-950/80 text-emerald-300 border-emerald-800' : 'bg-slate-800 text-teal-300 border-slate-700'
               } hover:border-emerald-400 border px-1.5 py-0.5 rounded transition inline-flex items-center" title="Error Alert SMS (${escapeHtml(smsSource)}): ${escapeHtml(effectiveAlertSms)} — click to test"><i aria-hidden="true" class="fa-solid fa-comment-sms mr-1"></i>${job.alert_sms ? 'Job SMS' : 'Client SMS'}</button>`
             : '';
@@ -755,7 +1149,7 @@ function renderJobsTable(jobs) {
         const succNames = job.on_success_job_names || [];
         const failNames = job.on_failure_job_names || [];
         const dagBadge = (succNames.length || failNames.length)
-            ? `<span class="text-[10px] bg-indigo-950/80 text-indigo-300 border border-indigo-800 px-1.5 py-0.5 rounded inline-flex items-center" title="Workflow Chain — On Success: ${escapeHtml(succNames.join(', ') || 'None')} | On Failure: ${escapeHtml(failNames.join(', ') || 'None')}"><i aria-hidden="true" class="fa-solid fa-diagram-project mr-1 text-[9px]"></i>+${succNames.length + failNames.length} Chain</span>`
+            ? `<span class="text-[10px] bg-indigo-950/80 text-indigo-300 border border-indigo-800 px-1.5 py-0.5 rounded inline-flex items-center" title="Workflow Chain — On Success: ${escapeHtml(succNames.join(', ') || 'None')} | On Failure: ${escapeHtml(failNames.join(', ') || 'None')}"><i aria-hidden="true" class="fa-solid fa-diagram-project mr-1 text-[9px]"></i>+${intArg(succNames.length + failNames.length)} Chain</span>`
             : '';
 
         const slaParts = [];
@@ -794,17 +1188,17 @@ function renderJobsTable(jobs) {
         } else if (job.schedule_type === 'cron') {
             schedText = `<span class="text-indigo-300 font-mono">Cron: ${escapeHtml(job.schedule_value || '')}</span>`;
         } else if (job.schedule_type === 'interval') {
-            const val = job.schedule_value || '';
+            const val = String(job.schedule_value || '');
             let label = `Every ${val}s`;
             if (val.endsWith('m')) label = `Every ${val.replace('m', '')} mins`;
             else if (val.endsWith('h')) label = `Every ${val.replace('h', '')} hours`;
             else if (val.endsWith('d')) label = `Every ${val.replace('d', '')} days`;
-            schedText = `<span class="text-emerald-300 font-medium"><i aria-hidden="true" class="fa-solid fa-repeat mr-1"></i> ${label}</span>`;
+            schedText = `<span class="text-emerald-300 font-medium"><i aria-hidden="true" class="fa-solid fa-repeat mr-1"></i> ${escapeHtml(label)}</span>`;
         }
 
         let dayTags = '';
         if (job.allowed_days) {
-            const dLabel = job.allowed_days === 'mon,tue,wed,thu,fri' ? 'M–F' : job.allowed_days.toUpperCase();
+            const dLabel = job.allowed_days === 'mon,tue,wed,thu,fri' ? 'M–F' : String(job.allowed_days).toUpperCase();
             dayTags += `<span class="px-1.5 py-0.2 rounded bg-slate-700 text-slate-200 text-[10px] font-mono mr-1">${escapeHtml(dLabel)}</span>`;
         }
         if (job.holiday_calendar_id && job.holiday_behavior !== 'ignore') {
@@ -812,15 +1206,15 @@ function renderJobsTable(jobs) {
         }
 
         const nextRun = job.next_run_at
-            ? serverDate(job.next_run_at).toLocaleString([],{ month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+            ? escapeHtml(serverDate(job.next_run_at).toLocaleString([],{ month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))
             : (job.schedule_type === 'file_watch' ? '<span class="text-cyan-400 text-[11px]">File Drop</span>' : '-');
 
-        const serverStr = job.effective_server || 'localhost';
+        const serverStr = String(job.effective_server || 'localhost');
         const isRemote = serverStr.toLowerCase() !== 'localhost' && serverStr !== '127.0.0.1';
         const dimCls = job.is_enabled ? '' : 'opacity-65';
 
         return `
-            <tr class="hover:bg-slate-800/70 transition">
+            <tr class="hover:bg-slate-800/70 transition" data-row-key="job-${jobId}">
                 <td class="px-3 py-2.5 whitespace-nowrap ${dimCls}">
                     <button type="button" onclick="toggleShortCodeSelection('job', ${jsArg(shortCode)})" title="${escapeHtml(custName)} — click to filter by ${escapeHtml(shortCode)}" class="px-2.5 py-1 rounded-md border font-mono text-xs font-bold tracking-wide transition inline-flex items-center ${
                         codeSelected ? 'bg-cyan-700 text-white border-cyan-400' : 'bg-cyan-950/60 hover:bg-cyan-900/70 text-cyan-300 border-cyan-800/80'
@@ -830,7 +1224,7 @@ function renderJobsTable(jobs) {
                 </td>
                 <td class="px-3 py-2.5 ${dimCls}">
                     <div class="font-semibold text-slate-100 flex items-center flex-wrap gap-1.5">
-                        <button type="button" onclick="editJob(${job.id})" class="hover:text-indigo-300 hover:underline text-left font-semibold transition max-w-[230px] truncate" title="${escapeHtml(job.name)} — click to view or edit job">${escapeHtml(job.name)}</button>
+                        <button type="button" onclick="editJob(${jobId})" class="hover:text-indigo-300 hover:underline text-left font-semibold transition max-w-[230px] truncate" title="${escapeHtml(job.name)} — click to view ${mayEdit ? 'or edit ' : ''}job">${escapeHtml(job.name)}</button>
                         ${!job.is_enabled ? '<span class="text-[10px] bg-amber-950 text-amber-300 border border-amber-700 px-1.5 py-0.5 rounded">PAUSED</span>' : ''}
                         ${promptBadge}
                         ${alertBadge}
@@ -860,50 +1254,58 @@ function renderJobsTable(jobs) {
                 <td class="px-3 py-2.5 whitespace-nowrap ${dimCls}">${statusBadge}</td>
                 <td class="sticky-actions-td px-3 py-2.5 text-right whitespace-nowrap space-x-1">
                     ${isActiveExecution ? `
-                    <button onclick="cancelJobFromRow(${job.id})" title="Stop / Cancel Active Run" class="px-2 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition">
+                    ${mayRun ? `<button onclick="cancelJobFromRow(${jobId})" title="Stop / Cancel Active Run" class="px-2 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition">
                         <i aria-hidden="true" class="fa-solid fa-stop"></i> Stop
-                    </button>
-                    ${job.latest_run ? `<button onclick="viewRunLog(${job.latest_run.id})" title="Open Live Streaming Console" class="px-2 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-emerald-300 text-xs transition"><i aria-hidden="true" class="fa-solid fa-terminal"></i> Live</button>` : ''}
+                    </button>` : ''}
+                    ${latestRunId ? `<button onclick="viewRunLog(${latestRunId})" title="Open Live Streaming Console" class="px-2 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-emerald-300 text-xs transition"><i aria-hidden="true" class="fa-solid fa-terminal"></i> Live</button>` : ''}
                     ` : `
-                    <button onclick="onRunButtonClick(${job.id})" title="Run Job" class="px-2 py-1 rounded-lg bg-emerald-700/70 hover:bg-emerald-600 text-emerald-100 text-xs transition">
+                    ${mayRun ? `<button onclick="onRunButtonClick(${jobId})" title="Run Job" class="px-2 py-1 rounded-lg bg-emerald-700/70 hover:bg-emerald-600 text-emerald-100 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-play"></i> Run
-                    </button>
+                    </button>` : ''}
                     `}
-                    <button onclick="toggleJob(${job.id})" title="${job.is_enabled ? 'Pause Job' : 'Resume Job'}" class="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-amber-300 text-xs transition">
+                    ${mayRun ? `<button onclick="toggleJob(${jobId})" title="${job.is_enabled ? 'Pause Job' : 'Resume Job'}" aria-label="${job.is_enabled ? 'Pause' : 'Resume'} job ${escapeHtml(job.name)}" class="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-amber-300 text-xs transition">
                         <i aria-hidden="true" class="fa-solid ${job.is_enabled ? 'fa-pause' : 'fa-play'}"></i>
+                    </button>` : ''}
+                    <button onclick="editJob(${jobId})" title="${mayEdit ? 'Edit Job' : 'View Job'}" class="px-2 py-1 rounded-lg bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200 text-xs transition">
+                        <i aria-hidden="true" class="fa-solid ${mayEdit ? 'fa-pen-to-square' : 'fa-eye'} mr-1"></i>${mayEdit ? 'Edit' : 'View'}
                     </button>
-                    <button onclick="editJob(${job.id})" title="Edit Job" class="px-2 py-1 rounded-lg bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200 text-xs transition">
-                        <i aria-hidden="true" class="fa-solid fa-pen-to-square mr-1"></i>Edit
-                    </button>
-                    <button onclick="openJobHistory(${job.id})" title="Version history (v${Number(job.version) || 1})" aria-label="Version history" class="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-cyan-200 text-xs transition">
+                    <button onclick="openJobHistory(${jobId})" title="Version history (v${intArg(job.version || 1)})" aria-label="Version history of ${escapeHtml(job.name)}" class="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-cyan-200 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-clock-rotate-left"></i>
                     </button>
-                    <button onclick="deleteJob(${job.id}, ${jsArg(job.name)})" title="Delete Job" class="p-1.5 rounded-lg bg-rose-900/60 hover:bg-rose-700 text-rose-200 text-xs transition">
+                    ${mayEdit ? `<button onclick="deleteJob(${jobId}, ${jsArg(job.name)})" title="Delete Job" aria-label="Delete job ${escapeHtml(job.name)}" class="p-1.5 rounded-lg bg-rose-900/60 hover:bg-rose-700 text-rose-200 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-trash"></i>
-                    </button>
+                    </button>` : ''}
                 </td>
             </tr>
         `;
-    }).join('');
+    }).join(''));
 }
 
 // =============================================================================
 // 2. INTERACTIVE RUNTIME PROMPT PARAMETERS & JOB EXECUTION
 // =============================================================================
+function jobTargetLabel(job) {
+    const server = String(job.effective_server || 'localhost');
+    return ['localhost', '127.0.0.1'].includes(server.toLowerCase()) ? 'this scheduler host' : server;
+}
+
 function onRunButtonClick(jobId) {
     const job = allJobs.find(j => j.id === jobId);
     if (!job) return;
     const prompts = parsePromptSchema(job.parameters_schema);
     if (prompts.length > 0) {
         openRunPromptModal(job, prompts);
-    } else {
-        executeTriggerJob(jobId, null);
+        return;
     }
+    // The table refreshes by itself, so the row under the mouse can change between looking and clicking:
+    // name the job and where it will run before starting it.
+    if (!confirm(`Run "${job.name}" now on ${jobTargetLabel(job)}?`)) return;
+    executeTriggerJob(jobId, null);
 }
 
 function openRunPromptModal(job, prompts) {
     document.getElementById('run-prompt-job-id').value = job.id;
-    document.getElementById('run-prompt-job-label').innerHTML = `Job <b class="text-white">${escapeHtml(job.name)}</b> requires the following runtime input parameters:`;
+    document.getElementById('run-prompt-job-label').innerHTML = `Job <b class="text-white">${escapeHtml(job.name)}</b> will run on <b class="text-white">${escapeHtml(jobTargetLabel(job))}</b> and requires the following runtime input parameters:`;
     const container = document.getElementById('run-prompt-fields');
 
     container.innerHTML = prompts.map((p, idx) => {
@@ -949,30 +1351,46 @@ async function submitRunWithPrompts(e) {
     await executeTriggerJob(jobId, params);
 }
 
-async function executeTriggerJob(jobId, runtimeParams) {
-    try {
-        const body = runtimeParams ? JSON.stringify({ runtime_params: runtimeParams }) : JSON.stringify({});
-        const res = await apiFetch(`/api/jobs/${jobId}/run`, { method: 'POST', body });
-        if (res.ok) {
-            loadJobs(false);
-            setTimeout(() => { loadJobs(false); loadRuns(false); checkStatus(); }, 900);
-        } else {
-            const err = await res.json();
-            alert('Trigger error: ' + (err.detail || res.statusText));
-        }
-    } catch (e) {
-        alert('Error triggering job: ' + e);
+// Starts a run. When a blackout window or a paused folder covers the job the server refuses (409) and says
+// which; a user with the override permission may go ahead after giving a reason, which is recorded.
+async function executeTriggerJob(jobId, runtimeParams, override) {
+    const payload = {};
+    if (runtimeParams) payload.runtime_params = runtimeParams;
+    if (override) Object.assign(payload, override);
+    const res = await apiFetch(`/api/jobs/${intArg(jobId)}/run`, { method: 'POST', body: JSON.stringify(payload) });
+    if (res.ok) {
+        loadJobs(false);
+        setTimeout(() => { loadJobs(false); loadRuns(false); checkStatus(); }, 900);
+        return;
     }
+    const refusal = res.status === 409 ? await errorCode(res) : null;
+    if (refusal && (refusal.code === 'blackout_active' || refusal.code === 'folder_paused') && !override) {
+        const what = refusal.message || (refusal.code === 'folder_paused'
+            ? 'The Client Folder of this job is paused.'
+            : `A blackout window${refusal.window ? ` ("${refusal.window}")` : ''} is active for this job.`);
+        if (!can('override_blackout')) {
+            alert(`The run was not started.\n\n${what}\n\nYour role may not override this. Ask an administrator, or wait until it ends.`);
+            return;
+        }
+        const reason = prompt(`${what}\n\nThe run was not started. To run it anyway, give the reason (it is recorded with the run and in the audit trail):`);
+        if (reason === null) return;
+        if (reason.trim().length < 5) {
+            alert('A reason of at least 5 characters is needed to override. The run was not started.');
+            return;
+        }
+        await executeTriggerJob(jobId, runtimeParams, { override_blackout: true, override_reason: reason.trim() });
+        return;
+    }
+    await alertError('The run was not started', res);
 }
 
 async function scanMissedJobs() {
     const res = await apiFetch('/api/jobs/check-misfires', { method: 'POST' });
     if (!res.ok) {
-        const err = await res.json();
-        alert('Error: ' + (err.detail || res.statusText));
+        await alertError('The downtime recovery scan failed', res);
         return;
     }
-    const data = await res.json();
+    const data = await readJsonOrText(res);
     alert(`Downtime Recovery Scan Complete:\n• Catch-up jobs triggered: ${data.recovered}\n• Missed runs logged: ${data.missed_logged}`);
     loadJobs(false);
     loadRuns(false);
@@ -980,12 +1398,15 @@ async function scanMissedJobs() {
 }
 
 async function toggleJob(jobId) {
-    const res = await apiFetch(`/api/jobs/${jobId}/toggle`, { method: 'POST' });
+    const job = allJobs.find(j => j.id === jobId);
+    // Pausing stops the schedule: ask first, by name, because the row can move while the table refreshes.
+    if (job && job.is_enabled && !confirm(`Pause "${job.name}"? Its schedule stops until it is resumed.`)) return;
+    const res = await apiFetch(`/api/jobs/${intArg(jobId)}/toggle`, { method: 'POST' });
     if (!res.ok) {
-        const err = await res.json();
-        alert('Action denied: ' + (err.detail || res.statusText));
+        await alertError('The job was not changed', res);
         return;
     }
+    await notifyIfPendingApproval(res);
     loadJobs(false);
     checkStatus();
 }
@@ -993,10 +1414,9 @@ async function toggleJob(jobId) {
 async function cancelJobFromRow(jobId) {
     const job = allJobs.find(j => j.id === jobId);
     if (!confirm(`Stop / cancel active execution for "${job ? job.name : 'Job #' + jobId}"?`)) return;
-    const res = await apiFetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
-    const data = await res.json();
+    const res = await apiFetch(`/api/jobs/${intArg(jobId)}/cancel`, { method: 'POST' });
     if (!res.ok) {
-        alert('Cancel error: ' + (data.detail || res.statusText));
+        await alertError('The run was not stopped', res);
         return;
     }
     loadJobs(false);
@@ -1005,11 +1425,10 @@ async function cancelJobFromRow(jobId) {
 }
 
 async function deleteJob(jobId, name) {
-    if (!confirm(`Delete job "${name}" and its execution history?`)) return;
-    const res = await apiFetch(`/api/jobs/${jobId}`, { method: 'DELETE' });
+    if (!confirm(`Delete job "${name}" and its stored run logs?`)) return;
+    const res = await apiFetch(`/api/jobs/${intArg(jobId)}`, { method: 'DELETE' });
     if (!res.ok) {
-        const err = await res.json();
-        alert('Delete failed: ' + (err.detail || res.statusText));
+        await alertError('The job was not deleted', res);
         return;
     }
     await notifyIfPendingApproval(res);
@@ -1023,29 +1442,47 @@ async function deleteJob(jobId, name) {
 // =============================================================================
 let changePolicy = { approval_required: false, can_approve: false, pending_count: 0, pending_for_me_to_review: 0 };
 
-// When "changes need approval" is on, the server answers 202 and saves the change as a request instead.
+const CHANGE_OBJECT_LABELS = {
+    job: 'job', customer: 'Client Folder', variable: 'variable', queue: 'batch queue',
+    maintenance_window: 'blackout window', holiday_calendar: 'holiday calendar'
+};
+function changeObjectLabel(r) {
+    return CHANGE_OBJECT_LABELS[r.object_type || 'job'] || String(r.object_type || 'job').replace(/_/g, ' ');
+}
+function changeObjectName(r) {
+    return r.object_name || r.job_name || '';
+}
+
+// When "changes need approval" is on, the server answers 202 and saves the change as a request instead. That
+// can happen for a job, a Client Folder, a variable, a queue, a blackout window or a holiday calendar.
 async function notifyIfPendingApproval(res) {
-    if (res.status !== 202) return false;
-    let body = {};
-    try { body = await res.json(); } catch (e) {}
-    alert(`Saved as change request #${body.change_request_id || '?'}.\n\nNothing has changed yet: it takes effect when a different person with approval rights approves it.`);
+    if (!res || res.status !== 202) return false;
+    const body = await readJsonOrText(res);
+    const id = body.request_id || body.change_request_id;
+    alert(`Sent for approval${id ? ` as change request #${id}` : ''}.\n\n` +
+          (typeof body.detail === 'string' && body.detail ? body.detail + '\n\n' : '') +
+          'Nothing has changed yet: it takes effect when a different person with approval rights approves it.');
     loadChangePolicy();
     return true;
 }
 
-async function loadChangePolicy() {
+async function loadChangePolicy(background = false) {
     const banner = document.getElementById('job-approval-banner');
     if (!banner) return;
-    try {
-        const res = await apiFetch('/api/job-changes/policy');
-        if (!res.ok) { banner.classList.add('hidden'); return; }
-        changePolicy = await res.json();
-    } catch (e) { return; }
-    const n = changePolicy.pending_count || 0;
+    if (!isSignedIn()) { banner.classList.add('hidden'); return; }
+    const res = await apiFetch('/api/job-changes/policy', { background });
+    if (!res.ok) { banner.classList.add('hidden'); return; }
+    changePolicy = Object.assign({ approval_required: false, can_approve: false, pending_count: 0, pending_for_me_to_review: 0 }, await readJsonOrText(res));
+    const n = Number(changePolicy.pending_count) || 0;
+    const badge = document.getElementById('change-requests-count');
+    if (badge) {
+        badge.textContent = n ? String(n) : '';
+        badge.classList.toggle('hidden', !n);
+    }
     if (!n) { banner.classList.add('hidden'); return; }
-    const mine = changePolicy.pending_for_me_to_review || 0;
+    const mine = Number(changePolicy.pending_for_me_to_review) || 0;
     document.getElementById('job-approval-banner-text').textContent =
-        `${n} job change${n === 1 ? '' : 's'} waiting for approval` +
+        `${n} change${n === 1 ? '' : 's'} waiting for approval` +
         (changePolicy.can_approve ? ` (${mine} you can review)` : '') + '.';
     banner.classList.remove('hidden');
 }
@@ -1058,6 +1495,18 @@ function openJobChangesModal(title) {
 
 function closeJobChangesModal() {
     document.getElementById('job-changes-modal').classList.add('hidden');
+    openChangeReview = null;
+}
+
+// After part of the dialog is redrawn the control that had the focus no longer exists. Put the focus on the
+// new content's heading and say what happened, so a keyboard or screen-reader user is not dropped on <body>.
+function focusChangeDialog(elementId, message) {
+    const el = document.getElementById(elementId);
+    if (el) {
+        el.setAttribute('tabindex', '-1');
+        el.focus({ preventScroll: false });
+    }
+    if (message) announce(message);
 }
 
 function changeValueText(value) {
@@ -1065,21 +1514,46 @@ function changeValueText(value) {
     return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
+// A value the reviewer can read: the server sends a name next to an id (which credential, which folder, which
+// queue, which downstream jobs). The raw value stays visible underneath.
+function changeSideHtml(display, raw, colour) {
+    const rawText = changeValueText(raw);
+    const hasName = display !== undefined && display !== null && display !== '' && String(display) !== rawText;
+    return `<pre class="bg-black/60 rounded p-2 whitespace-pre-wrap break-all font-mono text-[11px] ${colour} max-h-40 overflow-y-auto" tabindex="0">${escapeHtml(hasName ? String(display) : rawText)}</pre>` +
+        (hasName ? `<div class="text-[10px] text-slate-400 font-mono break-all">stored value: ${escapeHtml(rawText)}</div>` : '');
+}
+
+function changeIsTruncated(c) {
+    return !!(c && c.line_diff_truncated);
+}
+
 function renderFieldChanges(changes) {
     if (!changes || !changes.length) return '<div class="text-slate-400">No differences to show.</div>';
     return changes.map(c => {
         let body;
+        const fullText = `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div><div class="text-[10px] uppercase text-slate-400">Before (complete)</div><pre tabindex="0" class="bg-black/60 rounded p-2 whitespace-pre-wrap break-all font-mono text-[11px] text-rose-200 max-h-96 overflow-y-auto">${escapeHtml(changeValueText(c.before))}</pre></div>
+                <div><div class="text-[10px] uppercase text-slate-400">After (complete)</div><pre tabindex="0" class="bg-black/60 rounded p-2 whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-200 max-h-96 overflow-y-auto">${escapeHtml(changeValueText(c.after))}</pre></div>
+            </div>`;
         if (c.line_diff && c.line_diff.length) {
-            body = '<pre tabindex="0" class="bg-black/70 rounded p-2 overflow-x-auto font-mono text-[11px] leading-snug">' + c.line_diff.map(line => {
-                const cls = line.startsWith('+') && !line.startsWith('+++') ? 'text-emerald-300'
-                    : line.startsWith('-') && !line.startsWith('---') ? 'text-rose-300'
-                    : line.startsWith('@@') ? 'text-cyan-400' : 'text-slate-400';
-                return `<span class="${cls}">${escapeHtml(line) || ' '}</span>`;
-            }).join('\n') + '</pre>';
+            const shown = c.line_diff.length;
+            const total = Number(c.line_diff_total) || 0;
+            const truncated = changeIsTruncated(c);
+            body = (truncated ? `<div role="alert" class="border border-rose-600 bg-rose-950/60 text-rose-100 rounded-lg p-2 font-semibold">
+                    <i aria-hidden="true" class="fa-solid fa-triangle-exclamation mr-1"></i>This comparison is cut off: it shows ${intArg(shown)}${total ? ` of ${intArg(total)}` : ''} lines. The rest of the change is NOT in the comparison below. Read the complete before and after text underneath before deciding.
+                </div>` : '') +
+                '<pre tabindex="0" class="bg-black/70 rounded p-2 overflow-x-auto font-mono text-[11px] leading-snug max-h-96 overflow-y-auto">' + c.line_diff.map(line => {
+                    const text = String(line);
+                    const cls = text.startsWith('+') && !text.startsWith('+++') ? 'text-emerald-300'
+                        : text.startsWith('-') && !text.startsWith('---') ? 'text-rose-300'
+                        : text.startsWith('@@') ? 'text-cyan-400' : 'text-slate-400';
+                    return `<span class="${cls}">${escapeHtml(text) || ' '}</span>`;
+                }).join('\n') + '</pre>' +
+                `<details class="border border-slate-700 rounded-lg p-2" ${truncated ? 'open' : ''}><summary class="cursor-pointer text-slate-300">Complete before and after text</summary><div class="mt-2">${fullText}</div></details>`;
         } else {
             body = `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div><div class="text-[10px] uppercase text-slate-400">Before</div><pre class="bg-black/60 rounded p-2 whitespace-pre-wrap break-all font-mono text-[11px] text-rose-200 max-h-40 overflow-y-auto">${escapeHtml(changeValueText(c.before))}</pre></div>
-                <div><div class="text-[10px] uppercase text-slate-400">After</div><pre class="bg-black/60 rounded p-2 whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-200 max-h-40 overflow-y-auto">${escapeHtml(changeValueText(c.after))}</pre></div>
+                <div><div class="text-[10px] uppercase text-slate-400">Before</div>${changeSideHtml(c.before_display, c.before, 'text-rose-200')}</div>
+                <div><div class="text-[10px] uppercase text-slate-400">After</div>${changeSideHtml(c.after_display, c.after, 'text-emerald-200')}</div>
             </div>`;
         }
         return `<div class="border border-slate-700 rounded-lg p-2 space-y-1"><div class="font-semibold text-indigo-300 font-mono">${escapeHtml(c.field)}</div>${body}</div>`;
@@ -1090,57 +1564,53 @@ function changeWhen(value) {
     return value ? escapeHtml(serverDate(value).toLocaleString()) : '';
 }
 
-async function changeErrorText(res) {
-    try {
-        const err = await res.json();
-        return typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail || err);
-    } catch (e) { return `HTTP ${res.status}`; }
-}
-
 // ---- Version history ------------------------------------------------------------
 async function openJobHistory(jobId) {
     openJobChangesModal('Version history');
     const body = document.getElementById('job-changes-body');
-    const res = await apiFetch(`/api/job-changes/jobs/${jobId}/versions`);
-    if (!res.ok) { body.innerHTML = `<div class="text-rose-300">${escapeHtml(await changeErrorText(res))}</div>`; return; }
-    const data = await res.json();
-    document.getElementById('job-changes-title').textContent = `Version history: ${data.job_name}`;
+    const res = await apiFetch(`/api/job-changes/jobs/${intArg(jobId)}/versions`);
+    if (!res.ok) { body.innerHTML = `<div class="text-rose-300">${escapeHtml(await errorText(res))}</div>`; return; }
+    const data = await readJsonOrText(res);
+    const versions = Array.isArray(data.versions) ? data.versions : [];
+    const mayRestore = can('manage_jobs');
+    document.getElementById('job-changes-title').textContent = `Version history: ${data.job_name || 'Job #' + intArg(jobId)}`;
     body.innerHTML = `
-        <div class="text-slate-400">Every change to this job is kept here with who made it${changePolicy.approval_required ? ' and who approved it' : ''}. Each run records the version it used.</div>
+        <div class="text-slate-400">Every change to this job is kept here with who made it${changePolicy.approval_required ? ' and who approved it' : ''}. Each run records the version it used.${data.exists === false ? ' <span class="text-amber-300">This job has been deleted; its history is kept.</span>' : ''}</div>
         <table class="w-full text-left">
             <thead class="text-[10px] uppercase text-slate-400 border-b border-slate-700"><tr>
                 <th scope="col" class="py-1.5 pr-2">Version</th><th scope="col" class="pr-2">When</th><th scope="col" class="pr-2">Change</th>
-                <th scope="col" class="pr-2">By</th><th scope="col" class="pr-2">Approved by</th><th scope="col" class="pr-2">Runs</th><th scope="col"></th>
+                <th scope="col" class="pr-2">By</th><th scope="col" class="pr-2">Approved by</th><th scope="col" class="pr-2">Runs</th><th scope="col"><span class="sr-only">Actions</span></th>
             </tr></thead>
             <tbody class="divide-y divide-slate-700/60">
-            ${data.versions.map(v => `
+            ${versions.map(v => `
                 <tr>
-                    <td class="py-1.5 pr-2 font-semibold text-white">v${v.version}${v.version === data.current_version ? ' <span class="text-[10px] text-emerald-300">(current)</span>' : ''}</td>
+                    <td class="py-1.5 pr-2 font-semibold text-white">v${intArg(v.version)}${v.version === data.current_version ? ' <span class="text-[10px] text-emerald-300">(current)</span>' : ''}</td>
                     <td class="pr-2 whitespace-nowrap">${changeWhen(v.created_at)}</td>
                     <td class="pr-2">${escapeHtml(v.action)}${v.action === 'updated' || v.action === 'restored' ? `<div class="text-[10px] text-slate-400 font-mono">${escapeHtml((v.changed_fields || []).join(', '))}</div>` : ''}${v.note ? `<div class="text-[10px] text-slate-400">${escapeHtml(v.note)}</div>` : ''}</td>
                     <td class="pr-2">${escapeHtml(v.author || '')}</td>
                     <td class="pr-2">${escapeHtml(v.approved_by || '')}</td>
-                    <td class="pr-2">${v.runs || 0}</td>
+                    <td class="pr-2">${intArg(v.runs || 0)}</td>
                     <td class="text-right whitespace-nowrap">
-                        <button type="button" onclick="viewJobVersion(${data.job_id}, ${v.version})" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">View</button>
-                        ${data.exists && v.version !== data.current_version && v.action !== 'deleted' ? `<button type="button" onclick="restoreJobVersion(${data.job_id}, ${v.version})" class="px-2 py-0.5 rounded bg-indigo-800 hover:bg-indigo-700 text-indigo-100 ml-1">Restore</button>` : ''}
+                        <button type="button" onclick="viewJobVersion(${intArg(data.job_id)}, ${intArg(v.version)})" aria-label="View version ${intArg(v.version)}" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">View</button>
+                        ${mayRestore && data.exists && v.version !== data.current_version && v.action !== 'deleted' ? `<button type="button" onclick="restoreJobVersion(${intArg(data.job_id)}, ${intArg(v.version)})" aria-label="Restore version ${intArg(v.version)}" class="px-2 py-0.5 rounded bg-indigo-800 hover:bg-indigo-700 text-indigo-100 ml-1">Restore</button>` : ''}
                     </td>
                 </tr>`).join('')}
             </tbody>
         </table>
         <div id="job-version-detail"></div>`;
+    focusChangeDialog('job-changes-title');
 }
 
 async function viewJobVersion(jobId, version) {
     const box = document.getElementById('job-version-detail');
     if (!box) return;
     box.innerHTML = '<div class="py-3 text-slate-400">Loading...</div>';
-    const res = await apiFetch(`/api/job-changes/jobs/${jobId}/versions/${version}`);
-    if (!res.ok) { box.innerHTML = `<div class="text-rose-300">${escapeHtml(await changeErrorText(res))}</div>`; return; }
-    const v = await res.json();
+    const res = await apiFetch(`/api/job-changes/jobs/${intArg(jobId)}/versions/${intArg(version)}`);
+    if (!res.ok) { box.innerHTML = `<div class="text-rose-300">${escapeHtml(await errorText(res))}</div>`; return; }
+    const v = await readJsonOrText(res);
     box.innerHTML = `
         <div class="border-t border-slate-700 pt-3 space-y-2">
-            <div class="font-semibold text-white">Version ${v.version}: what changed</div>
+            <div id="job-version-detail-heading" class="font-semibold text-white">Version ${intArg(v.version)}: what changed</div>
             <div class="text-[10px] text-slate-400 font-mono break-all">Script fingerprint (SHA-256): ${escapeHtml(v.definition_sha256 || '')}</div>
             ${v.action === 'deleted' ? '<div class="text-rose-300">The job was deleted. Its definition at that moment is below.</div>' : renderFieldChanges(v.changes)}
             <details class="border border-slate-700 rounded-lg p-2"><summary class="cursor-pointer text-slate-300">Complete definition at this version</summary>
@@ -1148,90 +1618,159 @@ async function viewJobVersion(jobId, version) {
             </details>
         </div>`;
     box.scrollIntoView({ block: 'nearest' });
+    focusChangeDialog('job-version-detail-heading', `Showing version ${intArg(v.version)}.`);
 }
 
 async function restoreJobVersion(jobId, version) {
     if (!confirm(`Make version ${version} the current version of this job again?\n\nThis is recorded as a new version; nothing is removed from the history.`)) return;
-    const res = await apiFetch(`/api/job-changes/jobs/${jobId}/versions/${version}/restore`, { method: 'POST' });
-    if (!res.ok) { alert('Restore failed: ' + await changeErrorText(res)); return; }
+    const res = await apiFetch(`/api/job-changes/jobs/${intArg(jobId)}/versions/${intArg(version)}/restore`, { method: 'POST' });
+    if (!res.ok) { await alertError('Restore failed', res); return; }
     await notifyIfPendingApproval(res);
     await loadJobs();
     openJobHistory(jobId);
 }
 
-// ---- Change requests (approval) -------------------------------------------------
-async function openChangeRequests() {
-    openJobChangesModal('Job changes waiting for approval');
+// The history of a job is kept after the job is deleted. This lists the deleted jobs so it can be opened.
+async function openDeletedJobs() {
+    openJobChangesModal('History of deleted jobs');
     const body = document.getElementById('job-changes-body');
-    const res = await apiFetch('/api/job-changes/requests?limit=100');
-    if (!res.ok) { body.innerHTML = `<div class="text-rose-300">${escapeHtml(await changeErrorText(res))}</div>`; return; }
-    const rows = await res.json();
+    const res = await apiFetch('/api/job-changes/deleted-jobs');
+    if (!res.ok) {
+        body.innerHTML = `<div class="text-rose-300">${escapeHtml(res.status === 404 || res.status === 405
+            ? 'This server does not list deleted jobs. Their history can still be opened by job number through the API.'
+            : await errorText(res))}</div>`;
+        return;
+    }
+    const rows = await readJsonOrText(res);
+    const list = Array.isArray(rows) ? rows : [];
+    body.innerHTML = `
+        <div class="text-slate-400">Deleting a job removes it and its run logs, but not its version history or the run ledger.</div>
+        ${list.length ? `<table class="w-full text-left"><thead class="text-[10px] uppercase text-slate-400 border-b border-slate-700"><tr>
+            <th scope="col" class="py-1.5 pr-2">Job</th><th scope="col" class="pr-2">Deleted</th><th scope="col" class="pr-2">By</th><th scope="col"><span class="sr-only">Actions</span></th>
+            </tr></thead><tbody class="divide-y divide-slate-700/60">${list.map(j => `
+            <tr>
+                <td class="py-1.5 pr-2 font-semibold text-white">${escapeHtml(j.job_name || '')} <span class="text-[10px] text-slate-400 font-mono">#${intArg(j.job_id)}</span></td>
+                <td class="pr-2 whitespace-nowrap">${changeWhen(j.deleted_at)}</td>
+                <td class="pr-2">${escapeHtml(j.deleted_by || '')}</td>
+                <td class="text-right"><button type="button" onclick="openJobHistory(${intArg(j.job_id)})" aria-label="Version history of deleted job ${escapeHtml(j.job_name || '')}" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">History</button></td>
+            </tr>`).join('')}</tbody></table>` : '<div class="py-3 text-slate-400">No deleted jobs on record.</div>'}
+        <div class="pt-1"><button type="button" onclick="openChangeRequests()" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">Back to change requests</button></div>`;
+    focusChangeDialog('job-changes-title');
+}
+
+// ---- Change requests (approval) -------------------------------------------------
+// What the reviewer has open: the request and the token the server gave with it. Approving sends the token
+// back, so the approval is tied to exactly what was shown; if the request or the object changed in between,
+// the server answers 409 and the request is shown again.
+let openChangeReview = null;
+
+async function openChangeRequests(message) {
+    openChangeReview = null;
+    openJobChangesModal('Change requests');
+    const body = document.getElementById('job-changes-body');
+    const res = await apiFetch('/api/job-changes/requests?limit=200');
+    if (!res.ok) { body.innerHTML = `<div class="text-rose-300">${escapeHtml(await errorText(res))}</div>`; return; }
+    const payload = await readJsonOrText(res);
+    const rows = Array.isArray(payload) ? payload : [];
     const pending = rows.filter(r => r.status === 'pending');
-    const decided = rows.filter(r => r.status !== 'pending').slice(0, 25);
+    const decided = rows.filter(r => r.status !== 'pending').slice(0, 100);
     const row = r => `
         <tr>
-            <td class="py-1.5 pr-2 font-semibold text-white">#${r.id}</td>
+            <td class="py-1.5 pr-2 font-semibold text-white">#${intArg(r.id)}</td>
             <td class="pr-2">${escapeHtml(r.kind)}</td>
-            <td class="pr-2">${escapeHtml(r.job_name || '')}${r.fields && r.fields.length ? `<div class="text-[10px] text-slate-400 font-mono">${escapeHtml(r.fields.join(', '))}</div>` : ''}</td>
+            <td class="pr-2">${escapeHtml(changeObjectLabel(r))}</td>
+            <td class="pr-2">${escapeHtml(changeObjectName(r))}${r.fields && r.fields.length ? `<div class="text-[10px] text-slate-400 font-mono">${escapeHtml(r.fields.join(', '))}</div>` : ''}</td>
             <td class="pr-2">${escapeHtml(r.requested_by)}<div class="text-[10px] text-slate-400">${changeWhen(r.requested_at)}</div></td>
             <td class="pr-2">${escapeHtml(r.status)}${r.decided_by ? `<div class="text-[10px] text-slate-400">${escapeHtml(r.decided_by)} ${changeWhen(r.decided_at)}</div>` : ''}</td>
-            <td class="text-right"><button type="button" onclick="viewChangeRequest(${r.id})" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">Review</button></td>
+            <td class="text-right"><button type="button" onclick="viewChangeRequest(${intArg(r.id)})" aria-label="${r.status === 'pending' ? 'Review' : 'View'} request ${intArg(r.id)}" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">${r.status === 'pending' ? 'Review' : 'View'}</button></td>
         </tr>`;
     const table = list => `<table class="w-full text-left"><thead class="text-[10px] uppercase text-slate-400 border-b border-slate-700"><tr>
-        <th scope="col" class="py-1.5 pr-2">Request</th><th scope="col" class="pr-2">Kind</th><th scope="col" class="pr-2">Job</th><th scope="col" class="pr-2">Requested by</th><th scope="col" class="pr-2">Status</th><th scope="col"></th>
+        <th scope="col" class="py-1.5 pr-2">Request</th><th scope="col" class="pr-2">Kind</th><th scope="col" class="pr-2">What</th><th scope="col" class="pr-2">Name</th><th scope="col" class="pr-2">Requested by</th><th scope="col" class="pr-2">Status</th><th scope="col"><span class="sr-only">Actions</span></th>
         </tr></thead><tbody class="divide-y divide-slate-700/60">${list.map(row).join('')}</tbody></table>`;
     body.innerHTML = `
+        ${message ? `<div role="status" class="border border-emerald-700 bg-emerald-950/40 text-emerald-200 rounded-lg px-3 py-2">${escapeHtml(message)}</div>` : ''}
         <div class="text-slate-400">${changePolicy.approval_required
-            ? 'Job changes take effect only after a different person with approval rights approves them. Nobody can approve their own change.'
-            : 'Approval of job changes is currently switched off; changes apply directly. Earlier requests are listed below.'}</div>
-        ${pending.length ? table(pending) : '<div class="py-3 text-slate-400">Nothing is waiting for approval.</div>'}
+            ? 'Changes take effect only after a different person with approval rights approves them. Nobody can approve their own change.'
+            : 'Approval of changes is currently switched off; changes apply directly. Earlier requests are listed below.'}</div>
+        <div id="change-requests-pending-heading" class="font-semibold text-white">Waiting for approval (${intArg(pending.length)})</div>
+        ${pending.length ? table(pending) : '<div class="py-1 text-slate-400">Nothing is waiting for approval.</div>'}
         <div id="change-request-detail"></div>
-        ${decided.length ? `<details class="border border-slate-700 rounded-lg p-2"><summary class="cursor-pointer text-slate-300">Recently decided (${decided.length})</summary><div class="mt-2">${table(decided)}</div></details>` : ''}`;
+        <details class="border border-slate-700 rounded-lg p-2" ${pending.length ? '' : 'open'}><summary class="cursor-pointer text-slate-300">Decided requests: approved, rejected, withdrawn, superseded (${intArg(decided.length)})</summary><div class="mt-2">${decided.length ? table(decided) : '<div class="text-slate-400">None yet.</div>'}</div></details>
+        <div class="pt-1"><button type="button" onclick="openDeletedJobs()" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-clock-rotate-left mr-1"></i>History of deleted jobs</button></div>`;
+    focusChangeDialog('job-changes-title', message || '');
 }
 
 async function viewChangeRequest(reqId) {
     const box = document.getElementById('change-request-detail');
     if (!box) return;
+    openChangeReview = null;
     box.innerHTML = '<div class="py-3 text-slate-400">Loading...</div>';
-    const res = await apiFetch(`/api/job-changes/requests/${reqId}`);
-    if (!res.ok) { box.innerHTML = `<div class="text-rose-300">${escapeHtml(await changeErrorText(res))}</div>`; return; }
-    const r = await res.json();
+    const res = await apiFetch(`/api/job-changes/requests/${intArg(reqId)}`);
+    if (!res.ok) { box.innerHTML = `<div class="text-rose-300">${escapeHtml(await errorText(res))}</div>`; return; }
+    const r = await readJsonOrText(res);
+    const changes = Array.isArray(r.changes) ? r.changes : [];
+    const truncated = changes.some(changeIsTruncated);
+    openChangeReview = { id: r.id, token: r.review_token || null, truncated };
     const pending = r.status === 'pending';
     const canApprove = pending && changePolicy.can_approve && !r.is_mine && !r.stale;
     const canReject = pending && (changePolicy.can_approve || r.is_mine);
-    const what = r.kind === 'create' ? `create the new job "${r.job_name}"` : r.kind === 'delete' ? `delete the job "${r.job_name}"` : `change the job "${r.job_name}"`;
+    const label = changeObjectLabel(r), name = changeObjectName(r);
+    const what = r.kind === 'create' ? `create the new ${label} "${name}"` : r.kind === 'delete' ? `delete the ${label} "${name}"` : `change the ${label} "${name}"`;
     box.innerHTML = `
         <div class="border-t border-slate-700 pt-3 space-y-2">
-            <div class="font-semibold text-white">Request #${r.id}: ${escapeHtml(r.requested_by)} asks to ${escapeHtml(what)}</div>
+            <div id="change-request-detail-heading" class="font-semibold text-white">Request #${intArg(r.id)}: ${escapeHtml(r.requested_by)} ${pending ? 'asks' : 'asked'} to ${escapeHtml(what)}</div>
+            <div class="text-[10px] text-slate-400">Status: ${escapeHtml(r.status)}${r.decided_by ? ` by ${escapeHtml(r.decided_by)} ${changeWhen(r.decided_at)}` : ''}</div>
             ${r.note ? `<div class="text-slate-400">${escapeHtml(r.note)}</div>` : ''}
-            ${r.stale ? '<div class="text-amber-300">The job has changed since this request was made, so it can no longer be approved. Reject it and ask for it to be submitted again.</div>' : ''}
+            ${r.stale ? `<div class="text-amber-300">The ${escapeHtml(label)} has changed since this request was made, so it can no longer be approved. Reject it and ask for it to be submitted again.</div>` : ''}
             ${pending && r.is_mine ? '<div class="text-amber-300">This is your own request. A different person must approve it; you can withdraw it.</div>' : ''}
             ${r.decision_note ? `<div class="text-slate-400">Decision note: ${escapeHtml(r.decision_note)}</div>` : ''}
-            ${r.kind === 'delete' && pending ? '<div class="text-rose-300">Approving removes the job and its run logs. The definition being removed:</div>' : ''}
-            ${renderFieldChanges(r.changes)}
+            ${r.kind === 'delete' && pending ? `<div class="text-rose-300">Approving removes the ${escapeHtml(label)}${(r.object_type || 'job') === 'job' ? ' and its run logs' : ''}. The definition being removed:</div>` : ''}
+            ${renderFieldChanges(changes)}
             ${canApprove || canReject ? `
+            ${canApprove && truncated ? `<label class="flex items-start gap-2 text-rose-100"><input type="checkbox" id="change-read-all" onchange="document.getElementById('change-approve-btn').disabled = !this.checked" class="mt-0.5"> <span>I have read the complete before and after text of every field above, not only the shortened comparison.</span></label>` : ''}
             <div class="flex items-center gap-2 flex-wrap pt-1">
                 <label class="sr-only" for="change-decision-note">Note for the record (optional)</label>
                 <input id="change-decision-note" type="text" maxlength="500" placeholder="Note for the record (optional)" class="flex-1 min-w-[12rem] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
-                ${canApprove ? `<button type="button" onclick="decideChangeRequest(${r.id}, true)" class="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-medium">Approve and apply</button>` : ''}
-                ${canReject ? `<button type="button" onclick="decideChangeRequest(${r.id}, false)" class="px-3 py-1.5 rounded-lg bg-rose-800 hover:bg-rose-700 text-white font-medium">${r.is_mine ? 'Withdraw' : 'Reject'}</button>` : ''}
+                ${canApprove ? `<button type="button" id="change-approve-btn" ${truncated ? 'disabled' : ''} onclick="decideChangeRequest(${intArg(r.id)}, true)" class="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium">Approve and apply</button>` : ''}
+                ${canReject ? `<button type="button" onclick="decideChangeRequest(${intArg(r.id)}, false)" class="px-3 py-1.5 rounded-lg bg-rose-800 hover:bg-rose-700 text-white font-medium">${r.is_mine ? 'Withdraw' : 'Reject'}</button>` : ''}
             </div>` : ''}
         </div>`;
     box.scrollIntoView({ block: 'nearest' });
+    focusChangeDialog('change-request-detail-heading', `Request ${intArg(r.id)} is open for review.`);
 }
 
 async function decideChangeRequest(reqId, approve) {
     const noteEl = document.getElementById('change-decision-note');
     const note = noteEl ? noteEl.value.trim() : '';
-    if (approve && !confirm('Approve this change and apply it to the live job now?')) return;
-    const res = await apiFetch(`/api/job-changes/requests/${reqId}/${approve ? 'approve' : 'reject'}`, {
-        method: 'POST', body: JSON.stringify({ note: note || null })
+    const review = openChangeReview && openChangeReview.id === reqId ? openChangeReview : null;
+    if (approve) {
+        if (!review) { alert('Open the request and read it before approving.'); return; }
+        const readAll = document.getElementById('change-read-all');
+        if (review.truncated && !(readAll && readAll.checked)) {
+            alert('Part of this change is not shown in the shortened comparison. Read the complete before and after text and tick the box first.');
+            return;
+        }
+        if (!confirm('Approve this change and apply it now?')) return;
+    }
+    const payload = { note: note || null };
+    if (approve && review && review.token) payload.review_token = review.token;
+    const res = await apiFetch(`/api/job-changes/requests/${intArg(reqId)}/${approve ? 'approve' : 'reject'}`, {
+        method: 'POST', body: JSON.stringify(payload)
     });
-    if (!res.ok) { alert((approve ? 'Approval' : 'Rejection') + ' failed: ' + await changeErrorText(res)); return; }
+    if (!res.ok) {
+        if (res.status === 409) {
+            // The request, or the thing it changes, is no longer what was reviewed. Show it again.
+            alert(`Not ${approve ? 'approved' : 'rejected'}: ${await errorText(res)}\n\nThe request is shown again so you can review what it is now.`);
+            await viewChangeRequest(reqId);
+            return;
+        }
+        await alertError(approve ? 'Approval failed' : 'Rejection failed', res);
+        return;
+    }
     await loadChangePolicy();
     await loadReferenceData();
     await loadJobs();
-    openChangeRequests();
+    openChangeRequests(`Request #${intArg(reqId)} was ${approve ? 'approved and applied' : 'closed'}.`);
 }
 
 // =============================================================================
@@ -1273,22 +1812,38 @@ function updateRunSortIcons() {
     });
 }
 
-async function loadRuns(showLoading = true) {
+async function loadRuns(showLoading = true, background = false) {
     const tbody = document.getElementById('runs-table-body');
     if (!tbody) return;
+    if (!isSignedIn()) {
+        tbody.innerHTML = `<tr><td colspan="10" class="px-5 py-8 text-center text-amber-400">Sign in to see run history.</td></tr>`;
+        return;
+    }
     const statusFilter = document.getElementById('run-status-filter')?.value || '';
     let url = '/api/runs?limit=100';
-    if (statusFilter) url += `&status=${statusFilter}`;
+    if (statusFilter) url += `&status=${encodeURIComponent(statusFilter)}`;
 
-    try {
-        const res = await apiFetch(url);
-        if (!res.ok) return;
-        allRuns = await res.json();
-        syncShortCodeFilterUI('run');
-        renderRunsTable();
-    } catch (e) {
-        console.error('Error loading runs:', e);
+    const res = await apiFetch(url, { background });
+    if (!res.ok) {
+        // Say so. A list that silently stops updating looks the same as one where nothing is running.
+        const why = await errorText(res);
+        setStaleNotice(true);
+        if (res.status === 401 || res.status === 403 || !allRuns.length) {
+            allRuns = [];
+            lastRunsPayloadText = '';
+            tbody.innerHTML = `<tr><td colspan="10" class="px-5 py-8 text-center text-rose-300">Run history could not be loaded: ${escapeHtml(why)}</td></tr>`;
+        }
+        if (!background) announce('Run history could not be loaded: ' + why);
+        return;
     }
+    const payload = await readJsonOrText(res);
+    if (!Array.isArray(payload)) return;
+    const payloadText = JSON.stringify(payload);
+    if (background && payloadText === lastRunsPayloadText) return;
+    lastRunsPayloadText = payloadText;
+    allRuns = payload;
+    syncShortCodeFilterUI('run');
+    renderRunsTable();
 }
 
 function renderRunsTable() {
@@ -1332,7 +1887,10 @@ function renderRunsTable() {
         return cmp * dir;
     });
 
-    tbody.innerHTML = sorted.map(run => {
+    const mayStop = can('operate');
+    replaceHtmlKeepingFocus(tbody, sorted.map(run => {
+        const runId = intArg(run.id);
+        const runStatus = String(run.status || 'unknown');
         const statusColors = {
             queued: 'bg-purple-900/60 text-purple-300 border-purple-700',
             running: 'bg-amber-900/60 text-amber-300 border-amber-700 animate-pulse',
@@ -1343,18 +1901,18 @@ function renderRunsTable() {
             skipped: 'bg-amber-950/70 text-amber-200 border-amber-800/70',
             missed: 'bg-rose-950 text-rose-300 border-rose-800'
         };
-        const started = run.started_at ? serverDate(run.started_at).toLocaleTimeString() : (run.queued_at ? 'Queued' : '-');
-        const duration = run.duration_seconds !== null ? `${run.duration_seconds}s` : (run.status === 'queued' ? 'Waiting...' : 'Running...');
-        const exitCode = run.exit_code !== null ? run.exit_code : '-';
+        const started = escapeHtml(run.started_at ? serverDate(run.started_at).toLocaleTimeString() : (run.queued_at ? 'Queued' : '-'));
+        const duration = escapeHtml(run.duration_seconds !== null && run.duration_seconds !== undefined ? `${run.duration_seconds}s` : (runStatus === 'queued' ? 'Waiting...' : 'Running...'));
+        const exitCode = escapeHtml(run.exit_code !== null && run.exit_code !== undefined ? run.exit_code : '-');
 
         let triggerDisplay = `<span class="uppercase text-[10px] text-slate-400">${escapeHtml(run.trigger_type)}</span>`;
         if (run.trigger_type === 'file_watch' && run.triggered_file) {
-            const fname = run.triggered_file.split(/[\\/]/).pop();
+            const fname = String(run.triggered_file).split(/[\\/]/).pop();
             triggerDisplay = `<span class="px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 text-[10px]" title="${escapeHtml(run.triggered_file)}"><i aria-hidden="true" class="fa-solid fa-file-arrow-up mr-1"></i>${escapeHtml(fname)}</span>`;
         } else if (run.trigger_type === 'dependency_success') {
-            triggerDisplay = `<span class="px-1.5 py-0.5 rounded bg-indigo-950 text-indigo-300 border border-indigo-800 text-[10px]" title="Triggered by upstream job #${run.parent_run_id || ''}"><i aria-hidden="true" class="fa-solid fa-diagram-project mr-1"></i>Chain: Success</span>`;
+            triggerDisplay = `<span class="px-1.5 py-0.5 rounded bg-indigo-950 text-indigo-300 border border-indigo-800 text-[10px]" title="Triggered by upstream run #${intArg(run.parent_run_id || 0)}"><i aria-hidden="true" class="fa-solid fa-diagram-project mr-1"></i>Chain: Success</span>`;
         } else if (run.trigger_type === 'dependency_failure') {
-            triggerDisplay = `<span class="px-1.5 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-800 text-[10px]" title="Triggered on failure of upstream run #${run.parent_run_id || ''}"><i aria-hidden="true" class="fa-solid fa-triangle-exclamation mr-1"></i>Chain: Failover</span>`;
+            triggerDisplay = `<span class="px-1.5 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-800 text-[10px]" title="Triggered on failure of upstream run #${intArg(run.parent_run_id || 0)}"><i aria-hidden="true" class="fa-solid fa-triangle-exclamation mr-1"></i>Chain: Failover</span>`;
         } else if (run.trigger_type === 'blackout_skipped') {
             triggerDisplay = `<span class="px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-800 text-[10px]"><i aria-hidden="true" class="fa-solid fa-ban mr-1"></i>Blackout Window</span>`;
         } else if (run.trigger_type === 'misfire_recovery') {
@@ -1364,14 +1922,14 @@ function renderRunsTable() {
         }
 
         const jobObj = allJobs.find(j => j.id === run.job_id);
-        const jobLabel = jobObj ? jobObj.name : `Job #${run.job_id}`;
+        const jobLabel = jobObj ? jobObj.name : `Job #${intArg(run.job_id)}`;
         const shortCode = getRunShortCode(run);
         const custName = getRunCustomerName(run);
         const codeSelected = selectedRunShortCodes.has(shortCode);
 
         return `
-            <tr class="hover:bg-slate-800/70 transition text-xs">
-                <td class="px-4 py-2.5 font-mono text-slate-400">#${run.id}</td>
+            <tr class="hover:bg-slate-800/70 transition text-xs" data-row-key="run-${runId}">
+                <td class="px-4 py-2.5 font-mono text-slate-400">#${runId}</td>
                 <td class="px-4 py-2.5 whitespace-nowrap">
                     <button type="button" onclick="toggleShortCodeSelection('run', ${jsArg(shortCode)})" title="${escapeHtml(custName)}" class="px-2 py-0.5 rounded border font-mono text-[11px] font-bold transition ${
                         codeSelected ? 'bg-cyan-700 text-white border-cyan-400' : 'bg-cyan-950/60 hover:bg-cyan-900/70 text-cyan-300 border-cyan-800/80'
@@ -1386,44 +1944,41 @@ function renderRunsTable() {
                     <div class="text-slate-400 font-mono">${escapeHtml(run.executed_on_server || 'localhost')}</div>
                 </td>
                 <td class="px-4 py-2.5">
-                    <span class="px-2 py-0.5 rounded border text-[10px] font-semibold ${statusColors[run.status] || 'bg-slate-700 text-slate-300'}">${run.status.toUpperCase()}</span>
+                    <span class="px-2 py-0.5 rounded border text-[10px] font-semibold ${statusColors[runStatus] || 'bg-slate-700 text-slate-300'}">${escapeHtml(runStatus.toUpperCase())}</span>
                 </td>
                 <td class="px-4 py-2.5 text-slate-400">${started}</td>
                 <td class="px-4 py-2.5 text-slate-300 font-mono">${duration}</td>
                 <td class="px-3 py-2.5 font-mono ${run.exit_code === 0 ? 'text-emerald-400' : 'text-rose-400'}">${exitCode}</td>
                 <td class="sticky-actions-td px-3 py-2.5 text-right whitespace-nowrap space-x-1">
-                    ${(run.status === 'running' || run.status === 'queued') ? `
-                    <button onclick="cancelRunById(${run.id})" title="Stop / Kill Process" class="px-2 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition">
+                    ${mayStop && (runStatus === 'running' || runStatus === 'queued') ? `
+                    <button onclick="cancelRunById(${runId})" title="Stop / Kill Process" aria-label="Stop run ${runId}" class="px-2 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition">
                         <i aria-hidden="true" class="fa-solid fa-stop mr-0.5"></i> Stop
                     </button>` : ''}
-                    <button onclick="viewRunLog(${run.id})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-indigo-300 text-xs transition">
-                        <i aria-hidden="true" class="fa-solid fa-terminal mr-1"></i> ${run.status === 'running' ? 'Live Tail' : 'Log'}
+                    <button onclick="viewRunLog(${runId})" aria-label="${runStatus === 'running' ? 'Live output' : 'Log'} of run ${runId}" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-indigo-300 text-xs transition">
+                        <i aria-hidden="true" class="fa-solid fa-terminal mr-1"></i> ${runStatus === 'running' ? 'Live Tail' : 'Log'}
                     </button>
                 </td>
             </tr>
         `;
-    }).join('');
+    }).join(''));
 }
 
 async function pruneRunsNow() {
-    try {
-        const res = await apiFetch('/api/runs/prune', { method: 'POST' });
-        const data = await res.json();
-        if (!res.ok) {
-            alert('Retention cleanup error: ' + (data.detail || res.statusText));
-            return;
-        }
-        alert(
-            `Log Retention Policy Enforced Across ${data.jobs_evaluated || 0} Job(s):\n\n` +
-            `• Total Pruned Logs: ${data.deleted_total || 0}\n` +
-            `• Removed by Max Iterations Cap: ${data.deleted_by_count || 0}\n` +
-            `• Removed by Max Days Age Cap: ${data.deleted_by_age || 0}`
-        );
-        loadRuns();
-        checkStatus();
-    } catch (e) {
-        alert('Error enforcing log retention: ' + e);
+    if (!confirm('Apply the log retention rules now?\n\nStored output of runs older than each job\'s retention is deleted. The run ledger keeps the record that each run happened.')) return;
+    const res = await apiFetch('/api/runs/prune', { method: 'POST' });
+    if (!res.ok) {
+        await alertError('Log retention was not applied', res);
+        return;
     }
+    const data = await readJsonOrText(res);
+    alert(
+        `Log Retention Policy Enforced Across ${data.jobs_evaluated || 0} Job(s):\n\n` +
+        `• Total Pruned Logs: ${data.deleted_total || 0}\n` +
+        `• Removed by Max Iterations Cap: ${data.deleted_by_count || 0}\n` +
+        `• Removed by Max Days Age Cap: ${data.deleted_by_age || 0}`
+    );
+    loadRuns();
+    checkStatus();
 }
 
 async function clearHistory() {
@@ -1435,7 +1990,7 @@ async function clearHistory() {
     } else if (res.status === 403) {
         alert('Only an administrator can clear run history. Log retention removes old logs automatically.');
     } else {
-        alert(`Could not clear run history (HTTP ${res.status}).`);
+        await alertError('Run history was not cleared', res);
     }
 }
 
@@ -1450,10 +2005,22 @@ function stopLiveLogStreams() {
     }
 }
 
+// Output arrives as a growing text. When the new text simply continues the old, only the addition is put in
+// the page, so a screen reader following the log hears the new lines and not the whole output again.
+function setLogText(el, text) {
+    const old = el.textContent;
+    if (text === old) return;
+    if (old && text.length > old.length && text.startsWith(old)) {
+        el.appendChild(document.createTextNode(text.slice(old.length)));
+    } else {
+        el.textContent = text;
+    }
+}
+
 function applyRunModalPayload(run, isStreaming = false) {
     const statusBadge = document.getElementById('log-modal-status');
     const st = (run.status || 'unknown').toLowerCase();
-    statusBadge.textContent = st.toUpperCase();
+    statusBadge.textContent = st.toUpperCase();   // textContent: the status is never read as markup
     statusBadge.className = `px-2 py-0.5 rounded text-xs font-semibold ${
         st === 'success' ? 'bg-emerald-900 text-emerald-300'
         : (st === 'running' || st === 'queued') ? 'bg-amber-900 text-amber-200'
@@ -1491,7 +2058,7 @@ function applyRunModalPayload(run, isStreaming = false) {
     if (run.executed_as_user !== undefined) document.getElementById('log-runas').textContent = run.executed_as_user || '-';
     if (run.runtime_params !== undefined) document.getElementById('log-params').textContent = run.runtime_params || 'None';
 
-    document.getElementById('log-stdout').textContent = run.stdout || (active ? '(Waiting for live standard output...)' : '(No standard output)');
+    setLogText(document.getElementById('log-stdout'), run.stdout || (active ? '(Waiting for live standard output...)' : '(No standard output)'));
 
     const errContainer = document.getElementById('log-stderr-container');
     const errBlock = document.getElementById('log-stderr');
@@ -1501,7 +2068,7 @@ function applyRunModalPayload(run, isStreaming = false) {
 
     if (run.stderr || extraErrors) {
         errContainer.classList.remove('hidden');
-        errBlock.textContent = extraErrors + (run.stderr || '');
+        setLogText(errBlock, extraErrors + (run.stderr || ''));
     } else {
         errContainer.classList.add('hidden');
     }
@@ -1517,29 +2084,33 @@ async function viewRunLog(runId) {
     activeLogRunId = runId;
     const generation = ++liveLogGeneration;
 
-    const res = await apiFetch(`/api/runs/${runId}`);
-    if (!res.ok) return;
-    const run = await res.json();
+    const res = await apiFetch(`/api/runs/${intArg(runId)}`);
+    if (!res.ok) {
+        if (generation === liveLogGeneration) await alertError(`The log of run #${intArg(runId)} could not be opened`, res);
+        return;
+    }
+    const run = await readJsonOrText(res);
     // Another log was opened (or this one was clicked twice) while we waited: that newer call owns the streams.
     if (generation !== liveLogGeneration) return;
     stopLiveLogStreams();
 
-    document.getElementById('log-modal-title').textContent = `Run #${run.id} (Job #${run.job_id})`;
+    document.getElementById('log-modal-title').textContent = `Run #${intArg(run.id)} (Job #${intArg(run.job_id)})`;
     applyRunModalPayload(run, false);
     document.getElementById('log-modal').classList.remove('hidden');
 
     if (run.status === 'running' || run.status === 'queued') {
         // Connect native WebSocket when available + HTTP /live fallback for IIS ARR proxies
         try {
+            // Same origin as the page (the Content Security Policy allows nothing else): only the scheme changes.
             const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             // The session token never goes in the address: a one-time ticket opens the stream instead.
             let wsTicket = '';
             if (authToken) {
                 const tRes = await apiFetch('/api/auth/ws-ticket', { method: 'POST' });
-                if (tRes.ok) wsTicket = (await tRes.json()).ticket || '';
+                if (tRes.ok) wsTicket = (await readJsonOrText(tRes)).ticket || '';
                 if (generation !== liveLogGeneration) return;
             }
-            liveLogSocket = new WebSocket(`${wsProto}//${window.location.host}/ws/runs/${runId}` + (wsTicket ? `?ticket=${encodeURIComponent(wsTicket)}` : ''));
+            liveLogSocket = new WebSocket(`${wsProto}//${window.location.host}/ws/runs/${intArg(runId)}` + (wsTicket ? `?ticket=${encodeURIComponent(wsTicket)}` : ''));
             liveLogSocket.onmessage = (evt) => {
                 try {
                     const snap = JSON.parse(evt.data);
@@ -1561,9 +2132,13 @@ async function viewRunLog(runId) {
                 return;
             }
             try {
-                const lRes = await apiFetch(`/api/runs/${runId}/live`);
-                if (!lRes.ok) return;
-                const snap = await lRes.json();
+                const lRes = await apiFetch(`/api/runs/${intArg(runId)}/live`, { background: true });
+                if (!lRes.ok) {
+                    // Signed out or the run is gone: stop asking. Anything else is retried on the next tick.
+                    if ([401, 403, 404].includes(lRes.status)) stopLiveLogStreams();
+                    return;
+                }
+                const snap = await readJsonOrText(lRes);
                 applyRunModalPayload(snap, true);
                 if (!snap.is_live && snap.status !== 'running' && snap.status !== 'queued') {
                     stopLiveLogStreams();
@@ -1577,10 +2152,9 @@ async function viewRunLog(runId) {
 
 async function cancelRunById(runId) {
     if (!confirm(`Stop / kill active execution Run #${runId}?`)) return;
-    const res = await apiFetch(`/api/runs/${runId}/cancel`, { method: 'POST' });
-    const data = await res.json();
+    const res = await apiFetch(`/api/runs/${intArg(runId)}/cancel`, { method: 'POST' });
     if (!res.ok) {
-        alert('Stop/Cancel failed: ' + (data.detail || res.statusText));
+        await alertError('The run was not stopped', res);
         return;
     }
     loadRuns(false);
@@ -1607,6 +2181,7 @@ function closeLogModal() {
 // 4. TABS NAVIGATION
 // =============================================================================
 function switchTab(tab) {
+    if (tab !== activeTab) { clearNewApiKeyBanner(); clearRevealedSecret(); }
     activeTab = tab;
     announce('Showing ' + tab + ' view');
     const views = ['jobs', 'runs', 'customers', 'orchestration', 'security', 'help'];
@@ -1642,8 +2217,10 @@ async function loadCustomersTab() {
     await loadReferenceData();
     const grid = document.getElementById('customers-grid');
     if (!grid) return;
+    const mayPause = can('operate'), mayManage = can('manage_customers');
 
     grid.innerHTML = allCustomers.map(c => {
+        const custId = intArg(c.id);
         const qName = allQueues.find(q => q.id === c.default_queue_id)?.name || 'Default-MultiThread';
         const credName = allCredentials.find(cr => cr.id === c.default_run_as_credential_id)?.name || 'Service Default';
         const holName = allHolidays.find(h => h.id === c.default_holiday_calendar_id)?.name || 'None (Ignore Holidays)';
@@ -1659,7 +2236,7 @@ async function loadCustomersTab() {
                         </div>
                         <p class="text-slate-400 text-[11px] mt-0.5">${escapeHtml(c.description || 'Customer job folder')}</p>
                     </div>
-                    <span class="px-2.5 py-1 rounded-lg bg-slate-900 text-slate-300 font-semibold">${c.job_count} Jobs</span>
+                    <span class="px-2.5 py-1 rounded-lg bg-slate-900 text-slate-300 font-semibold">${intArg(c.job_count)} Jobs</span>
                 </div>
 
                 <div class="grid grid-cols-2 gap-2 bg-slate-900/70 rounded-xl p-3 border border-slate-700/60 text-[11px]">
@@ -1691,10 +2268,10 @@ async function loadCustomersTab() {
                 </div>
 
                 <div class="flex justify-end space-x-2 pt-1">
-                    <button onclick="selectCustomerFilter(${c.id}); switchTab('jobs');" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-cyan-300">View Jobs</button>
-                    <button onclick="toggleCustomerPause(${c.id})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${c.is_paused ? 'Resume Folder' : 'Pause Folder'}</button>
-                    <button onclick="openCustomerModal(${c.id})" class="px-2.5 py-1 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white">Edit Defaults</button>
-                    ${!c.is_generic ? `<button onclick="deleteCustomer(${c.id}, ${jsArg(c.name)})" class="px-2.5 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
+                    <button onclick="selectCustomerFilter(${custId}); switchTab('jobs');" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-cyan-300">View Jobs</button>
+                    ${mayPause ? `<button onclick="toggleCustomerPause(${custId})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${c.is_paused ? 'Resume Folder' : 'Pause Folder'}</button>` : ''}
+                    ${mayManage ? `<button onclick="openCustomerModal(${custId})" class="px-2.5 py-1 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white">Edit Defaults</button>` : ''}
+                    ${mayManage && !c.is_generic ? `<button onclick="deleteCustomer(${custId}, ${jsArg(c.name)})" aria-label="Delete Client Folder ${escapeHtml(c.name)}" class="px-2.5 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
                 </div>
             </div>
         `;
@@ -1707,11 +2284,11 @@ async function openCustomerModal(custId = null) {
     document.getElementById('cust-form-id').value = custId || '';
 
     document.getElementById('cust-form-cred').innerHTML = '<option value="">None (Process Default)</option>' +
-        allCredentials.filter(cr => cr.credential_type === 'domain_account').map(cr => `<option value="${cr.id}">${escapeHtml(cr.name)} (${escapeHtml(cr.domain || '')}\\${escapeHtml(cr.username || '')})</option>`).join('');
+        allCredentials.filter(cr => cr.credential_type === 'domain_account').map(cr => `<option value="${intArg(cr.id)}">${escapeHtml(cr.name)} (${escapeHtml(cr.domain || '')}\\${escapeHtml(cr.username || '')})</option>`).join('');
     document.getElementById('cust-form-queue').innerHTML = '<option value="">Default-MultiThread</option>' +
-        allQueues.map(q => `<option value="${q.id}">${escapeHtml(q.name)} (${q.max_concurrency})</option>`).join('');
+        allQueues.map(q => `<option value="${intArg(q.id)}">${escapeHtml(q.name)} (${intArg(q.max_concurrency)})</option>`).join('');
     document.getElementById('cust-form-holiday').innerHTML = '<option value="">None (Ignore Holidays)</option>' +
-        allHolidays.map(h => `<option value="${h.id}">${escapeHtml(h.name)}</option>`).join('');
+        allHolidays.map(h => `<option value="${intArg(h.id)}">${escapeHtml(h.name)}</option>`).join('');
 
     if (custId) {
         const c = allCustomers.find(x => x.id === custId);
@@ -1765,28 +2342,41 @@ async function handleSaveCustomer(e) {
         default_variables: document.getElementById('cust-form-vars').value.trim() || null
     };
 
-    const res = await apiFetch(id ? `/api/customers/${id}` : '/api/customers', {
+    const res = await apiFetch(id ? `/api/customers/${intArg(id)}` : '/api/customers', {
         method: id ? 'PUT' : 'POST',
         body: JSON.stringify(payload)
     });
     if (!res.ok) {
-        const err = await res.json();
-        alert('Error saving customer: ' + (err.detail || JSON.stringify(err)));
+        await alertError('The Client Folder was not saved', res);
         return;
     }
     closeCustomerModal();
+    await notifyIfPendingApproval(res);
     await loadCustomersTab();
     checkStatus();
 }
 
+// The wanted state is sent with the request ({paused: true|false}), so a double click, or two people pressing
+// Pause during an incident, cannot switch it back on by accident.
 async function toggleCustomerPause(id) {
-    await apiFetch(`/api/customers/${id}/toggle-pause`, { method: 'POST' });
+    const c = allCustomers.find(x => x.id === id);
+    if (!c) return;
+    const pause = !c.is_paused;
+    const question = pause
+        ? `Pause the Client Folder "${c.name}"?\n\nNone of its ${intArg(c.job_count)} job(s) will start on schedule or on a file until it is resumed.`
+        : `Resume the Client Folder "${c.name}"? Its jobs start running on schedule again.`;
+    if (!confirm(question)) return;
+    const res = await apiFetch(`/api/customers/${intArg(id)}/toggle-pause`, { method: 'POST', body: JSON.stringify({ paused: pause }) });
+    if (!res.ok) await alertError(`The folder was not ${pause ? 'paused' : 'resumed'}`, res);
+    else await notifyIfPendingApproval(res);
     await loadCustomersTab();
 }
 
 async function deleteCustomer(id, name) {
-    if (!confirm(`Delete customer folder "${name}"? Its jobs will move safely to GENERIC.`)) return;
-    await apiFetch(`/api/customers/${id}`, { method: 'DELETE' });
+    if (!confirm(`Delete customer folder "${name}"? Its jobs will move to GENERIC, and inherit that folder's defaults.`)) return;
+    const res = await apiFetch(`/api/customers/${intArg(id)}`, { method: 'DELETE' });
+    if (!res.ok) await alertError('The Client Folder was not deleted', res);
+    else await notifyIfPendingApproval(res);
     await loadCustomersTab();
     checkStatus();
 }
@@ -1802,41 +2392,46 @@ async function loadOrchestrationTab() {
     renderVariablesPanel();
 }
 
-async function loadQueuesOnly() {
-    const res = await apiFetch('/api/queues');
+async function loadQueuesOnly(background = false) {
+    const res = await apiFetch('/api/queues', { background });
     if (res.ok) {
-        allQueues = await res.json();
-        renderQueuesPanel();
+        const body = await readJsonOrText(res);
+        if (Array.isArray(body)) {
+            allQueues = body;
+            renderQueuesPanel();
+        }
     }
 }
 
 function renderQueuesPanel() {
     const container = document.getElementById('queues-list-container');
     if (!container) return;
+    const mayPause = can('operate'), mayManage = can('manage_queues');
 
-    container.innerHTML = allQueues.map(q => {
+    replaceHtmlKeepingFocus(container, allQueues.map(q => {
         const isSerial = q.max_concurrency === 1;
+        const queueId = intArg(q.id);
         return `
-            <div class="flex items-center justify-between bg-slate-900/70 border border-slate-700/70 rounded-xl p-3">
+            <div data-row-key="queue-${queueId}" class="flex items-center justify-between bg-slate-900/70 border border-slate-700/70 rounded-xl p-3">
                 <div>
                     <div class="font-semibold text-white flex items-center space-x-2">
                         <span>${escapeHtml(q.name)}</span>
                         <span class="px-2 py-0.5 rounded text-[10px] ${isSerial ? 'bg-amber-950 text-amber-300 border border-amber-800' : 'bg-purple-950 text-purple-300 border border-purple-800'}">
-                            ${isSerial ? 'Single-Thread (FIFO)' : `Multi-Thread (Max ${q.max_concurrency})`}
+                            ${isSerial ? 'Single-Thread (FIFO)' : `Multi-Thread (Max ${intArg(q.max_concurrency)})`}
                         </span>
                         ${q.is_paused ? '<span class="px-1.5 py-0.5 rounded bg-rose-950 text-rose-300 text-[10px]">PAUSED</span>' : ''}
                     </div>
                     <div class="text-[11px] text-slate-400 mt-0.5">
-                        Running: <b class="text-emerald-400">${q.active_running_count}</b> • Waiting in Queue: <b class="text-amber-300">${q.waiting_queued_count}</b>
+                        Running: <b class="text-emerald-400">${intArg(q.active_running_count)}</b> • Waiting in Queue: <b class="text-amber-300">${intArg(q.waiting_queued_count)}</b>
                     </div>
                 </div>
                 <div class="space-x-1">
-                    <button onclick="toggleQueuePause(${q.id})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${q.is_paused ? 'Resume' : 'Pause'}</button>
-                    ${!['Single-Thread-Serial', 'Default-MultiThread'].includes(q.name) ? `<button onclick="deleteQueue(${q.id})" class="px-2 py-1 rounded bg-rose-900/60 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
+                    ${mayPause ? `<button onclick="toggleQueuePause(${queueId})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${q.is_paused ? 'Resume' : 'Pause'}</button>` : ''}
+                    ${mayManage && !['Single-Thread-Serial', 'Default-MultiThread'].includes(q.name) ? `<button onclick="deleteQueue(${queueId}, ${jsArg(q.name)})" aria-label="Delete queue ${escapeHtml(q.name)}" class="px-2 py-1 rounded bg-rose-900/60 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
                 </div>
             </div>
         `;
-    }).join('');
+    }).join(''));
 }
 
 async function handleCreateQueue(e) {
@@ -1848,29 +2443,40 @@ async function handleCreateQueue(e) {
         body: JSON.stringify({ name, max_concurrency, description: max_concurrency === 1 ? 'Single-thread serial queue' : 'Multi-thread concurrent queue' })
     });
     if (!res.ok) {
-        const err = await res.json();
-        alert('Queue error: ' + (err.detail || res.statusText));
+        await alertError('The queue was not created', res);
         return;
     }
+    await notifyIfPendingApproval(res);
     document.getElementById('q-form-name').value = '';
     await loadOrchestrationTab();
     checkStatus();
 }
 
 async function toggleQueuePause(id) {
-    await apiFetch(`/api/queues/${id}/toggle-pause`, { method: 'POST' });
+    const q = allQueues.find(x => x.id === id);
+    if (!q) return;
+    const pause = !q.is_paused;
+    if (!confirm(pause
+        ? `Pause the queue "${q.name}"?\n\nRuns waiting in it are held and nothing new starts from it until it is resumed.`
+        : `Resume the queue "${q.name}"? Runs held in it start again.`)) return;
+    const res = await apiFetch(`/api/queues/${intArg(id)}/toggle-pause`, { method: 'POST', body: JSON.stringify({ paused: pause }) });
+    if (!res.ok) await alertError(`The queue was not ${pause ? 'paused' : 'resumed'}`, res);
+    else await notifyIfPendingApproval(res);
     await loadQueuesOnly();
 }
 
-async function deleteQueue(id) {
-    await apiFetch(`/api/queues/${id}`, { method: 'DELETE' });
+async function deleteQueue(id, name) {
+    if (!confirm(`Delete the queue "${name || '#' + id}"?\n\nJobs that use it fall back to their Client Folder's default queue.`)) return;
+    const res = await apiFetch(`/api/queues/${intArg(id)}`, { method: 'DELETE' });
+    if (!res.ok) await alertError('The queue was not deleted', res);
+    else await notifyIfPendingApproval(res);
     await loadOrchestrationTab();
 }
 
 function populateHolidayCalendarSelector() {
     const sel = document.getElementById('holiday-cal-select');
     if (!sel) return;
-    sel.innerHTML = allHolidays.map(h => `<option value="${h.id}">${escapeHtml(h.name)} (${h.dates.length} dates)</option>`).join('');
+    sel.innerHTML = allHolidays.map(h => `<option value="${intArg(h.id)}">${escapeHtml(h.name)} (${intArg((h.dates || []).length)} dates)</option>`).join('');
     renderSelectedHolidayCalendar();
 }
 
@@ -1879,41 +2485,52 @@ function renderSelectedHolidayCalendar() {
     const list = document.getElementById('holiday-dates-list');
     if (!sel || !list) return;
     const cal = allHolidays.find(h => h.id === parseInt(sel.value));
-    if (!cal || !cal.dates.length) {
+    if (!cal || !(cal.dates || []).length) {
         list.innerHTML = '<div class="py-3 text-slate-400 text-center">No holiday dates configured.</div>';
         return;
     }
     list.innerHTML = cal.dates.map(d => `
         <div class="flex items-center justify-between py-2 px-2">
             <div><code class="text-rose-300 font-bold mr-2">${escapeHtml(d.date_str)}</code> <span class="text-slate-200">${escapeHtml(d.name)}</span></div>
-            <button onclick="deleteHolidayDate(${cal.id}, ${d.id})" aria-label="Delete holiday ${escapeHtml(d.name)}" class="text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+            ${can('manage_holidays') ? `<button onclick="deleteHolidayDate(${intArg(cal.id)}, ${intArg(d.id)}, ${jsArg(d.date_str + ' ' + d.name)})" aria-label="Delete holiday ${escapeHtml(d.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>` : ''}
         </div>
     `).join('');
 }
 
 async function promptNewHolidayCalendar() {
     const name = prompt('Enter new Holiday Calendar name (e.g. Corporate Bank Holidays):');
-    if (!name) return;
-    const res = await apiFetch('/api/holidays', { method: 'POST', body: JSON.stringify({ name }) });
-    if (res.ok) await loadOrchestrationTab();
+    if (!name || !name.trim()) return;
+    const res = await apiFetch('/api/holidays', { method: 'POST', body: JSON.stringify({ name: name.trim() }) });
+    if (!res.ok) { await alertError('The calendar was not created', res); return; }
+    await notifyIfPendingApproval(res);
+    await loadOrchestrationTab();
 }
 
 async function handleAddHolidayDate(e) {
     e.preventDefault();
     const calId = parseInt(document.getElementById('holiday-cal-select').value);
-    if (!calId) return;
+    if (!calId) { alert('Choose a holiday calendar first.'); return; }
     const date_str = document.getElementById('hol-date-str').value.trim();
     const name = document.getElementById('hol-date-name').value.trim();
-    const res = await apiFetch(`/api/holidays/${calId}/dates`, { method: 'POST', body: JSON.stringify({ date_str, name }) });
-    if (res.ok) {
-        document.getElementById('hol-date-str').value = '';
-        document.getElementById('hol-date-name').value = '';
-        await loadOrchestrationTab();
+    // A date that is not written exactly as the scheduler compares it would be saved and then never match,
+    // and jobs would run on the holiday. Check the form here too; the server has the last word.
+    if (!/^(\d{4}|\*)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(date_str)) {
+        alert('Write the date as YYYY-MM-DD (for example 2026-12-25), or *-MM-DD for the same day every year (for example *-12-25).');
+        return;
     }
+    const res = await apiFetch(`/api/holidays/${intArg(calId)}/dates`, { method: 'POST', body: JSON.stringify({ date_str, name }) });
+    if (!res.ok) { await alertError('The holiday was not added', res); return; }
+    await notifyIfPendingApproval(res);
+    document.getElementById('hol-date-str').value = '';
+    document.getElementById('hol-date-name').value = '';
+    await loadOrchestrationTab();
 }
 
-async function deleteHolidayDate(calId, dateId) {
-    await apiFetch(`/api/holidays/${calId}/dates/${dateId}`, { method: 'DELETE' });
+async function deleteHolidayDate(calId, dateId, label) {
+    if (!confirm(`Remove the holiday ${label || ''} from this calendar?\n\nJobs that use the calendar will run on that day again.`)) return;
+    const res = await apiFetch(`/api/holidays/${intArg(calId)}/dates/${intArg(dateId)}`, { method: 'DELETE' });
+    if (!res.ok) await alertError('The holiday was not removed', res);
+    else await notifyIfPendingApproval(res);
     await loadOrchestrationTab();
 }
 
@@ -1928,14 +2545,17 @@ async function loadMaintenanceWindows() {
     if (custSel) {
         const prev = custSel.value;
         custSel.innerHTML = '<option value="">All Client Folders</option>' +
-            allCustomers.map(c => `<option value="${c.id}">${escapeHtml(c.name)} (${escapeHtml(c.code)})</option>`).join('');
+            allCustomers.map(c => `<option value="${intArg(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.code)})</option>`).join('');
         custSel.value = prev;
     }
     const res = await apiFetch('/api/maintenance');
     if (res.ok) {
-        allMaintenanceWindows = await res.json();
-        renderMaintenanceWindows();
+        const body = await readJsonOrText(res);
+        allMaintenanceWindows = Array.isArray(body) ? body : [];
+    } else {
+        allMaintenanceWindows = [];
     }
+    renderMaintenanceWindows();
 }
 
 function renderMaintenanceWindows() {
@@ -1945,9 +2565,11 @@ function renderMaintenanceWindows() {
         container.innerHTML = '<div class="py-3 text-slate-400 text-center">No Maintenance / Blackout Windows configured yet.</div>';
         return;
     }
+    const mayToggle = can('operate') || can('manage_holidays'), mayManage = can('manage_holidays');
     container.innerHTML = allMaintenanceWindows.map(mw => {
+        const mwId = intArg(mw.id);
         const schedSummary = mw.window_type === 'one_time'
-            ? `${mw.start_at ? serverDate(mw.start_at).toLocaleString() : '?'} &rarr; ${mw.end_at ? serverDate(mw.end_at).toLocaleString() : '?'}`
+            ? `${escapeHtml(mw.start_at ? serverDate(mw.start_at).toLocaleString() : '?')} &rarr; ${escapeHtml(mw.end_at ? serverDate(mw.end_at).toLocaleString() : '?')}`
             : `Weekly (${escapeHtml((mw.days_of_week || 'all').toUpperCase())}) ${escapeHtml(mw.start_time || '')}&ndash;${escapeHtml(mw.end_time || '')}`;
         const scopeLabel = [
             mw.customer_code ? `Client: ${mw.customer_code}` : 'All Clients',
@@ -1967,8 +2589,8 @@ function renderMaintenanceWindows() {
                     <div class="text-[11px] text-slate-400 mt-0.5 font-mono">${schedSummary} • <span class="text-cyan-300">${escapeHtml(scopeLabel)}</span></div>
                 </div>
                 <div class="space-x-1">
-                    <button onclick="toggleMaintenanceWindow(${mw.id})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${mw.is_active ? 'Disable' : 'Enable'}</button>
-                    <button onclick="deleteMaintenanceWindow(${mw.id})" class="px-2 py-1 rounded bg-rose-900/60 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
+                    ${mayToggle ? `<button onclick="toggleMaintenanceWindow(${mwId})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${mw.is_active ? 'Disable' : 'Enable'}</button>` : ''}
+                    ${mayManage ? `<button onclick="deleteMaintenanceWindow(${mwId}, ${jsArg(mw.name)})" aria-label="Delete blackout window ${escapeHtml(mw.name)}" class="px-2 py-1 rounded bg-rose-900/60 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
                 </div>
             </div>
         `;
@@ -2002,23 +2624,36 @@ async function handleCreateMaintenanceWindow(e) {
     }
     const res = await apiFetch('/api/maintenance', { method: 'POST', body: JSON.stringify(payload) });
     if (!res.ok) {
-        const err = await res.json();
-        alert('Blackout window error: ' + (err.detail || JSON.stringify(err)));
+        await alertError('The blackout window was not saved', res);
         return;
     }
+    await notifyIfPendingApproval(res);
     document.getElementById('mw-form-name').value = '';
     await loadMaintenanceWindows();
     checkStatus();
 }
 
 async function toggleMaintenanceWindow(id) {
-    await apiFetch(`/api/maintenance/${id}/toggle`, { method: 'POST' });
+    const mw = allMaintenanceWindows.find(x => x.id === id);
+    if (!mw) return;
+    const activate = !mw.is_active;
+    // Switching a window off lifts the freeze it enforces, which has the same effect as deleting it.
+    const question = activate
+        ? `Enable the blackout window "${mw.name}"?\n\nMatching jobs are ${mw.behavior === 'skip' ? 'SKIPPED (not run later)' : 'held until it ends'} while it is in effect.`
+        : `Disable the blackout window "${mw.name}"?\n\n${mw.is_currently_active ? 'It is in effect RIGHT NOW: runs it is holding will start. ' : ''}Jobs it covers will run during its hours until it is enabled again.`;
+    if (!confirm(question)) return;
+    const res = await apiFetch(`/api/maintenance/${intArg(id)}/toggle`, { method: 'POST', body: JSON.stringify({ active: activate }) });
+    if (!res.ok) await alertError(`The window was not ${activate ? 'enabled' : 'disabled'}`, res);
+    else await notifyIfPendingApproval(res);
     await loadMaintenanceWindows();
     checkStatus();
 }
 
-async function deleteMaintenanceWindow(id) {
-    await apiFetch(`/api/maintenance/${id}`, { method: 'DELETE' });
+async function deleteMaintenanceWindow(id, name) {
+    if (!confirm(`Delete the blackout window "${name || '#' + id}"?\n\nJobs it covers will no longer be held or skipped during its hours.`)) return;
+    const res = await apiFetch(`/api/maintenance/${intArg(id)}`, { method: 'DELETE' });
+    if (!res.ok) await alertError('The window was not deleted', res);
+    else await notifyIfPendingApproval(res);
     await loadMaintenanceWindows();
     checkStatus();
 }
@@ -2033,7 +2668,7 @@ function renderVariablesPanel() {
                 <div class="font-mono text-slate-200 truncate">${escapeHtml(v.value)}</div>
                 ${v.description ? `<div class="text-[10px] text-slate-400 truncate">${escapeHtml(v.description)}</div>` : ''}
             </div>
-            <button onclick="deleteVariable(${v.id})" aria-label="Delete variable ${escapeHtml(v.key)}" class="text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
+            ${can('manage_variables') ? `<button onclick="deleteVariable(${intArg(v.id)}, ${jsArg(v.key)})" aria-label="Delete variable ${escapeHtml(v.key)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
         </div>
     `).join('');
 }
@@ -2043,17 +2678,25 @@ async function handleSaveVariable(e) {
     const key = document.getElementById('var-form-key').value.trim();
     const value = document.getElementById('var-form-val').value.trim();
     const description = document.getElementById('var-form-desc').value.trim() || null;
+    const existing = allVariables.find(v => v.key === key);
+    if (existing && !confirm(`The variable {{${key}}} already exists.\n\nChange its value from "${existing.value}" to "${value}"? Every job that uses {{${key}}} gets the new value on its next run.`)) return;
     const res = await apiFetch('/api/variables', { method: 'POST', body: JSON.stringify({ key, value, description }) });
-    if (res.ok) {
-        document.getElementById('var-form-key').value = '';
-        document.getElementById('var-form-val').value = '';
-        document.getElementById('var-form-desc').value = '';
-        await loadOrchestrationTab();
+    if (!res.ok) {
+        await alertError('The variable was not saved', res);
+        return;
     }
+    await notifyIfPendingApproval(res);
+    document.getElementById('var-form-key').value = '';
+    document.getElementById('var-form-val').value = '';
+    document.getElementById('var-form-desc').value = '';
+    await loadOrchestrationTab();
 }
 
-async function deleteVariable(id) {
-    await apiFetch(`/api/variables/${id}`, { method: 'DELETE' });
+async function deleteVariable(id, key) {
+    if (!confirm(`Delete the variable {{${key || '#' + id}}}?\n\nJobs that use it will get the text unreplaced.`)) return;
+    const res = await apiFetch(`/api/variables/${intArg(id)}`, { method: 'DELETE' });
+    if (!res.ok) await alertError('The variable was not deleted', res);
+    else await notifyIfPendingApproval(res);
     await loadOrchestrationTab();
 }
 
@@ -2078,7 +2721,7 @@ async function loadIsolationReport() {
     try {
         const res = await apiFetch('/api/auth/isolation-report');
         if (!res.ok) { card.classList.add('hidden'); return; }   // not an administrator
-        report = await res.json();
+        report = await readJsonOrText(res);
     } catch (e) { card.classList.add('hidden'); return; }
     const look = {
         critical: ['bg-rose-950/60 border-rose-700/70', 'text-rose-300', 'fa-triangle-exclamation', 'Needs attention'],
@@ -2107,17 +2750,18 @@ function renderCredentialsTable() {
         container.innerHTML = '<div class="py-6 text-center text-xs text-slate-400">No encrypted credentials stored yet. Click "+ Store New Credential" above.</div>';
         return;
     }
+    const mayManage = can('manage_credentials'), mayRotate = can('manage_credentials') || can('rotate_passwords'), mayReveal = can('reveal_credentials');
 
     container.innerHTML = `
         <table class="w-full text-left text-xs">
             <thead class="bg-slate-900/70 text-slate-400 uppercase border-b border-slate-700">
                 <tr>
-                    <th class="px-4 py-2.5">Vault Name</th>
-                    <th class="px-4 py-2.5">Type</th>
-                    <th class="px-4 py-2.5">Identity / Host</th>
-                    <th class="px-4 py-2.5">Encryption</th>
-                    <th class="px-4 py-2.5">Last Password Rotation</th>
-                    <th class="px-4 py-2.5 text-right">Vault Actions</th>
+                    <th scope="col" class="px-4 py-2.5">Vault Name</th>
+                    <th scope="col" class="px-4 py-2.5">Type</th>
+                    <th scope="col" class="px-4 py-2.5">Identity / Host</th>
+                    <th scope="col" class="px-4 py-2.5">Encryption</th>
+                    <th scope="col" class="px-4 py-2.5">Last Password Rotation</th>
+                    <th scope="col" class="px-4 py-2.5 text-right">Vault Actions</th>
                 </tr>
             </thead>
             <tbody class="divide-y divide-slate-700/60 text-slate-300">
@@ -2127,26 +2771,26 @@ function renderCredentialsTable() {
                         <td class="px-4 py-2.5"><span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">${escapeHtml(c.credential_type)}</span></td>
                         <td class="px-4 py-2.5 font-mono text-slate-300">
                             ${c.domain ? escapeHtml(c.domain) + '\\' : ''}${escapeHtml(c.username || '-')}
-                            ${c.host ? ` @ ${escapeHtml(c.host)}${c.port ? ':' + c.port : ''}` : ''}
+                            ${c.host ? ` @ ${escapeHtml(c.host)}${c.port ? ':' + intArg(c.port) : ''}` : ''}
                         </td>
                         <td class="px-4 py-2.5"><span class="text-emerald-400 font-mono text-[11px]"><i aria-hidden="true" class="fa-solid fa-lock mr-1"></i>AES-256-GCM</span></td>
                         <td class="px-4 py-2.5 text-slate-400">
-                            ${serverDate(c.password_updated_at).toLocaleString()}
+                            ${escapeHtml(serverDate(c.password_updated_at).toLocaleString())}
                             ${c.rotated_by ? `<span class="text-[10px] text-indigo-300 block">by ${escapeHtml(c.rotated_by)}</span>` : ''}
                         </td>
                         <td class="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
-                            <button type="button" onclick="openCredentialModal(${c.id})" class="px-2 py-1 rounded bg-sky-900/70 hover:bg-sky-700 text-sky-200" title="Edit this credential (host, port, username, settings, password)">
+                            ${mayManage ? `<button type="button" onclick="openCredentialModal(${intArg(c.id)})" class="px-2 py-1 rounded bg-sky-900/70 hover:bg-sky-700 text-sky-200" title="Edit this credential (host, port, username, settings, password)">
                                 <i aria-hidden="true" class="fa-solid fa-pen-to-square mr-1"></i>Edit
-                            </button>
-                            <button onclick="rotateCredentialPrompt(${c.id}, ${jsArg(c.name)})" class="px-2 py-1 rounded bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200" title="Rotate Password">
+                            </button>` : ''}
+                            ${mayRotate ? `<button type="button" onclick="openRotateSecretModal(${intArg(c.id)})" class="px-2 py-1 rounded bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200" title="Rotate Password">
                                 <i aria-hidden="true" class="fa-solid fa-arrows-rotate mr-1"></i>Rotate
-                            </button>
-                            <button onclick="revealCredentialSecret(${c.id})" class="px-2 py-1 rounded bg-amber-900/70 hover:bg-amber-700 text-amber-200" title="Admin-Only Audited Reveal">
+                            </button>` : ''}
+                            ${mayReveal ? `<button type="button" onclick="openRevealSecretModal(${intArg(c.id)})" class="px-2 py-1 rounded bg-amber-900/70 hover:bg-amber-700 text-amber-200" title="Show the stored secret (asks for a reason; recorded in the audit trail)">
                                 <i aria-hidden="true" class="fa-solid fa-eye mr-1"></i>Pull Secret
-                            </button>
-                            <button onclick="deleteCredential(${c.id}, ${jsArg(c.name)})" class="px-2 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200">
+                            </button>` : ''}
+                            ${mayManage ? `<button type="button" onclick="deleteCredential(${intArg(c.id)}, ${jsArg(c.name)})" aria-label="Delete credential ${escapeHtml(c.name)}" class="px-2 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200">
                                 <i aria-hidden="true" class="fa-solid fa-trash"></i>
-                            </button>
+                            </button>` : ''}
                         </td>
                     </tr>
                 `).join('')}
@@ -2158,12 +2802,12 @@ function renderCredentialsTable() {
 async function wrapEnvKeyWithDpapi() {
     if (!confirm('Bind ENCRYPTION_MASTER_KEY in .env to this Windows Server using Windows DPAPI (Crypt32)?\n\nExisting credentials remain 100% decryptable on this server, while the .env key becomes undecryptable if copied to another machine.')) return;
     const res = await apiFetch('/api/auth/dpapi-wrap-key', { method: 'POST' });
-    const data = await res.json();
     if (!res.ok) {
-        alert('DPAPI wrap error: ' + (data.detail || res.statusText));
+        await alertError('The key was not wrapped', res);
         return;
     }
-    alert(data.message);
+    const data = await readJsonOrText(res);
+    alert(data.message || 'Done.');
     await loadSecurityTab();
 }
 
@@ -2240,8 +2884,7 @@ async function handleSaveCredential(e) {
         ? await apiFetch(`/api/credentials/${encodeURIComponent(editId)}`, { method: 'PUT', body: JSON.stringify(payload) })
         : await apiFetch('/api/credentials', { method: 'POST', body: JSON.stringify(payload) });
     if (!res.ok) {
-        const err = await readJsonOrText(res);
-        alert('Vault error: ' + (typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail || res.statusText)));
+        await alertError('The credential was not saved', res);
         return;
     }
     closeCredentialModal();
@@ -2249,40 +2892,147 @@ async function handleSaveCredential(e) {
     checkStatus();
 }
 
-async function rotateCredentialPrompt(credId, credName) {
-    const newPw = prompt(`Enter new password/secret to encrypt and rotate for "${credName}":`);
-    if (!newPw) return;
-    const res = await apiFetch(`/api/credentials/${credId}/rotate-password`, {
-        method: 'POST',
-        body: JSON.stringify({ new_password: newPw })
-    });
-    if (!res.ok) {
-        const err = await res.json();
-        alert('Rotation denied: ' + (err.detail || res.statusText));
+// ---- Rotate: the new secret is typed twice into masked fields, so a slip of the finger cannot lock out the
+// account it belongs to. ----------------------------------------------------------------------------------
+function openRotateSecretModal(credId) {
+    const c = allCredentials.find(x => x.id === credId);
+    if (!c) return;
+    document.getElementById('secret-rotate-form').reset();
+    document.getElementById('secret-rotate-id').value = String(c.id);
+    document.getElementById('secret-rotate-name').textContent = c.name;
+    document.getElementById('secret-rotate-error').textContent = '';
+    document.getElementById('secret-rotate-modal').classList.remove('hidden');
+}
+
+function closeRotateSecretModal() {
+    document.getElementById('secret-rotate-form').reset();
+    document.getElementById('secret-rotate-modal').classList.add('hidden');
+}
+
+async function handleRotateSecret(e) {
+    e.preventDefault();
+    const errBox = document.getElementById('secret-rotate-error');
+    const credId = document.getElementById('secret-rotate-id').value;
+    const first = document.getElementById('secret-rotate-new').value;
+    if (!first) { errBox.textContent = 'Enter the new secret.'; return; }
+    if (first !== document.getElementById('secret-rotate-confirm').value) {
+        errBox.textContent = 'The two entries do not match. Nothing was changed.';
         return;
     }
+    const res = await apiFetch(`/api/credentials/${intArg(credId)}/rotate-password`, {
+        method: 'POST',
+        body: JSON.stringify({ new_password: first })
+    });
+    if (!res.ok) {
+        errBox.textContent = 'Not rotated: ' + await errorText(res);
+        return;
+    }
+    closeRotateSecretModal();
+    announce('The secret was rotated.');
     await loadSecurityTab();
 }
 
-async function revealCredentialSecret(credId) {
-    const res = await apiFetch(`/api/credentials/${credId}/reveal`, { method: 'POST' });
-    if (!res.ok) {
-        const err = await res.json();
-        alert('Access Denied (RBAC): ' + (err.detail || res.statusText));
+// ---- Reveal: asks for a reason first (sent to the server and kept in the audit trail), then shows the value
+// masked, with Show and Copy. It is wiped when the dialog closes, on sign-out, on leaving the tab, and after
+// 30 seconds whatever happens. ------------------------------------------------------------------------------
+const REVEAL_SECONDS = 30;
+let revealedSecret = null;      // { value, timer, countdown }
+
+function openRevealSecretModal(credId) {
+    const c = allCredentials.find(x => x.id === credId);
+    if (!c) return;
+    clearRevealedSecret();
+    document.getElementById('secret-reveal-form').reset();
+    document.getElementById('secret-reveal-id').value = String(c.id);
+    document.getElementById('secret-reveal-name').textContent = c.name;
+    document.getElementById('secret-reveal-error').textContent = '';
+    document.getElementById('secret-reveal-ask').classList.remove('hidden');
+    document.getElementById('secret-reveal-result').classList.add('hidden');
+    document.getElementById('secret-reveal-modal').classList.remove('hidden');
+}
+
+function clearRevealedSecret() {
+    if (revealedSecret) {
+        clearInterval(revealedSecret.countdown);
+        clearTimeout(revealedSecret.timer);
+    }
+    revealedSecret = null;
+    const valueEl = document.getElementById('secret-reveal-value');
+    if (valueEl) { valueEl.value = ''; valueEl.type = 'password'; }
+    const userEl = document.getElementById('secret-reveal-user');
+    if (userEl) userEl.textContent = '';
+    document.getElementById('secret-reveal-result')?.classList.add('hidden');
+}
+
+function closeRevealSecretModal() {
+    clearRevealedSecret();
+    document.getElementById('secret-reveal-form')?.reset();
+    document.getElementById('secret-reveal-modal')?.classList.add('hidden');
+}
+
+async function handleRevealSecret(e) {
+    e.preventDefault();
+    const errBox = document.getElementById('secret-reveal-error');
+    const credId = document.getElementById('secret-reveal-id').value;
+    const reason = document.getElementById('secret-reveal-reason').value.trim();
+    if (reason.length < 5) {
+        errBox.textContent = 'Say why the secret is needed (at least 5 characters). The reason is recorded.';
         return;
     }
-    const data = await res.json();
-    alert(`Decrypted Secret for "${data.name}" (Access Recorded in Security Audit Log):\n\nUsername: ${data.domain ? data.domain + '\\' : ''}${data.username || '-'}\nSecret: ${data.secret}`);
-    await loadAuditLogs();
+    const res = await apiFetch(`/api/credentials/${intArg(credId)}/reveal`, { method: 'POST', body: JSON.stringify({ reason }) });
+    if (!res.ok) {
+        errBox.textContent = 'Not shown: ' + await errorText(res);
+        return;
+    }
+    const data = await readJsonOrText(res);
+    document.getElementById('secret-reveal-ask').classList.add('hidden');
+    document.getElementById('secret-reveal-user').textContent = `${data.domain ? data.domain + '\\' : ''}${data.username || '-'}`;
+    const valueEl = document.getElementById('secret-reveal-value');
+    valueEl.type = 'password';
+    valueEl.value = data.secret === null || data.secret === undefined ? '' : String(data.secret);
+    document.getElementById('secret-reveal-show').textContent = 'Show';
+    document.getElementById('secret-reveal-result').classList.remove('hidden');
+    let left = REVEAL_SECONDS;
+    const tick = () => {
+        const el = document.getElementById('secret-reveal-countdown');
+        if (el) el.textContent = `Cleared in ${left} second${left === 1 ? '' : 's'}.`;
+    };
+    tick();
+    revealedSecret = {
+        countdown: setInterval(() => { left -= 1; tick(); }, 1000),
+        timer: setTimeout(() => { closeRevealSecretModal(); announce('The secret was cleared from the screen.'); }, REVEAL_SECONDS * 1000),
+    };
+    document.getElementById('secret-reveal-show').focus();
+    loadAuditLogs();
+}
+
+function toggleRevealedSecret() {
+    const valueEl = document.getElementById('secret-reveal-value');
+    const showing = valueEl.type === 'text';
+    valueEl.type = showing ? 'password' : 'text';
+    document.getElementById('secret-reveal-show').textContent = showing ? 'Show' : 'Hide';
+}
+
+async function copyRevealedSecret() {
+    const valueEl = document.getElementById('secret-reveal-value');
+    try {
+        await navigator.clipboard.writeText(valueEl.value);
+        announce('Copied. The clipboard keeps it until something else is copied.');
+        document.getElementById('secret-reveal-countdown').textContent = 'Copied to the clipboard. Clear the clipboard when you are done.';
+    } catch (err) {
+        alert('The browser did not allow copying. Use Show and copy it by hand.');
+    }
 }
 
 async function deleteCredential(id, name) {
-    if (!confirm(`Delete encrypted credential "${name}" from the vault?`)) return;
-    const res = await apiFetch(`/api/credentials/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-        await loadSecurityTab();
-        checkStatus();
+    if (!confirm(`Delete encrypted credential "${name}" from the vault?\n\nJobs that use it will fail until they are given another one.`)) return;
+    const res = await apiFetch(`/api/credentials/${intArg(id)}`, { method: 'DELETE' });
+    if (!res.ok) {
+        await alertError('The credential was not deleted', res);
+        return;
     }
+    await loadSecurityTab();
+    checkStatus();
 }
 
 function onUserProviderChange() {
@@ -2310,7 +3060,7 @@ function formatScopeBadge(rawScopeJson) {
     try {
         const ids = typeof rawScopeJson === 'string' ? JSON.parse(rawScopeJson) : rawScopeJson;
         if (!Array.isArray(ids) || !ids.length) return '<span class="text-[10px] text-slate-400 ml-1">[All Clients]</span>';
-        const codes = ids.map(cid => allCustomers.find(c => c.id === cid)?.code || `#${cid}`);
+        const codes = ids.map(cid => allCustomers.find(c => c.id === cid)?.code || `#${intArg(cid)}`);
         return `<span class="px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 text-[10px] font-mono ml-1">[Scope: ${escapeHtml(codes.join(','))}]</span>`;
     } catch (e) {
         return '';
@@ -2334,11 +3084,13 @@ async function loadUsersAndKeys() {
         if (ssoContainer) ssoContainer.innerHTML = '';
         return;
     }
-    const users = await uRes.json();
+    const usersBody = await readJsonOrText(uRes);
+    const users = Array.isArray(usersBody) ? usersBody : [];
     uContainer.innerHTML = users.map(u => {
         const provBadge = u.auth_provider && u.auth_provider !== 'local'
-            ? `<span class="px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-300 text-[10px] ml-1">${escapeHtml(u.auth_provider === 'active_directory' ? 'AD' : u.auth_provider.toUpperCase())}</span>`
+            ? `<span class="px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-300 text-[10px] ml-1">${escapeHtml(u.auth_provider === 'active_directory' ? 'AD' : String(u.auth_provider).toUpperCase())}</span>`
             : '';
+        const lastSeen = u.last_login_at ? `<span class="text-[10px] text-slate-400 ml-1">last sign-in ${escapeHtml(formatDateTime(u.last_login_at))}</span>` : '';
         return `
             <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5">
                 <div>
@@ -2346,15 +3098,17 @@ async function loadUsersAndKeys() {
                     <span class="px-1.5 py-0.2 rounded bg-indigo-950 text-indigo-300 text-[10px] ml-1">${escapeHtml(u.role)}</span>
                     ${provBadge}
                     ${formatScopeBadge(u.allowed_customer_ids)}
+                    ${lastSeen}
                 </div>
-                <div class="whitespace-nowrap">${u.is_active === false ? '<span class="text-[10px] text-amber-300 mr-2">disabled</span>' : ''}${u.must_change_password ? '<span class="text-[10px] text-slate-400 mr-2" title="Must choose a new password at next sign-in">new password due</span>' : ''}<button onclick="openUserEditModal(${u.id})" aria-label="Edit access for ${escapeHtml(u.username)}" class="text-slate-400 hover:text-cyan-300 mr-2"><i aria-hidden="true" class="fa-solid fa-pen"></i></button><button onclick="deleteUser(${u.id})" aria-label="Delete ${escapeHtml(u.username)}" class="text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button></div>
+                <div class="whitespace-nowrap">${u.is_active === false ? '<span class="text-[10px] text-amber-300 mr-2">disabled</span>' : ''}${u.must_change_password ? '<span class="text-[10px] text-slate-400 mr-2" title="Must choose a new password at next sign-in">new password due</span>' : ''}<button onclick="openUserEditModal(${intArg(u.id)})" aria-label="Edit access for ${escapeHtml(u.username)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-cyan-300 mr-1"><i aria-hidden="true" class="fa-solid fa-pen"></i></button><button onclick="deleteUser(${intArg(u.id)}, ${jsArg(u.username)})" aria-label="Delete ${escapeHtml(u.username)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button></div>
             </div>
         `;
     }).join('');
 
     const kRes = await apiFetch('/api/auth/api-keys');
     if (kRes.ok) {
-        const keys = await kRes.json();
+        const keysBody = await readJsonOrText(kRes);
+        const keys = Array.isArray(keysBody) ? keysBody : [];
         kContainer.innerHTML = keys.map(k => {
             const expired = k.expires_at && new Date(k.expires_at) < new Date();
             const state = !k.is_active
@@ -2364,8 +3118,8 @@ async function loadUsersAndKeys() {
                     : `<span class="text-[10px] text-slate-400 ml-1">${k.expires_at ? 'expires ' + escapeHtml(formatDateTime(k.expires_at)) : 'never expires'}</span>`;
             return `
             <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5 ${k.is_active ? '' : 'opacity-60'}">
-                <div><span class="font-semibold text-emerald-300">${escapeHtml(k.name)}</span> <code class="text-slate-400 ml-1">${escapeHtml(k.key_prefix)}...</code> <span class="text-[10px] text-indigo-300 ml-1">[${escapeHtml(k.role)}]</span>${formatScopeBadge(k.allowed_customer_ids)}${state}${k.created_by ? `<span class="text-[10px] text-slate-500 ml-1">made by ${escapeHtml(k.created_by)}</span>` : ''}</div>
-                ${k.is_active ? `<div class="whitespace-nowrap"><button onclick="rotateApiKey(${k.id})" class="text-cyan-300 hover:text-cyan-200 text-[11px] mr-2">Rotate</button><button onclick="revokeApiKey(${k.id})" class="text-rose-400 hover:text-rose-300 text-[11px]">Revoke</button></div>` : ''}
+                <div><span class="font-semibold text-emerald-300">${escapeHtml(k.name)}</span> <code class="text-slate-400 ml-1">${escapeHtml(k.key_prefix)}...</code> <span class="text-[10px] text-indigo-300 ml-1">[${escapeHtml(k.role)}]</span>${formatScopeBadge(k.allowed_customer_ids)}${state}${k.created_by ? `<span class="text-[10px] text-slate-400 ml-1">made by ${escapeHtml(k.created_by)}</span>` : ''}</div>
+                ${k.is_active ? `<div class="whitespace-nowrap"><button onclick="rotateApiKey(${intArg(k.id)}, ${jsArg(k.name)})" aria-label="Rotate API key ${escapeHtml(k.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 text-cyan-300 hover:text-cyan-200 text-[11px] mr-1">Rotate</button><button onclick="revokeApiKey(${intArg(k.id)}, ${jsArg(k.name)})" aria-label="Revoke API key ${escapeHtml(k.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 text-rose-400 hover:text-rose-300 text-[11px]">Revoke</button></div>` : ''}
             </div>`;
         }).join('');
     }
@@ -2373,7 +3127,8 @@ async function loadUsersAndKeys() {
     if (ssoContainer) {
         const mRes = await apiFetch('/api/auth/sso/mappings');
         if (mRes.ok) {
-            const mappings = await mRes.json();
+            const mappingsBody = await readJsonOrText(mRes);
+            const mappings = Array.isArray(mappingsBody) ? mappingsBody : [];
             ssoContainer.innerHTML = mappings.length ? mappings.map(m => `
                 <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5">
                     <div>
@@ -2382,7 +3137,7 @@ async function loadUsersAndKeys() {
                         <span class="px-1.5 py-0.2 rounded bg-indigo-950 text-indigo-300 text-[10px] ml-1">&rarr; ${escapeHtml(m.role)}</span>
                         ${formatScopeBadge(m.allowed_customer_ids)}
                     </div>
-                    <button onclick="deleteSsoMapping(${m.id})" class="text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
+                    <button onclick="deleteSsoMapping(${intArg(m.id)}, ${jsArg(m.match_type + ' ' + m.match_value + ' -> ' + m.role)})" aria-label="Delete mapping ${escapeHtml(m.match_value)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
                 </div>
             `).join('') : '<div class="text-slate-400 text-[11px] py-1">No AD / OIDC group mappings yet. Add an AD Security Group or DOMAIN\\user above to grant SSO access.</div>';
         }
@@ -2397,13 +3152,14 @@ async function handleCreateUser(e) {
     const role = document.getElementById('u-form-role').value;
     const allowed_customer_ids = getScopeIds('u-form-scope');
 
+    // Creating an administrator hands over the vault and user management: ask before doing it.
+    if (role === 'admin' && !confirm(`Create "${username}" as an ADMINISTRATOR?\n\nAdministrators can manage users, reveal vault secrets and change every setting.`)) return;
     const res = await apiFetch('/api/auth/users', {
         method: 'POST',
         body: JSON.stringify({ username, password, role, auth_provider, allowed_customer_ids })
     });
     if (!res.ok) {
-        const err = await res.json();
-        alert('Error creating user: ' + (err.detail || res.statusText));
+        await alertError('The user was not created', res);
         return;
     }
     document.getElementById('u-form-username').value = '';
@@ -2417,6 +3173,7 @@ async function handleCreateSsoMapping(e) {
     const match_value = document.getElementById('sso-map-val').value.trim();
     const role = document.getElementById('sso-map-role').value;
     const scopeIds = getScopeIds('sso-map-scope');
+    if (role === 'admin' && !confirm(`Give the ADMINISTRATOR role to every directory ${match_type} matching "${match_value}"?`)) return;
     const res = await apiFetch('/api/auth/sso/mappings', {
         method: 'POST',
         body: JSON.stringify({
@@ -2428,26 +3185,24 @@ async function handleCreateSsoMapping(e) {
         })
     });
     if (!res.ok) {
-        const err = await res.json();
-        alert('SSO mapping error: ' + (err.detail || res.statusText));
+        await alertError('The mapping was not saved', res);
         return;
     }
     document.getElementById('sso-map-val').value = '';
     await loadSecurityTab();
 }
 
-async function deleteSsoMapping(id) {
-    await apiFetch(`/api/auth/sso/mappings/${id}`, { method: 'DELETE' });
+async function deleteSsoMapping(id, label) {
+    if (!confirm(`Delete the directory mapping ${label || '#' + id}?\n\nPeople who get their access only through it are refused at their next sign-in.`)) return;
+    const res = await apiFetch(`/api/auth/sso/mappings/${intArg(id)}`, { method: 'DELETE' });
+    if (!res.ok) await alertError('The mapping was NOT deleted and is still in force', res);
     await loadSecurityTab();
 }
 
-async function deleteUser(id) {
-    if (!confirm('Delete this user account?')) return;
-    const res = await apiFetch(`/api/auth/users/${id}`, { method: 'DELETE' });
-    if (!res.ok) {
-        const err = await readJsonOrText(res);
-        alert('Could not delete the user: ' + (err.detail || err.text || res.statusText));
-    }
+async function deleteUser(id, username) {
+    if (!confirm(`Delete the user account "${username || '#' + id}"?`)) return;
+    const res = await apiFetch(`/api/auth/users/${intArg(id)}`, { method: 'DELETE' });
+    if (!res.ok) await alertError('The user was NOT deleted', res);
     await loadSecurityTab();
 }
 
@@ -2460,36 +3215,69 @@ async function handleCreateApiKey(e) {
     if (days !== '') body.expires_in_days = parseInt(days, 10);
     const res = await apiFetch('/api/auth/api-keys', { method: 'POST', body: JSON.stringify(body) });
     if (!res.ok) {
-        const err = await readJsonOrText(res);
-        alert('Error: ' + (typeof err.detail === 'string' ? err.detail : (err.text || res.statusText)));
+        await alertError('The API key was not created', res);
         return;
     }
     document.getElementById('ak-form-name').value = '';
-    showNewApiKey(await res.json(), 'Copy your new API Key now (shown once)');
+    showNewApiKey(await readJsonOrText(res), 'Copy your new API Key now (shown once)');
     await loadSecurityTab();
 }
+
+// A new API key is shown once. It is taken off the screen when it is dismissed, when the tab is left, at
+// sign-out, and after two minutes at the latest.
+const API_KEY_BANNER_SECONDS = 120;
+let apiKeyBannerTimer = null;
 
 function showNewApiKey(data, heading) {
     const banner = document.getElementById('new-apikey-banner');
+    if (!banner) return;
+    clearNewApiKeyBanner();
+    banner.innerHTML = `<div class="flex items-start justify-between gap-2">
+            <div><b>${escapeHtml(heading)}:</b><br/><span id="new-apikey-value">${escapeHtml(data.raw_api_key)}</span><br/><span class="text-emerald-300/80">${data.expires_at ? 'Stops working ' + escapeHtml(formatDateTime(data.expires_at)) + '. Rotate it before then.' : 'This key never expires.'} It is removed from this page in ${intArg(API_KEY_BANNER_SECONDS / 60)} minutes.</span></div>
+            <div class="whitespace-nowrap font-sans">
+                <button type="button" onclick="copyNewApiKey()" class="px-2 py-0.5 rounded bg-emerald-800 hover:bg-emerald-700 text-white">Copy</button>
+                <button type="button" onclick="clearNewApiKeyBanner()" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white ml-1">Done, remove it</button>
+            </div>
+        </div>`;
     banner.classList.remove('hidden');
-    banner.innerHTML = `<b>${escapeHtml(heading)}:</b><br/>${escapeHtml(data.raw_api_key)}<br/><span class="text-emerald-300/80">${data.expires_at ? 'Stops working ' + escapeHtml(formatDateTime(data.expires_at)) + '. Rotate it before then.' : 'This key never expires.'}</span>`;
+    apiKeyBannerTimer = setTimeout(clearNewApiKeyBanner, API_KEY_BANNER_SECONDS * 1000);
 }
 
-async function rotateApiKey(id) {
-    if (!confirm('Rotate this API key? The current secret stops working immediately; whatever uses it needs the new one.')) return;
-    const res = await apiFetch(`/api/auth/api-keys/${id}/rotate`, { method: 'POST', body: JSON.stringify({}) });
+async function copyNewApiKey() {
+    const el = document.getElementById('new-apikey-value');
+    if (!el) return;
+    try {
+        await navigator.clipboard.writeText(el.textContent);
+        announce('The API key was copied.');
+    } catch (err) {
+        alert('The browser did not allow copying. Select the key and copy it by hand.');
+    }
+}
+
+function clearNewApiKeyBanner() {
+    if (apiKeyBannerTimer) { clearTimeout(apiKeyBannerTimer); apiKeyBannerTimer = null; }
+    const banner = document.getElementById('new-apikey-banner');
+    if (!banner) return;
+    banner.innerHTML = '';
+    banner.classList.add('hidden');
+}
+
+async function rotateApiKey(id, name) {
+    if (!confirm(`Rotate the API key "${name || '#' + id}"? The current secret stops working immediately; whatever uses it needs the new one.`)) return;
+    const res = await apiFetch(`/api/auth/api-keys/${intArg(id)}/rotate`, { method: 'POST', body: JSON.stringify({}) });
     if (!res.ok) {
-        const err = await readJsonOrText(res);
-        alert('Could not rotate the key: ' + (err.detail || err.text || res.statusText));
+        await alertError('The key was not rotated', res);
         return;
     }
-    showNewApiKey(await res.json(), 'Copy the new secret for this API Key now (shown once)');
+    showNewApiKey(await readJsonOrText(res), 'Copy the new secret for this API Key now (shown once)');
     await loadSecurityTab();
 }
 
-async function revokeApiKey(id) {
-    if (!confirm('Revoke this API key? It stops working immediately and cannot be restored.')) return;
-    await apiFetch(`/api/auth/api-keys/${id}`, { method: 'DELETE' });
+async function revokeApiKey(id, name) {
+    if (!confirm(`Revoke the API key "${name || '#' + id}"? It stops working immediately and cannot be restored.`)) return;
+    const res = await apiFetch(`/api/auth/api-keys/${intArg(id)}`, { method: 'DELETE' });
+    // Say so loudly when it did not work: someone revoking a leaked key must not walk away thinking it is dead.
+    if (!res.ok) await alertError('The API key was NOT revoked and still works', res);
     await loadSecurityTab();
 }
 
@@ -2500,11 +3288,14 @@ async function toggleStrictAuthMode() {
         openAuthModal();
         return;
     }
+    if (!nextVal && !confirm('Switch sign-in enforcement OFF?\n\nAnyone who can reach this server would then be treated as an administrator without signing in. This is recorded in the audit trail.')) return;
     const res = await apiFetch('/api/auth/strict-mode', { method: 'POST', body: JSON.stringify({ enabled: nextVal }) });
-    if (res.ok) {
-        await refreshAuthSession();
-        await loadAuditLogs();
+    if (!res.ok) {
+        await alertError('Sign-in enforcement was not changed', res);
+        return;
     }
+    await refreshAuthSession();
+    await loadAuditLogs();
 }
 
 const AUDIT_PAGE_SIZE = 60;
@@ -2533,12 +3324,12 @@ function pageAuditLogs(direction) {
 }
 
 async function downloadCsv(url, filename, what) {
+    const res = await apiFetch(url);
+    if (!res.ok) {
+        alert(res.status === 403 ? `You do not have permission to export ${what}.` : `Could not export ${what}: ${await errorText(res)}`);
+        return;
+    }
     try {
-        const res = await apiFetch(url);
-        if (!res.ok) {
-            alert(res.status === 403 ? `You do not have permission to export ${what}.` : `Could not export ${what} (HTTP ${res.status}).`);
-            return;
-        }
         const link = document.createElement('a');
         link.href = URL.createObjectURL(await res.blob());
         link.download = filename;
@@ -2547,34 +3338,80 @@ async function downloadCsv(url, filename, what) {
         link.remove();
         setTimeout(() => URL.revokeObjectURL(link.href), 10000);
     } catch (e) {
-        alert(`Could not export ${what}: ${e}`);
+        alert(`The download of ${what} did not finish: ${e && e.message ? e.message : e}`);
     }
 }
 
+function localDateText(date) {
+    const pad = n => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+// The file name says what is in the file: which dates, and (for the audit log) that filters were applied.
 function exportAuditCsv() {
     const params = auditFilterQuery();
+    const from = document.getElementById('audit-filter-from')?.value || '';
+    const to = document.getElementById('audit-filter-to')?.value || '';
+    const filtered = params.has('actor') || params.has('action');
     params.set('format', 'csv');
-    downloadCsv(`/api/auth/audit-logs?${params}`, 'nexus_audit_log.csv', 'the audit log');
+    const range = from || to ? `_${from || 'start'}_to_${to || localDateText(new Date())}` : `_all_to_${localDateText(new Date())}`;
+    downloadCsv(`/api/auth/audit-logs?${params}`, `nexus_audit_log${range}${filtered ? '_filtered' : ''}.csv`, 'the audit log');
+}
+
+// The ledger holds every finished run for years. The export takes a date range (the last 90 days unless
+// changed) so the file stays a size a browser can download and a person can use.
+function setDefaultLedgerRange() {
+    const fromEl = document.getElementById('ledger-export-from');
+    const toEl = document.getElementById('ledger-export-to');
+    if (!fromEl || !toEl || fromEl.value || toEl.value) return;
+    const today = new Date();
+    toEl.value = localDateText(today);
+    fromEl.value = localDateText(new Date(today.getTime() - 90 * 86400000));
 }
 
 function exportRunLedgerCsv() {
-    downloadCsv('/api/runs/ledger?format=csv', 'nexus_run_ledger.csv', 'the run ledger');
-}
-
-async function verifyAuditChain() {
-    const res = await apiFetch('/api/auth/audit-logs/verify');
-    if (!res.ok) {
-        alert(res.status === 403 ? 'You do not have permission to verify the audit log.' : `Verification failed to run (HTTP ${res.status}).`);
+    setDefaultLedgerRange();
+    const from = document.getElementById('ledger-export-from')?.value || '';
+    const to = document.getElementById('ledger-export-to')?.value || '';
+    if (from && to && from > to) {
+        alert('The "from" date of the run ledger export is after the "to" date.');
         return;
     }
-    const r = await res.json();
-    if (r.status === 'ok') {
-        alert(`Audit trail intact.\n\n${r.rows_checked} entries checked; none was edited or removed.` +
-              (r.unsealed_rows ? `\n${r.unsealed_rows} recent entries are not yet sealed.` : ''));
-    } else {
-        alert(`AUDIT TRAIL PROBLEM\n\nEntry #${r.problem.audit_id}: ${r.problem.reason}.\n\n` +
-              `${r.rows_checked} earlier entries are intact. Compare with the copy held by your log collector.`);
+    if (!from && !confirm('No start date is set, so the whole run ledger will be exported. On a server that has run for years this is a very large file.\n\nExport everything?')) return;
+    const params = new URLSearchParams({ format: 'csv' });
+    // The date boxes are in the browser's time zone; the server compares in UTC.
+    if (from) params.set('from', new Date(`${from}T00:00:00`).toISOString());
+    if (to) params.set('to', new Date(`${to}T23:59:59.999`).toISOString());
+    downloadCsv(`/api/runs/ledger?${params}`, `nexus_run_ledger_${from || 'start'}_to_${to || localDateText(new Date())}.csv`, 'the run ledger');
+}
+
+// Checking the chain records that the check was made, so it is a POST. Three answers: intact; intact as far
+// as it goes but some entries are not sealed yet (so not protected); or broken.
+async function verifyAuditChain() {
+    const res = await apiFetch('/api/auth/audit-logs/verify', { method: 'POST' });
+    if (!res.ok) {
+        alert(res.status === 403 ? 'You do not have permission to verify the audit log.' : `The verification did not run: ${await errorText(res)}`);
+        return;
     }
+    const r = await readJsonOrText(res);
+    const problems = Array.isArray(r.problems) ? r.problems : (r.problem ? [r.problem] : []);
+    const checked = Number(r.rows_checked) || 0;
+    const unsealed = Number(r.unsealed_rows) || 0;
+    const describe = pr => typeof pr === 'string' ? pr
+        : `Entry #${pr.audit_id !== undefined ? pr.audit_id : '?'}${pr.chain_index !== undefined ? ` (position ${pr.chain_index})` : ''}: ${pr.reason || pr.message || JSON.stringify(pr)}`;
+    if (r.status === 'ok' && !problems.length && !unsealed) {
+        alert(`Audit trail intact.\n\n${checked} entries checked; none was edited or removed.`);
+    } else if (r.status === 'incomplete' || (r.status === 'ok' && !problems.length && unsealed)) {
+        alert(`AUDIT TRAIL NOT FULLY PROTECTED\n\n${checked} sealed entries were checked and are intact, but ${unsealed || 'some'} ` +
+              `entr${unsealed === 1 ? 'y is' : 'ies are'} not sealed yet. An unsealed entry can be changed or removed without this check noticing.\n\n` +
+              'Entries are normally sealed within seconds. If this number does not go down, sealing is failing: check the server log.' +
+              (problems.length ? '\n\n' + problems.slice(0, 10).map(describe).join('\n') : ''));
+    } else {
+        alert(`AUDIT TRAIL PROBLEM\n\n${problems.length ? problems.slice(0, 10).map(describe).join('\n') : 'The server reported the chain as broken.'}` +
+              (problems.length > 10 ? `\n(and ${problems.length - 10} more)` : '') +
+              `\n\n${checked} entries were checked.${unsealed ? ` ${unsealed} entries are not sealed.` : ''} Compare with the copy held by your log collector.`);
+    }
+    loadAuditLogs();
 }
 
 async function loadAuditLogs(offset = 0) {
@@ -2588,8 +3425,12 @@ async function loadAuditLogs(offset = 0) {
         container.innerHTML = '<div class="py-6 text-center text-slate-400">The security audit log is visible to administrators and auditors only.</div>';
         return;
     }
-    if (!res.ok) return;
-    const logs = await res.json();
+    if (!res.ok) {
+        container.innerHTML = `<div class="py-6 text-center text-rose-300">The audit log could not be loaded: ${escapeHtml(await errorText(res))}</div>`;
+        return;
+    }
+    const logsBody = await readJsonOrText(res);
+    const logs = Array.isArray(logsBody) ? logsBody : [];
     auditOffset = offset;
     auditTotal = parseInt(res.headers.get('X-Total-Count') || `${logs.length}`, 10);
     const info = document.getElementById('audit-page-info');
@@ -2606,13 +3447,13 @@ async function loadAuditLogs(offset = 0) {
         <div class="py-2 space-y-0.5">
             <div class="flex items-center justify-between">
                 <span class="font-mono font-semibold text-amber-300 text-[11px]">${escapeHtml(l.action)}</span>
-                <span class="text-[10px] text-slate-400">${serverDate(l.timestamp).toLocaleString()}</span>
+                <span class="text-[10px] text-slate-400">${escapeHtml(serverDate(l.timestamp).toLocaleString())}</span>
             </div>
             <div class="text-[11px] text-slate-300">
                 <b>${escapeHtml(l.actor)}</b> (${escapeHtml(l.actor_role)}) &rarr; <span class="text-cyan-300">${escapeHtml(l.target_name || l.target_type)}</span>
             </div>
             ${l.details ? `<div class="text-[10px] text-slate-400 break-words">${escapeHtml(l.details)}</div>` : ''}
-            ${l.ip_address ? `<div class="text-[10px] text-slate-500">from ${escapeHtml(l.ip_address)}</div>` : ''}
+            ${l.ip_address ? `<div class="text-[10px] text-slate-400">from ${escapeHtml(l.ip_address)}</div>` : ''}
         </div>
     `).join('');
 }
@@ -2626,10 +3467,14 @@ function openAuthModal() {
     const scopeDesc = (currentUser.allowed_customer_ids && currentUser.allowed_customer_ids.length)
         ? `Scoped (${currentUser.allowed_customer_ids.length} folder(s))`
         : 'All Client Folders';
-    document.getElementById('auth-session-info').innerHTML = `
+    const idle = Number(currentUser.idle_timeout_minutes) || 0;
+    document.getElementById('auth-session-info').innerHTML = (sessionEndNotice
+        ? `<div role="alert" class="text-amber-300 font-semibold">${escapeHtml(sessionEndNotice)}</div>` : '') + (isSignedIn() ? `
         <div>Active Principal: <b class="text-emerald-400">${escapeHtml(currentUser.username)}</b></div>
         <div>Active Role: <b class="text-indigo-300">${escapeHtml(currentUser.role)}</b> &bull; <span class="text-cyan-300">${escapeHtml(scopeDesc)}</span></div>
-    `;
+        ${idle ? `<div class="text-slate-400">Signed out automatically after ${intArg(idle)} minute(s) without activity.</div>` : ''}
+    ` : `<div>${sessionProblem ? 'The server could not be reached: ' + escapeHtml(sessionProblem) : 'Nobody is signed in.'}</div>`);
+    sessionEndNotice = '';
     const oidcWrap = document.getElementById('oidc-login-wrap');
     if (oidcWrap) {
         oidcWrap.classList.toggle('hidden', !(latestSystemStatus?.oidc_enabled || currentUser.oidc_enabled));
@@ -2665,12 +3510,10 @@ async function handleChangePassword(e) {
     }
     const res = await apiFetch('/api/auth/change-password', { method: 'POST', body: JSON.stringify({ current_password, new_password }) });
     if (!res.ok) {
-        const err = await readJsonOrText(res);
-        errBox.textContent = typeof err.detail === 'string' ? err.detail : (err.text || 'Could not change the password.');
+        errBox.textContent = 'The password was not changed: ' + await errorText(res);
         return;
     }
-    authToken = (await res.json()).access_token;
-    localStorage.setItem('nexus_auth_token', authToken);
+    storeAuthToken((await readJsonOrText(res)).access_token);
     ['cp-current', 'cp-new', 'cp-confirm'].forEach(id => { document.getElementById(id).value = ''; });
     closeAuthModal();
     await refreshAuthSession();
@@ -2689,19 +3532,31 @@ async function handleLogin(e) {
     const password = document.getElementById('login-password').value;
     const auth_provider = document.getElementById('login-provider')?.value || 'local';
     const domain = document.getElementById('login-domain')?.value?.trim() || null;
-    const res = await fetch('/api/auth/login', {
+    let res;
+    const signIn = (extra) => fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password, auth_provider, domain })
+        body: JSON.stringify(Object.assign({ username, password, auth_provider, domain }, extra || {}))
     });
-    if (!res.ok) {
-        const err = await res.json();
-        alert('Sign-in failed: ' + (err.detail || res.statusText));
+    try {
+        res = await signIn();
+        // An account with one-time codes switched on: the server answers 401 and says a code is needed.
+        if (res.status === 401 && res.headers.get('X-Nexus-TOTP') === 'required') {
+            const code = prompt('Enter the 6-digit code from your authenticator app:');
+            if (code === null) return;
+            res = await signIn({ totp_code: String(code).replace(/\s+/g, '') });
+        }
+    } catch (networkErr) {
+        alert('Sign-in failed: could not reach the server. Check the connection and try again.');
         return;
     }
-    const data = await res.json();
-    authToken = data.access_token;
-    localStorage.setItem('nexus_auth_token', authToken);
+    if (!res.ok) {
+        alert('Sign-in failed: ' + await errorText(res));
+        return;
+    }
+    const data = await readJsonOrText(res);
+    storeAuthToken(data.access_token);
+    lastUserActivityAt = Date.now();
     document.getElementById('login-password').value = '';
     closeAuthModal();
     await refreshAuthSession();
@@ -2710,18 +3565,24 @@ async function handleLogin(e) {
         return;
     }
     await loadReferenceData();
+    await checkStatus();
+    initAssistant();
+    loadLicense();
     await loadJobs();
+    if (activeTab !== 'jobs') switchTab(activeTab);
+    scheduleNextPoll();
 }
 
+// Signing out ends the session on the server, then reloads the page: every list, every revealed value and
+// everything else the previous user had on screen or in the page's memory is gone for the next person.
 async function handleLogout() {
     if (authToken) {
-        // End the session on the server too, so a copy of the token is useless afterwards.
         try { await apiFetch('/api/auth/logout', { method: 'POST' }); } catch (e) { /* offline: still clear it here */ }
     }
     clearAuthToken();
+    resetClientState();
     closeAuthModal();
-    await refreshAuthSession();
-    await loadJobs();
+    window.location.reload();
 }
 
 // =============================================================================
@@ -2729,21 +3590,21 @@ async function handleLogout() {
 // =============================================================================
 function populateJobModalSelectors(selectedAttachedIds = [], editingJobId = null, selectedOnSuccess = [], selectedOnFailure = []) {
     const custSel = document.getElementById('form-customer-id');
-    custSel.innerHTML = allCustomers.map(c => `<option value="${c.id}">${escapeHtml(c.name)} (${escapeHtml(c.code)})</option>`).join('');
+    custSel.innerHTML = allCustomers.map(c => `<option value="${intArg(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.code)})</option>`).join('');
 
     const qSel = document.getElementById('form-queue-id');
     qSel.innerHTML = '<option value="">Inherit Customer Default Queue</option>' +
-        allQueues.map(q => `<option value="${q.id}">${escapeHtml(q.name)} (${q.max_concurrency === 1 ? 'Single-Thread Serial' : 'Multi-Thread ' + q.max_concurrency})</option>`).join('');
+        allQueues.map(q => `<option value="${intArg(q.id)}">${escapeHtml(q.name)} (${q.max_concurrency === 1 ? 'Single-Thread Serial' : 'Multi-Thread ' + intArg(q.max_concurrency)})</option>`).join('');
 
     const runasSel = document.getElementById('form-runas-cred');
     runasSel.innerHTML = '<option value="">Inherit Customer Default Domain Account</option>' +
         allCredentials.filter(c => c.credential_type === 'domain_account').map(c =>
-            `<option value="${c.id}">${escapeHtml(c.name)} (${escapeHtml(c.domain || '')}\\${escapeHtml(c.username || '')})</option>`
+            `<option value="${intArg(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.domain || '')}\\${escapeHtml(c.username || '')})</option>`
         ).join('');
 
     const holSel = document.getElementById('form-holiday-cal');
     holSel.innerHTML = '<option value="">None / Inherit Customer (Ignore if unset)</option>' +
-        allHolidays.map(h => `<option value="${h.id}">${escapeHtml(h.name)}</option>`).join('');
+        allHolidays.map(h => `<option value="${intArg(h.id)}">${escapeHtml(h.name)}</option>`).join('');
 
     const credsContainer = document.getElementById('form-attached-creds-list');
     if (!allCredentials.length) {
@@ -2753,7 +3614,7 @@ function populateJobModalSelectors(selectedAttachedIds = [], editingJobId = null
             const checked = selectedAttachedIds.includes(c.id) ? 'checked' : '';
             return `
                 <label class="inline-flex items-center space-x-1.5 px-2 py-1 rounded bg-slate-800 border border-slate-700 cursor-pointer">
-                    <input type="checkbox" value="${c.id}" ${checked} class="attached-cred-cb rounded bg-slate-900">
+                    <input type="checkbox" value="${intArg(c.id)}" ${checked} class="attached-cred-cb rounded bg-slate-900">
                     <span class="font-mono text-[11px] text-emerald-300">${escapeHtml(c.name)}</span>
                     <span class="text-[10px] text-slate-400">(${escapeHtml(c.credential_type)})</span>
                 </label>
@@ -2772,14 +3633,14 @@ function populateJobModalSelectors(selectedAttachedIds = [], editingJobId = null
         } else {
             succBox.innerHTML = candidateJobs.map(j => `
                 <label class="inline-flex items-center space-x-1.5 px-2 py-0.5 rounded bg-slate-800 border border-slate-700 cursor-pointer">
-                    <input type="checkbox" value="${j.id}" ${selectedOnSuccess.includes(j.id) ? 'checked' : ''} class="dag-succ-cb rounded bg-slate-900 text-emerald-500">
+                    <input type="checkbox" value="${intArg(j.id)}" ${selectedOnSuccess.includes(j.id) ? 'checked' : ''} class="dag-succ-cb rounded bg-slate-900 text-emerald-500">
                     <span class="font-mono text-[10px] text-cyan-400">[${escapeHtml(getJobShortCode(j))}]</span>
                     <span class="text-[11px] text-slate-200">${escapeHtml(j.name)}</span>
                 </label>
             `).join('');
             failBox.innerHTML = candidateJobs.map(j => `
                 <label class="inline-flex items-center space-x-1.5 px-2 py-0.5 rounded bg-slate-800 border border-slate-700 cursor-pointer">
-                    <input type="checkbox" value="${j.id}" ${selectedOnFailure.includes(j.id) ? 'checked' : ''} class="dag-fail-cb rounded bg-slate-900 text-rose-500">
+                    <input type="checkbox" value="${intArg(j.id)}" ${selectedOnFailure.includes(j.id) ? 'checked' : ''} class="dag-fail-cb rounded bg-slate-900 text-rose-500">
                     <span class="font-mono text-[10px] text-cyan-400">[${escapeHtml(getJobShortCode(j))}]</span>
                     <span class="text-[11px] text-slate-200">${escapeHtml(j.name)}</span>
                 </label>
@@ -2832,12 +3693,6 @@ function onJobCustomerChange() {
     }
 }
 
-// Server errors can come back as plain text (e.g. "Internal Server Error"); never let that surface as a JSON SyntaxError.
-async function readJsonOrText(res) {
-    const text = await res.text();
-    try { return JSON.parse(text); } catch (e) { return { detail: text ? text.slice(0, 300) : res.statusText }; }
-}
-
 async function testJobAlertEmail(jobId) {
     const job = allJobs.find(j => j.id === jobId);
     if (!job) return;
@@ -2846,7 +3701,7 @@ async function testJobAlertEmail(jobId) {
         const res = await apiFetch(`/api/jobs/${jobId}/test-alert-email`, { method: 'POST' });
         const data = await readJsonOrText(res);
         if (!res.ok) {
-            alert('Test email error: ' + (data.detail || res.statusText));
+            await alertError('The test e-mail was not sent', res);
             return;
         }
         alert(
@@ -2854,7 +3709,7 @@ async function testJobAlertEmail(jobId) {
             `• Resolved Recipient(s): ${(data.recipients || []).join(', ') || 'None'}\n` +
             `• Routing Source: ${data.source === 'job' ? 'Job-Level Email (Override)' : (data.source === 'client' ? 'Client-Level Fallback Email' : (data.source || 'None'))}\n` +
             `• SMTP Delivered: ${data.sent ? 'YES' : (data.reason === 'smtp_error' ? 'NO — the mail server could not be reached or refused the message' : 'Skipped (SMTP_HOST not set yet)')}\n\n` +
-            `${data.detail || ''}`
+            `${formatErrorDetail(data.detail)}`
         );
     } catch (e) {
         alert('Error testing alert email: ' + e);
@@ -2869,7 +3724,7 @@ async function testJobAlertSms(jobId) {
         const res = await apiFetch(`/api/jobs/${jobId}/test-alert-sms`, { method: 'POST' });
         const data = await readJsonOrText(res);
         if (!res.ok) {
-            alert('Test SMS error: ' + (data.detail || res.statusText));
+            await alertError('The test text message was not sent', res);
             return;
         }
         alert(
@@ -2878,7 +3733,7 @@ async function testJobAlertSms(jobId) {
             `• Routing Source: ${data.source === 'job' ? 'Job-Level SMS (Override)' : (data.source === 'client' ? 'Client-Level Fallback SMS' : (data.source || 'None'))}\n` +
             `• Provider: ${data.provider || 'Not configured'}\n` +
             `• SMS Delivered: ${data.sent ? 'YES' : 'Skipped (SMS gateway not set yet)'}\n\n` +
-            `${data.detail || ''}`
+            `${formatErrorDetail(data.detail)}`
         );
     } catch (e) {
         alert('Error testing alert SMS: ' + e);
@@ -2959,8 +3814,24 @@ function fillWinScpTemplate() {
     updateSchedulePlaceholder();
 }
 
+// The version of the job the editor was opened with. It is sent back on save, so a change someone else made
+// in the meantime is not silently overwritten.
+let editingJobVersion = null;
+
+function setJobFormReadOnly(readOnly) {
+    const save = document.getElementById('job-form-save-btn') || document.querySelector('#job-form button[type="submit"]');
+    if (save) {
+        save.disabled = readOnly;
+        save.classList.toggle('opacity-50', readOnly);
+        save.title = readOnly ? 'Your role may view jobs but not change them.' : '';
+    }
+}
+
 async function openCreateModal() {
+    if (!can('manage_jobs')) { alert('Your role may not create jobs.'); return; }
     await loadReferenceData();
+    editingJobVersion = null;
+    setJobFormReadOnly(false);
     document.getElementById('form-job-id').value = '';
     document.getElementById('modal-title').innerHTML = '<i aria-hidden="true" class="fa-solid fa-circle-plus text-indigo-400 mr-2"></i> Create New Scheduled Job';
     document.getElementById('job-form').reset();
@@ -2994,8 +3865,16 @@ async function openCreateModal() {
 
 async function editJob(jobId) {
     await loadReferenceData();
-    const job = allJobs.find(j => j.id === jobId);
-    if (!job) return;
+    // The list carries no script text; read the complete, current job for the editor.
+    const res = await apiFetch(`/api/jobs/${intArg(jobId)}`);
+    if (!res.ok) {
+        await alertError('The job could not be opened', res);
+        return;
+    }
+    const job = await readJsonOrText(res);
+    if (!job || job.id === undefined) return;
+    editingJobVersion = job.version !== undefined && job.version !== null ? Number(job.version) : null;
+    setJobFormReadOnly(!can('manage_jobs'));
 
     let attachedIds = [];
     let succIds = [];
@@ -3007,7 +3886,7 @@ async function editJob(jobId) {
     populateJobModalSelectors(attachedIds, job.id, succIds, failIds);
 
     document.getElementById('form-job-id').value = job.id;
-    document.getElementById('modal-title').innerHTML = `<i aria-hidden="true" class="fa-solid fa-pen-to-square text-indigo-400 mr-2"></i> Edit Job: ${escapeHtml(job.name)}`;
+    document.getElementById('modal-title').innerHTML = `<i aria-hidden="true" class="fa-solid fa-pen-to-square text-indigo-400 mr-2"></i> ${can('manage_jobs') ? 'Edit' : 'View'} Job: ${escapeHtml(job.name)}${editingJobVersion ? ` <span class="text-xs text-slate-400 font-normal">v${intArg(editingJobVersion)}</span>` : ''}`;
     document.getElementById('form-name').value = job.name;
     document.getElementById('form-customer-id').value = job.customer_id || '';
     document.getElementById('form-queue-id').value = job.queue_id || '';
@@ -3095,11 +3974,9 @@ async function requestSyntaxCheck() {
         })
     });
     if (!res.ok) {
-        let detail = `HTTP ${res.status}`;
-        try { const e = await res.json(); detail = typeof e.detail === 'string' ? e.detail : detail; } catch (e) {}
-        throw new Error(detail);
+        throw new Error(await errorText(res));
     }
-    return res.json();
+    return readJsonOrText(res);
 }
 
 function syntaxIssueText(issue) {
@@ -3333,20 +4210,25 @@ async function handleFormSubmit(e) {
         } catch (e) { /* check unavailable: save as before */ }
     }
 
-    const res = await apiFetch(jobId ? `/api/jobs/${jobId}` : '/api/jobs', {
+    if (jobId && editingJobVersion !== null) payload.expected_version = editingJobVersion;
+
+    const res = await apiFetch(jobId ? `/api/jobs/${intArg(jobId)}` : '/api/jobs', {
         method: jobId ? 'PUT' : 'POST',
         body: JSON.stringify(payload)
     });
 
+    if (res.status === 409 && jobId) {
+        // Someone else changed (or deleted) this job after the editor was opened.
+        const why = await errorText(res);
+        if (confirm(`This job was changed by someone else while you were editing it, so your changes were NOT saved.\n\n${why}\n\nReload the job now? Your unsaved changes in this form will be lost; press Cancel to keep the form open and copy them first.`)) {
+            closeModal();
+            await loadJobs();
+            await editJob(parseInt(jobId, 10));
+        }
+        return;
+    }
     if (!res.ok) {
-        let detail = `HTTP ${res.status}`;
-        try {
-            const err = await res.json();
-            // Validation errors arrive as a list of {msg}; show the messages, not "[object Object]".
-            detail = Array.isArray(err.detail) ? err.detail.map(d => d.msg || JSON.stringify(d)).join('; ')
-                : (typeof err.detail === 'string' ? err.detail : JSON.stringify(err));
-        } catch (e) {}
-        alert('Error saving job: ' + detail);
+        await alertError('The job was not saved', res);
         return;
     }
 
@@ -3368,7 +4250,7 @@ function serverDate(value) {
 }
 
 // A value as a JavaScript string literal that is safe inside an inline handler attribute, e.g.
-//   onclick="deleteJob(${job.id}, ${jsArg(job.name)})"
+//   onclick="deleteJob(${intArg(job.id)}, ${jsArg(job.name)})"
 // escapeHtml alone is NOT enough there: the browser turns &#039; back into ' before running the handler, so a
 // name containing a quote could break out of the string and run script. JSON.stringify makes the literal,
 // escapeHtml then protects the attribute.
@@ -4232,18 +5114,19 @@ const FAQ_ITEMS = [
         id: 'faq-create-users-roles',
         category: 'security',
         question: 'How do I create authorized users, and what can each role do?',
-        answer: `An <b>admin</b> creates users in <b>Vault &amp; Access Control</b> (Scheduler Access Control &amp; API Keys): enter a username, password (6+ characters; use a long passphrase), a role, and optionally limit the user to one <b>Client Folder</b>. Via API: <code>POST /api/auth/users</code> with <code>{"username": "jsmith", "password": "...", "role": "operator", "allowed_customer_ids": [3]}</code>.<br/>
+        answer: `An <b>admin</b> creates users in <b>Vault &amp; Access Control</b> (Scheduler Access Control &amp; API Keys): enter a username, password (at least 12 characters; use a long passphrase), a role, and optionally limit the user to one <b>Client Folder</b>. Via API: <code>POST /api/auth/users</code> with <code>{"username": "jsmith", "password": "...", "role": "operator", "allowed_customer_ids": [3]}</code>.<br/>
         &bull; <b>admin:</b> everything, including users, credentials (reveal/manage) and the audit log.<br/>
         &bull; <b>operator:</b> run, create and edit jobs, queues, customers, holidays and variables, and use credentials&mdash;but cannot reveal or manage them.<br/>
         &bull; <b>viewer:</b> read-only (also required to open the PDF manual and overview video, which need sign-in).<br/>
         &bull; <b>auditor:</b> read-only like a viewer, plus the audit log: can filter it, export it as CSV, export the run ledger and verify that no entry was edited or removed. Cannot change anything.<br/>
         &bull; <b>credential_rotator:</b> only the password-rotation API; meant for automation.<br/>
         &bull; <b>job_author:</b> creates and edits jobs, queues, customers, holidays and variables, but cannot run jobs.<br/>
-        &bull; <b>job_runner:</b> runs, pauses and stops existing jobs, but cannot change them.<br/>
-        &bull; <b>job_approver:</b> reviews and approves or rejects other people's job changes; cannot write or run jobs.<br/>
+        &bull; <b>job_runner:</b> runs, pauses and stops existing jobs, but cannot change them. Running a job through an active blackout window or a paused Client Folder is refused unless the role also has the <code>override_blackout</code> permission (admin and operator), and then a reason is asked for and recorded.<br/>
+        &bull; <b>job_approver:</b> reviews and approves or rejects other people's changes; cannot write or run jobs.<br/>
+        The console shows each person only the buttons their role can use; the server checks every request again whatever the page shows.<br/>
         The last three split what <b>operator</b> combines, so writing, approving and running a job can be given to different people (see &ldquo;How do I see who changed a job, and require a second person to approve changes?&rdquo;).<br/>
         <b>Domain users:</b> choose provider <code>active_directory</code> with no password; they sign in as <code>DOMAIN\\user</code>. You can also map AD groups to roles under SSO mappings. <b>Automation:</b> create an API key on the same screen and send it as an <code>X-API-Key</code> header. <br/><br/>
-        <b>Is sign-in on?</b> Yes by default on a production install: the Windows installer and the cloud deploy scripts set <code>AUTH_REQUIRED=true</code>, and it is also the default whenever <code>APP_ENV=production</code>. If <code>.env</code> says <code>AUTH_REQUIRED=false</code>, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.`
+        <b>Is sign-in on?</b> Yes, unless <code>.env</code> says <code>AUTH_REQUIRED=false</code> in so many words. With sign-in off anyone who can reach the server is treated as an administrator, so the server then listens on this machine only and logs a warning at startup. Admins and auditors can open the audit log.`
     },
     {
         id: 'faq-job-isolation',
@@ -4258,11 +5141,22 @@ const FAQ_ITEMS = [
         All four settings are off by default so that an upgrade changes nothing until you choose to. <b>Limits:</b> running a job as another account exists only on Windows; on Linux or in a container, local jobs share the server's account, so run them on a separate worker (remote agent, SSH or WinRM). A job can always use the credentials attached to it, so attach only what it needs.`
     },
     {
+        id: 'faq-run-refused',
+        category: 'operations',
+        question: 'Why was a run refused with "The run was not started"?',
+        answer: `The scheduler stops a run rather than quietly doing something other than what the job says. The run fails at once, the script is not started, and the reason is in the run's error message:<br/><br/>
+        <b>No target server:</b> the job runs remotely (WinRM, SSH or remote agent) but neither it nor its Client Folder names a server. It used to run on the scheduler's own host instead. Enter the server, or set the job to run locally.<br/>
+        <b>Unknown execution mode:</b> a misspelt mode. Choose local, remote_winrm, remote_ssh or remote_agent.<br/>
+        <b>Working directory not found:</b> the folder on the job or its Client Folder does not exist or cannot be reached (for example a network share that is down). The script used to run in another folder, where its relative paths pointed at the wrong files.<br/>
+        <b>Run-As account cannot be applied:</b> the job has a Run-As account but this host cannot start a program as another account (Linux, containers, Cloud Run), or the credential is a simulated test one on a production server. Run the job on a remote server, remove the Run-As account, or set <code>JOB_RUN_AS_ALLOW_FALLBACK=true</code> to let it run as the server's own account.<br/><br/>
+        <b>"Ran as" in the run record</b> is the account that really ran the job, not the one that was asked for. <b>Missed runs</b> (a schedule that passed while the server was down and was not caught up) send the same alert as a failure; turn that off with <code>ALERT_ON_MISSED_RUNS=false</code>. If a job fails or is missed and nobody is set to be told, the audit trail records <code>JOB_ERROR_ALERT_NO_RECIPIENT</code>. <code>/health</code> answers 503 when the database cannot be reached or the scheduler has stopped checking schedules.`
+    },
+    {
         id: 'faq-sign-in-rules',
         category: 'security',
         question: 'How do passwords, sign-out, sessions and API keys behave?',
         answer: `<b>Passwords (local accounts):</b> at least 12 characters (<code>PASSWORD_MIN_LENGTH</code>), the same rule when an account is created, reset or changed. When an administrator sets or resets a password, the person must choose their own at the next sign-in; until then nothing else works. Anyone signed in with a local account can change their password from the user button in the top bar (<b>Change my password</b>). Directory (AD / OIDC) accounts change theirs in the directory.<br/><br/>
-        <b>Sessions:</b> a sign-in lasts 12 hours (<code>SESSION_LIFETIME_HOURS</code>). <b>Sign Out</b> ends the session on the server, not just in the browser, and ends that account's sessions in other browsers too. Changing an account's password, role, Client Folder restriction or active status also ends its sessions at once.<br/><br/>
+        <b>Sessions:</b> a sign-in lasts 12 hours (<code>SESSION_LIFETIME_HOURS</code>). <b>Sign Out</b> ends the session on the server, not just in the browser, and ends that account's sessions in other browsers too. Changing an account's password, role, Client Folder restriction or active status also ends its sessions at once. A session that is not used is ended after the idle time the server sets (shown in the sign-in dialog); the page's own background refresh does not count as use. The page keeps the session only for the browser tab it was opened in, and when a session ends (sign-out, expiry, inactivity) everything the previous user had on screen is cleared.<br/><br/>
         <b>The last administrator:</b> the last active administrator who can see every Client Folder cannot be deleted, disabled, demoted or restricted, so the console can always be managed. The built-in <code>admin</code> account can be disabled or removed once another full administrator exists.<br/><br/>
         <b>API keys:</b> a new key expires after 90 days unless you enter another number of days (at most 365; <code>API_KEY_DEFAULT_DAYS</code>, <code>API_KEY_MAX_DAYS</code>). <b>Rotate</b> gives a key a new secret and a fresh lifetime while keeping its name, role and restriction; the old secret stops working immediately. <b>Revoke</b> stops a key for good; it stays in the list, greyed out, as a record, and its name cannot be reused. Keys cannot carry the admin role unless <code>API_KEY_ALLOW_ADMIN_ROLE=true</code>. Send a key in the <code>X-API-Key</code> header only; keys and session tokens are not accepted in a web address. Keys created before this version keep working and have no expiry until rotated.<br/><br/>
         <b>Client Folder restrictions:</b> people limited to particular Client Folders cannot manage users, API keys, directory mappings or read the audit trail, and can only reach the credentials their own folders' jobs use. With directory mappings, the folders come from the rules that grant the person's highest role; a lower role's wider reach does not widen it.`
@@ -4284,9 +5178,9 @@ const FAQ_ITEMS = [
         category: 'security',
         question: 'How do I see who changed a job, and require a second person to approve changes?',
         answer: `<b>Version history (always on).</b> Every create, edit, restore and delete of a job is kept as a numbered version with the complete definition, who made the change, when, and a SHA-256 fingerprint of the script. On the <b>Jobs</b> tab click the <b>history</b> button (clock icon) on a job to list its versions, view exactly what changed (scripts are shown line by line) and <b>Restore</b> an earlier version. A restore is itself a new version; nothing is ever removed, and the history of a deleted job is kept. Every run records the version it used. Via API: <code>GET /api/job-changes/jobs/{id}/versions</code>.<br/><br/>
-        <b>Approval by a second person (optional).</b> Set <code>JOB_CHANGE_APPROVAL_REQUIRED=true</code> in <code>.env</code> and restart. From then on creating, editing, restoring or deleting a job does <b>not</b> take effect: it is saved as a <b>change request</b>, and a banner on the Jobs tab shows how many are waiting. A <i>different</i> person with the <code>approve_jobs</code> permission (roles <b>admin</b> and <b>job_approver</b>) opens <b>Review changes</b>, sees the before and after, and clicks <b>Approve and apply</b> or <b>Reject</b>. Nobody can approve their own request, administrators included, and the attempt is audited. The person who made a request can withdraw it. If the job changes while a request is waiting, the request is set aside and must be submitted again. The version history then shows both the author and the approver.<br/><br/>
+        <b>Approval by a second person.</b> On by default when <code>APP_ENV=production</code>; set <code>JOB_CHANGE_APPROVAL_REQUIRED=true</code> or <code>false</code> in <code>.env</code> to choose, and restart. While it is on, creating, editing, restoring or deleting a job does <b>not</b> take effect: it is saved as a <b>change request</b>, and a banner on the Jobs tab shows how many are waiting. The <b>Change requests</b> button on the Jobs tab opens the list at any time, including requests already approved, rejected or withdrawn, and the history of deleted jobs. A <i>different</i> person with the <code>approve_jobs</code> permission (roles <b>admin</b> and <b>job_approver</b>) opens a request, sees the before and after (credentials, folders, queues and downstream jobs are shown by name), and clicks <b>Approve and apply</b> or <b>Reject</b>. If a script comparison is too long to show in full, the dialog says so and the approver must read the complete before and after text and tick a box before approving. The approval is tied to what was shown: if the request or the job changed since it was opened, it is refused and shown again. Nobody can approve their own request, administrators included, and the attempt is audited. The person who made a request can withdraw it. If the job changes while a request is waiting, the request is set aside and must be submitted again. The version history then shows both the author and the approver.<br/><br/>
         <b>Separating duties.</b> Give authors the <b>job_author</b> role (change, not run), operators-on-shift the <b>job_runner</b> role (run, not change) and reviewers <b>job_approver</b>. The existing <b>operator</b> role still does both writing and running; it cannot approve.<br/><br/>
-        <b>Limits to know.</b> The setting is in <code>.env</code> on purpose so it cannot be switched off from the console. Approval covers the job definition; pausing and resuming a job, and changes to Client Folders, variables, queues and script files on disk, are not held for approval (they are audited). You need at least two people who can sign in, one of them able to approve; with sign-in switched off everyone is the same user and nothing can be approved.`
+        <b>Limits to know.</b> The setting is in <code>.env</code> on purpose so it cannot be switched off from the console. Changes to Client Folders, variables, queues, blackout windows and holiday calendars can be held for approval in the same way; when one is, the console says &ldquo;sent for approval&rdquo; and the request appears in the same list. Script files on disk are not held for approval. You need at least two people who can sign in, one of them able to approve; with sign-in switched off everyone is the same user and nothing can be approved.`
     },
     {
         id: 'faq-signin-security',
@@ -4448,7 +5342,7 @@ function renderFaqList() {
     pillsEl.innerHTML = FAQ_CATEGORIES.map(cat => {
         const isActive = activeFaqCategory === cat.id;
         return `
-            <button type="button" onclick="setFaqCategory('${cat.id}')" class="px-3 py-1 rounded-lg font-medium transition flex items-center space-x-1.5 ${
+            <button type="button" onclick="setFaqCategory(${jsArg(cat.id)})" class="px-3 py-1 rounded-lg font-medium transition flex items-center space-x-1.5 ${
                 isActive ? 'bg-cyan-700 text-white border border-cyan-400 shadow-sm' : 'bg-slate-900 text-slate-300 hover:bg-slate-700 border border-slate-700/70'
             }">
                 <i aria-hidden="true" class="fa-solid ${cat.icon} text-[11px]"></i>
@@ -4473,14 +5367,14 @@ function renderFaqList() {
         const isOpen = openFaqIds.has(item.id) || !!query;
         return `
             <div class="border ${isOpen ? 'border-cyan-700/60 bg-slate-900/80' : 'border-slate-700/80 bg-slate-900/40'} rounded-xl overflow-hidden transition">
-                <button type="button" onclick="toggleFaqItem('${item.id}')" aria-expanded="${isOpen}" aria-controls="faq-answer-${item.id}" class="w-full px-4 py-3 text-left flex items-center justify-between gap-3 hover:bg-slate-800/60 transition">
+                <button type="button" onclick="toggleFaqItem(${jsArg(item.id)})" aria-expanded="${isOpen}" aria-controls="faq-answer-${escapeHtml(item.id)}" class="w-full px-4 py-3 text-left flex items-center justify-between gap-3 hover:bg-slate-800/60 transition">
                     <div class="flex items-center gap-2.5 min-w-0">
                         <span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-semibold text-cyan-300 shrink-0">${escapeHtml(catLabelMap[item.category] || 'FAQ')}</span>
                         <span class="font-semibold text-slate-100 text-xs sm:text-sm">${escapeHtml(item.question)}</span>
                     </div>
                     <i aria-hidden="true" class="fa-solid fa-chevron-${isOpen ? 'up text-cyan-400' : 'down text-slate-400'} text-xs shrink-0"></i>
                 </button>
-                <div id="faq-answer-${item.id}" class="faq-answer ${isOpen ? '' : 'hidden'} px-4 pb-3.5 pt-1 text-xs text-slate-300 leading-relaxed border-t border-slate-800/80">
+                <div id="faq-answer-${escapeHtml(item.id)}" class="faq-answer ${isOpen ? '' : 'hidden'} px-4 pb-3.5 pt-1 text-xs text-slate-300 leading-relaxed border-t border-slate-800/80">
                     ${item.answer}
                 </div>
             </div>
@@ -4552,7 +5446,7 @@ const FALLBACK_VERSION_HISTORY = [
 ];
 
 function syncVersionBadges(statusData) {
-    const ver = (statusData && statusData.app_version) || '2.4.0';
+    const ver = (statusData && statusData.app_version) || '';
     const relDate = (statusData && statusData.release_date) || '2026-12-04';
     ['nav-version-badge', 'help-manual-version', 'help-about-version-pill', 'about-modal-version-pill'].forEach(id => {
         const el = document.getElementById(id);
@@ -4567,7 +5461,7 @@ function syncVersionBadges(statusData) {
 
 function buildAboutHtml() {
     const s = latestSystemStatus || {};
-    const ver = s.app_version || '2.4.0';
+    const ver = s.app_version || '';
     const relDate = s.release_date || '2026-12-04';
     const history = (Array.isArray(s.version_history) && s.version_history.length) ? s.version_history : FALLBACK_VERSION_HISTORY;
 
@@ -4737,6 +5631,9 @@ function onDialogToggle(modal) {
         // Everything behind the dialog is inert for keyboard and screen-reader users
         document.querySelectorAll('body > header, body > main').forEach(el => el.setAttribute('inert', ''));
         setTimeout(() => {
+            // Something in the dialog already took the focus on purpose (a heading after its content loaded,
+            // a field the opener chose): leave it there.
+            if (modal.contains(document.activeElement) && document.activeElement !== modal) return;
             const visible = el => el.offsetParent !== null;
             const first = [...modal.querySelectorAll('input:not([type=hidden]), select, textarea')].find(visible)
                 || [...modal.querySelectorAll(FOCUSABLE)].find(visible);
@@ -4754,7 +5651,8 @@ document.addEventListener('keydown', (e) => {
     const modal = [...document.querySelectorAll('[id$="-modal"]')].reverse().find(m => !m.classList.contains('hidden'));
     if (!modal) return;
     if (e.key === 'Escape') {
-        const closer = modal.querySelector('[onclick*="lose"]');
+        // Every dialog marks its close control with data-close; Escape presses it.
+        const closer = modal.querySelector('[data-close]');
         if (closer) { e.preventDefault(); closer.click(); }
     } else if (e.key === 'Tab') {
         const items = [...modal.querySelectorAll(FOCUSABLE)].filter(el => el.offsetParent !== null);
@@ -4778,9 +5676,9 @@ let assistantRunLogsEnabled = false;
 
 async function initAssistant() {
     try {
-        const res = await apiFetch('/api/assistant/status');
+        const res = await apiFetch('/api/assistant/status', { background: true });
         if (!res.ok) return;
-        const data = await res.json();
+        const data = await readJsonOrText(res);
         assistantRunLogsEnabled = !!data.run_logs_enabled;
         if (data.enabled) document.getElementById('assistant-launcher')?.classList.remove('hidden');
     } catch (e) { /* assistant simply stays hidden */ }
@@ -4876,8 +5774,7 @@ async function assistantRequest(url, payload, userText) {
     const pending = appendAssistantMessage('assistant', 'Thinking…');
     try {
         const res = await apiFetch(url, { method: 'POST', body: payload ? JSON.stringify(payload) : undefined });
-        let data = {};
-        try { data = await res.json(); } catch (e) { /* non-JSON error body */ }
+        const data = await readJsonOrText(res);
         pending.remove();
         if (res.ok) {
             assistantConversationId = data.conversation_id;
@@ -4885,7 +5782,7 @@ async function assistantRequest(url, payload, userText) {
         } else if (res.status === 401) {
             appendAssistantMessage('assistant', 'Please sign in to use the help assistant.');
         } else {
-            appendAssistantMessage('assistant', typeof data.detail === 'string' ? data.detail : 'Sorry, something went wrong. Please try again.');
+            appendAssistantMessage('assistant', res.networkError ? 'Could not reach the server. Please try again.' : (formatErrorDetail(data.detail) || 'Sorry, something went wrong. Please try again.'));
         }
     } catch (e) {
         pending.remove();
@@ -4941,11 +5838,11 @@ const LICENSE_PILLS = {
     none: ['No license', 'bg-slate-900 text-slate-300 border-slate-600'],
 };
 
-async function loadLicense() {
+async function loadLicense(background = false) {
     try {
-        const res = await apiFetch('/api/license');
+        const res = await apiFetch('/api/license', { background: background === true });
         if (!res.ok) return;
-        renderLicense(await res.json());
+        renderLicense(await readJsonOrText(res));
     } catch (e) { /* status stays as is */ }
 }
 
@@ -4964,7 +5861,7 @@ function renderLicense(lic) {
             document.getElementById('license-expires').textContent = lic.perpetual ? 'Never expires' : (lic.expires_on || '-');
             document.getElementById('license-days').textContent = lic.perpetual ? '-' : lic.days_left >= 0 ? lic.days_left + ' day(s)' : 'Expired ' + Math.abs(lic.days_left) + ' day(s) ago';
         }
-        const canApply = (currentUser.permissions || []).includes('manage_credentials');
+        const canApply = can('manage_credentials');
         const btn = document.getElementById('btn-license-apply');
         btn.classList.toggle('hidden', !canApply);
         btn.classList.toggle('inline-flex', canApply);
@@ -4999,7 +5896,7 @@ async function handleApplyLicense(e) {
         const res = await apiFetch('/api/license', { method: 'PUT', body: JSON.stringify({ key: document.getElementById('license-key-input').value }) });
         const data = await readJsonOrText(res);
         if (!res.ok) {
-            err.textContent = typeof data.detail === 'string' ? data.detail : 'The key was not accepted.';
+            err.textContent = formatErrorDetail(data.detail) || 'The key was not accepted.';
             err.classList.remove('hidden');
             return;
         }
@@ -5018,11 +5915,11 @@ function renderScopePicker(containerId, selectedIds) {
     const sel = new Set(selectedIds || []);
     const boxes = allCustomers.map(c => `
         <label class="flex items-center gap-2 px-2 py-1 hover:bg-slate-800 rounded cursor-pointer">
-            <input type="checkbox" value="${c.id}" ${sel.has(c.id) ? 'checked' : ''} onchange="updateScopeSummary('${containerId}')">
+            <input type="checkbox" value="${intArg(c.id)}" ${sel.has(c.id) ? 'checked' : ''} onchange="updateScopeSummary(${jsArg(containerId)})">
             <span class="font-mono text-cyan-300">${escapeHtml(c.code)}</span> <span class="text-slate-400 truncate">${escapeHtml(c.name)}</span>
         </label>`).join('');
     el.innerHTML = `<details class="bg-slate-900 border border-slate-700 rounded-lg text-slate-200">
-        <summary class="px-2.5 py-1.5 cursor-pointer select-none" id="${containerId}-summary"></summary>
+        <summary class="px-2.5 py-1.5 cursor-pointer select-none" id="${escapeHtml(containerId)}-summary"></summary>
         <div class="max-h-40 overflow-y-auto p-1 border-t border-slate-700 text-xs">${boxes || '<div class="p-2 text-slate-400">No client folders yet.</div>'}</div>
     </details>`;
     updateScopeSummary(containerId);
@@ -5045,8 +5942,9 @@ function updateScopeSummary(containerId) {
 let _userEditCache = [];
 async function openUserEditModal(id) {
     const res = await apiFetch('/api/auth/users');
-    if (!res.ok) return;
-    _userEditCache = await res.json();
+    if (!res.ok) { await alertError('The user could not be opened', res); return; }
+    const body = await readJsonOrText(res);
+    _userEditCache = Array.isArray(body) ? body : [];
     const u = _userEditCache.find(x => x.id === id);
     if (!u) return;
     let ids = null;
@@ -5072,10 +5970,20 @@ async function saveUserEdit() {
         is_active: document.getElementById('user-edit-active').checked,
         allowed_customer_ids: getScopeIds('user-edit-scope') || [],
     };
-    const res = await apiFetch(`/api/auth/users/${id}`, { method: 'PUT', body: JSON.stringify(body) });
+    // Raising someone to administrator, or widening which Client Folders they reach, is asked about first.
+    const before = _userEditCache.find(x => String(x.id) === String(id)) || {};
+    let beforeScope = [];
+    try { beforeScope = before.allowed_customer_ids ? (typeof before.allowed_customer_ids === 'string' ? JSON.parse(before.allowed_customer_ids) : before.allowed_customer_ids) : []; } catch (e) { beforeScope = []; }
+    const afterScope = body.allowed_customer_ids;
+    const widened = (beforeScope || []).length > 0 && (afterScope.length === 0 || afterScope.some(x => !beforeScope.includes(x)));
+    if (body.role === 'admin' && before.role !== 'admin'
+        && !confirm(`Make "${before.username || 'this user'}" an ADMINISTRATOR?\n\nAdministrators can manage users, reveal vault secrets and change every setting.`)) return;
+    if (widened && !confirm(`Give "${before.username || 'this user'}" access to ${afterScope.length === 0 ? 'ALL Client Folders' : 'more Client Folders'}?`)) return;
+    if (before.is_active !== false && body.is_active === false
+        && !confirm(`Disable "${before.username || 'this user'}"? They are signed out and cannot sign in until re-enabled.`)) return;
+    const res = await apiFetch(`/api/auth/users/${intArg(id)}`, { method: 'PUT', body: JSON.stringify(body) });
     if (!res.ok) {
-        const err = await readJsonOrText(res);
-        document.getElementById('user-edit-error').textContent = 'Could not save: ' + (err.detail || err.text || res.statusText);
+        document.getElementById('user-edit-error').textContent = 'Could not save: ' + await errorText(res);
         return;
     }
     closeUserEditModal();

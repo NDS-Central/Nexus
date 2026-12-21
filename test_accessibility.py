@@ -38,27 +38,35 @@ VERBOSE = "--verbose" in sys.argv
 REQUIRE = "--require" in sys.argv
 
 TABS = ["jobs", "runs", "customers", "orchestration", "security", "help"]
-# dialog id -> JS that opens it
-DIALOGS = {
-    "job-modal": "openCreateModal()",
-    "customer-modal": "openCustomerModal()",
-    "credential-modal": "openCredentialModal()",
-    "auth-modal": "openAuthModal()",
-    "about-modal": "openAboutModal()",
-    "assistant-modal": "openAssistant()",
-    "license-modal": "openLicenseModal()",
-    "user-edit-modal": "openUserEditModal(1)",
-    "run-prompt-modal": "openRunPromptModal({id:1,name:'x'},[{key:'a',label:'A question'}])",
-    "log-modal": "document.getElementById('btn-log-ask-assistant').classList.remove('hidden');document.getElementById('log-modal').classList.remove('hidden')",
-}
+# Every dialog in index.html: (dialog id, JS that opens it, label for the report). A dialog can appear more than
+# once when it has more than one kind of content (the change dialog shows requests, a job's versions and the
+# deleted-job list). test_frontend_static.py fails when index.html has a dialog that is missing from this list.
+_DEMO_CRED = "allCredentials=[{id:1,name:'a11y-demo',credential_type:'generic_secret'}];"
+DIALOGS = [
+    ("job-modal", "openCreateModal()", "new job"),
+    ("customer-modal", "openCustomerModal()", "client folder"),
+    ("credential-modal", "openCredentialModal()", "credential"),
+    ("auth-modal", "openAuthModal()", "sign in"),
+    ("about-modal", "openAboutModal()", "about"),
+    ("assistant-modal", "openAssistant()", "help assistant"),
+    ("license-modal", "openLicenseModal()", "license"),
+    ("user-edit-modal", "openUserEditModal(1)", "edit user"),
+    ("run-prompt-modal", "openRunPromptModal({id:1,name:'x'},[{name:'a',label:'A question'}])", "run parameters"),
+    ("log-modal", "document.getElementById('btn-log-ask-assistant').classList.remove('hidden');document.getElementById('log-modal').classList.remove('hidden')", "run log"),
+    ("job-changes-modal", "openChangeRequests()", "change requests"),
+    ("job-changes-modal", "openJobHistory(allJobs[0].id)", "version history"),
+    ("job-changes-modal", "openDeletedJobs()", "deleted jobs"),
+    ("secret-reveal-modal", _DEMO_CRED + "openRevealSecretModal(1)", "show secret"),
+    ("secret-rotate-modal", _DEMO_CRED + "openRotateSecretModal(1)", "rotate secret"),
+]
 AXE_TAGS = "['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa','best-practice']"
 AXE_JS = (
     "axe.run(document,{runOnly:{type:'tag',values:" + AXE_TAGS + "}}).then(r=>JSON.stringify("
     "r.violations.flatMap(v=>v.nodes.map(n=>({id:v.id,impact:v.impact,target:n.target.join(' ').slice(0,110),"
     "msg:(n.any[0]&&n.any[0].message||n.failureSummary||'').slice(0,140)})))))"
 )
-# clickable elements that cannot be focused (a mouse-only shortcut that duplicates a real control is allowed)
-ALLOWED_MOUSE_ONLY = ["switchTab('jobs')"]
+# clickable elements that cannot be focused. None is allowed any more: the header logo is a keyboard control too.
+ALLOWED_MOUSE_ONLY = []
 CLICKABLE_JS = """
 (() => {
   const bad = [];
@@ -79,7 +87,8 @@ FOCUS_INFO_JS = """
   const r = e.getBoundingClientRect(), cs = getComputedStyle(e);
   const hdr = document.querySelector('body > header');
   const hb = hdr ? hdr.getBoundingClientRect().bottom : 0;
-  const name = (e.getAttribute('aria-label') || e.textContent || e.value || e.title || e.placeholder || '').trim().slice(0,40);
+  const lab = e.labels && e.labels.length ? e.labels[0].textContent : '';
+  const name = (e.getAttribute('aria-label') || lab || e.textContent || e.value || e.title || e.placeholder || '').trim().slice(0,40);
   return {tag: e.tagName.toLowerCase(), id: e.id, name: name, visible: r.width > 0 && r.height > 0 && cs.visibility !== 'hidden',
           outline: cs.outlineStyle, hidden: r.top < hb - 1 && r.bottom > 0 && !hdr.contains(e)};
 })()
@@ -253,28 +262,50 @@ async def run_browser_checks(debug_port, base_url, res):
         res.check(await ev("document.activeElement.hasAttribute('aria-controls')") is True,
                   "FAQ keeps keyboard focus after toggling")
 
+        # ---- 2b. a table that redraws itself must not take the keyboard position away ----
+        await ev("switchTab('jobs'); 1")
+        await asyncio.sleep(1.5)
+        await ev("(()=>{const b=document.querySelector('#jobs-table-body tr[data-row-key] button[onclick^=\"openJobHistory\"]'); if(b) b.focus(); return 1})()")
+        before_key = await ev("(()=>{const r=document.activeElement&&document.activeElement.closest('[data-row-key]');return r?r.getAttribute('data-row-key'):null})()")
+        await ev("lastJobsPayloadText=''; filterJobs(); 1")
+        after = await ev("(()=>{const e=document.activeElement,r=e&&e.closest('[data-row-key]');return r?[r.getAttribute('data-row-key'),e.getAttribute('onclick')||'']:null})()")
+        res.check(bool(before_key) and bool(after) and after[0] == before_key and "openJobHistory" in after[1],
+                  "keyboard focus stays on the same row control when the jobs table is redrawn", f"before={before_key} after={after}")
+        await ev("loadJobs(false, true).then(()=>1)")
+        still = await ev("(()=>{const r=document.activeElement&&document.activeElement.closest('[data-row-key]');return r?r.getAttribute('data-row-key'):null})()")
+        res.check(still == before_key, "keyboard focus survives the background refresh", f"before={before_key} after={still}")
+        res.check(await ev("(()=>{const l=document.getElementById('log-stdout');return l.getAttribute('role')==='log'})()") is True,
+                  "live output is exposed as a log region")
+        res.check(await ev("(()=>{const l=document.getElementById('nav-logo-home');return !!l&&l.tagName==='BUTTON'&&!!l.getAttribute('aria-label')})()") is True,
+                  "header logo is a named keyboard control")
+
         # ---- 3. dialogs ----
         print("Scanning dialogs...")
         await ev("switchTab('jobs'); 1")
         await asyncio.sleep(1)
-        for dlg, opener in DIALOGS.items():
+        for dlg_id, opener, what in DIALOGS:
+            dlg = dlg_id
+            label = f"{dlg_id}: {what}"
             await ev(f"try{{ {opener} }}catch(e){{}} 1")
             await asyncio.sleep(1.3)
             state = await ev(
                 "(()=>{const m=document.getElementById('" + dlg + "');return {open:!m.classList.contains('hidden'),"
                 "role:m.getAttribute('role'),modal:m.getAttribute('aria-modal'),label:m.getAttribute('aria-labelledby'),"
                 "focusIn:m.contains(document.activeElement),inert:document.querySelector('main').hasAttribute('inert')}})()") or {}
-            res.check(state.get("open"), f"dialog opens [{dlg}]")
-            res.check(state.get("role") == "dialog" and state.get("modal") == "true", f"dialog role [{dlg}]")
+            res.check(state.get("open"), f"dialog opens [{label}]")
+            res.check(state.get("role") == "dialog" and state.get("modal") == "true", f"dialog role [{label}]")
             res.check(bool(state.get("label")) and await ev(f"!!document.getElementById('{state.get('label')}')"),
-                      f"dialog has accessible title [{dlg}]")
-            res.check(state.get("focusIn"), f"focus moves into dialog [{dlg}]")
-            res.check(state.get("inert"), f"page behind dialog disabled [{dlg}]")
-            await axe_scan("dialog " + dlg)
+                      f"dialog has accessible title [{label}]")
+            res.check(state.get("focusIn"), f"focus moves into dialog [{label}]")
+            res.check(state.get("inert"), f"page behind dialog disabled [{label}]")
+            closer = await ev("(()=>{const c=document.getElementById('" + dlg + "').querySelector('[data-close]');"
+                              "return c?(c.getAttribute('aria-label')||c.textContent||'').trim():null})()")
+            res.check(bool(closer), f"dialog has a named close control [{label}]", f"found: {closer!r}")
+            await axe_scan("dialog " + label)
             await press("Escape", "Escape", 27)
             await asyncio.sleep(0.6)
-            res.check(await ev(f"document.getElementById('{dlg}').classList.contains('hidden')"), f"Escape closes dialog [{dlg}]")
-            res.check(not await ev("document.querySelector('main').hasAttribute('inert')"), f"page re-enabled after [{dlg}]")
+            res.check(await ev(f"document.getElementById('{dlg}').classList.contains('hidden')"), f"Escape closes dialog [{label}]")
+            res.check(not await ev("document.querySelector('main').hasAttribute('inert')"), f"page re-enabled after [{label}]")
             await ev(f"document.getElementById('{dlg}').classList.add('hidden'); 1")
 
 

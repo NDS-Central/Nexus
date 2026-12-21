@@ -4,7 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>NexusOrchestrator — Enterprise Automation &amp; Batch Scheduling</title>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw==" crossorigin="anonymous" referrerpolicy="no-referrer">
+    <!-- Font Awesome Free 6.4.0, served from this server (app/static/vendor/fontawesome). The integrity value is
+         the published hash of that release's all.min.css, so a changed copy of the file is not applied. -->
+    <link rel="stylesheet" href="/static/vendor/fontawesome/css/all.min.css" integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw==">
     <link rel="stylesheet" href="/static/style.css?v=2.4.0">
     <!-- Tailwind 3.4.17, compiled ahead of time (npm run build:css). Must stay after style.css,
          where the old CDN script used to inject its styles. -->
@@ -16,10 +18,10 @@
     <!-- Navbar -->
     <header class="bg-slate-800 border-b border-slate-700 sticky top-0 z-30 shadow-md">
         <div class="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2">
-            <div class="flex items-center space-x-3 cursor-pointer" onclick="switchTab('jobs')">
-                <div class="bg-indigo-600 text-white p-2.5 rounded-lg shadow-md flex items-center justify-center">
+            <div class="flex items-center space-x-3">
+                <button type="button" id="nav-logo-home" onclick="switchTab('jobs')" aria-label="NexusOrchestrator: go to Jobs" class="bg-indigo-600 hover:bg-indigo-500 text-white p-2.5 rounded-lg shadow-md flex items-center justify-center">
                     <i aria-hidden="true" class="fa-solid fa-network-wired text-xl"></i>
-                </div>
+                </button>
                 <div>
                     <div class="flex items-center space-x-2">
                         <h1 class="font-bold text-lg text-white tracking-wide">NexusOrchestrator</h1>
@@ -37,9 +39,9 @@
                 <span id="db-type-badge" class="px-2.5 py-1 rounded-full bg-blue-900/60 text-blue-300 border border-blue-700 font-medium hidden lg:inline-flex">
                     <i aria-hidden="true" class="fa-solid fa-database mr-1.5 mt-0.5"></i> <span id="db-name">DB</span>
                 </span>
-                <button onclick="openAuthModal()" id="rbac-user-btn" class="px-2.5 py-1.5 rounded-lg bg-slate-700/90 hover:bg-slate-600 border border-slate-600 text-slate-200 transition font-medium flex items-center" title="RBAC Sign In / Switch Role">
+                <button onclick="openAuthModal()" id="rbac-user-btn" class="px-2.5 py-1.5 rounded-lg bg-slate-700/90 hover:bg-slate-600 border border-slate-600 text-slate-200 transition font-medium flex items-center" title="Sign in, sign out or change your password">
                     <i aria-hidden="true" class="fa-solid fa-user-shield mr-1.5 text-emerald-400"></i>
-                    <span id="current-user-label">admin</span>
+                    <span id="current-user-label">Sign in</span>
                 </button>
                 <button onclick="switchTab('help')" class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 transition font-medium hidden sm:flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-circle-question mr-1.5 text-indigo-400"></i> Help &amp; Videos
@@ -50,7 +52,7 @@
                 <a href="#" onclick="return downloadDoc(event, '/api/docs/pdf', 'NexusOrchestrator_User_Guide.pdf')" class="px-2.5 py-1.5 rounded-lg bg-emerald-700/80 hover:bg-emerald-600 text-emerald-100 transition font-medium hidden xl:flex items-center" title="Download User Manual PDF">
                     <i aria-hidden="true" class="fa-solid fa-file-pdf mr-1.5"></i> PDF Manual
                 </a>
-                <button id="btn-new-job-header" onclick="openCreateModal()" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow-md transition flex items-center">
+                <button id="btn-new-job-header" data-requires="manage_jobs" onclick="openCreateModal()" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow-md transition flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-plus mr-1.5"></i> New Job
                 </button>
             </div>
@@ -64,6 +66,16 @@
         <!-- Shown when the server started without HTTPS to the network (app/transport.py) -->
         <div id="transport-notice" role="alert" class="hidden mb-4 bg-rose-950/70 border border-rose-600/70 rounded-xl p-3 text-xs text-rose-100">
             <i aria-hidden="true" class="fa-solid fa-lock-open mr-1.5 text-rose-300"></i><b>Connection security:</b> <span id="transport-notice-text"></span>
+        </div>
+        <!-- Shown when /api/auth/me could not be read for a reason other than "sign in" -->
+        <div id="session-problem-notice" role="alert" class="hidden mb-4 bg-rose-950/70 border border-rose-600/70 rounded-xl p-3 text-xs text-rose-100"></div>
+        <!-- Shown a minute before the inactivity sign-out; any key press or click dismisses it and keeps the session -->
+        <div id="idle-warning-notice" role="alert" class="hidden mb-4 bg-amber-950/80 border border-amber-500/70 rounded-xl p-3 text-xs text-amber-100">
+            <i aria-hidden="true" class="fa-solid fa-hourglass-half mr-1.5 text-amber-300"></i>You will be signed out in under a minute because nothing has been done for a while. Press a key or click anywhere to stay signed in.
+        </div>
+        <!-- Shown while the background refresh cannot reach the server: what is on screen may be out of date -->
+        <div id="stale-data-notice" role="status" class="hidden mb-4 bg-amber-950/70 border border-amber-600/70 rounded-xl p-3 text-xs text-amber-100">
+            <i aria-hidden="true" class="fa-solid fa-triangle-exclamation mr-1.5 text-amber-300"></i>The server is not answering. The lists below may be out of date; they refresh by themselves when it answers again.
         </div>
         <!-- Active Maintenance / Blackout Window Banner -->
         <div id="active-maintenance-banner" class="hidden bg-amber-950/80 border border-amber-500/70 rounded-xl px-4 py-2.5 text-xs text-amber-200 flex items-center justify-between flex-wrap gap-2 shadow">
@@ -174,7 +186,7 @@
                     <span class="text-[11px] text-slate-400 hidden sm:inline" title="Click one or multiple client folders to combine filters">
                         <i aria-hidden="true" class="fa-solid fa-hand-pointer mr-1 text-slate-400"></i>Click 1 or multiple clients to filter
                     </span>
-                    <button onclick="openCustomerModal()" class="text-xs text-cyan-400 hover:text-cyan-300 font-medium flex items-center">
+                    <button data-requires="manage_customers" onclick="openCustomerModal()" class="text-xs text-cyan-400 hover:text-cyan-300 font-medium flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-folder-plus mr-1"></i> + Customer Folder
                     </button>
                 </div>
@@ -220,7 +232,11 @@
                     </select>
                 </div>
                 <div class="flex items-center space-x-3">
-                    <button onclick="scanMissedJobs()" title="Scan for jobs missed during server downtime" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-amber-500/60 text-xs text-amber-300 flex items-center">
+                    <button type="button" id="btn-change-requests" onclick="openChangeRequests()" title="Change requests: waiting, approved, rejected and withdrawn; history of deleted jobs" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-amber-500/60 text-xs text-amber-200 flex items-center">
+                        <i aria-hidden="true" class="fa-solid fa-user-check mr-1.5"></i> Change requests
+                        <span id="change-requests-count" class="hidden ml-1.5 px-1.5 rounded-full bg-amber-600 text-white text-[10px] font-bold" aria-label="waiting for approval"></span>
+                    </button>
+                    <button data-requires="operate" onclick="scanMissedJobs()" title="Scan for jobs missed during server downtime" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-amber-500/60 text-xs text-amber-300 flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-clock-rotate-left mr-1.5"></i> Check Missed Runs
                     </button>
                     <button onclick="loadJobs()" class="text-xs text-slate-400 hover:text-white flex items-center">
@@ -317,10 +333,10 @@
                     <span id="runs-retention-summary" class="text-[11px] text-slate-400 hidden lg:inline">
                         <i aria-hidden="true" class="fa-solid fa-recycle mr-1 text-cyan-400"></i>Retention: 30d / 200 runs per job
                     </span>
-                    <button onclick="pruneRunsNow()" title="Immediately prune finished logs older than retention days or beyond max run iterations" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-cyan-500/70 text-xs text-cyan-300 flex items-center">
+                    <button data-requires="operate purge_run_history" onclick="pruneRunsNow()" title="Immediately prune finished logs older than retention days or beyond max run iterations" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-cyan-500/70 text-xs text-cyan-300 flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-recycle mr-1.5"></i> Enforce Retention
                     </button>
-                    <button onclick="clearHistory()" class="text-xs text-rose-400 hover:text-rose-300 flex items-center">
+                    <button data-requires="purge_run_history" onclick="clearHistory()" class="text-xs text-rose-400 hover:text-rose-300 flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-broom mr-1.5"></i> Clear Finished Logs
                     </button>
                     <button onclick="loadRuns()" class="text-xs text-slate-400 hover:text-white flex items-center">
@@ -385,7 +401,7 @@
                         Organize jobs per customer (plus the built-in <b>Generic / Internal Support</b> folder). Define default paths, default domain permissions, default server names,queues, and variables once at the customer level.
                     </p>
                 </div>
-                <button onclick="openCustomerModal()" class="px-3.5 py-2 rounded-xl bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-semibold shadow flex items-center">
+                <button data-requires="manage_customers" onclick="openCustomerModal()" class="px-3.5 py-2 rounded-xl bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-semibold shadow flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-plus mr-1.5"></i> New Customer Folder
                 </button>
             </div>
@@ -410,7 +426,7 @@
                         </div>
                     </div>
 
-                    <form onsubmit="handleCreateQueue(event)" class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
+                    <form data-requires="manage_queues" onsubmit="handleCreateQueue(event)" class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
                         <input type="text" id="q-form-name" required placeholder="Queue Name (e.g. ETL-Serial)" class="sm:col-span-2 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                         <input type="number" id="q-form-conc" aria-label="Max concurrency" required min="1" max="100" value="1" title="Max Concurrency (1 = Single-Thread Serial)" placeholder="Threads (1=Serial)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                         <button type="submit" class="bg-purple-600 hover:bg-purple-500 text-white rounded-lg px-3 py-1.5 font-semibold">+ Add Queue</button>
@@ -432,10 +448,10 @@
 
                     <div class="flex items-center gap-2 text-xs">
                         <select id="holiday-cal-select" aria-label="Holiday calendar" onchange="renderSelectedHolidayCalendar()" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-slate-200"></select>
-                        <button onclick="promptNewHolidayCalendar()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium">+ Calendar</button>
+                        <button data-requires="manage_holidays" onclick="promptNewHolidayCalendar()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium">+ Calendar</button>
                     </div>
 
-                    <form onsubmit="handleAddHolidayDate(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
+                    <form data-requires="manage_holidays" onsubmit="handleAddHolidayDate(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
                         <input type="text" id="hol-date-str" required placeholder="YYYY-MM-DD or *-12-25" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
                         <input type="text" id="hol-date-name" required placeholder="Holiday Name" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                         <button type="submit" class="bg-rose-600 hover:bg-rose-500 text-white rounded-lg px-3 py-1.5 font-semibold">+ Add Holiday</button>
@@ -456,7 +472,7 @@
                     </div>
                 </div>
 
-                <form onsubmit="handleCreateMaintenanceWindow(event)" class="space-y-2.5 text-xs bg-slate-900/60 p-3.5 rounded-xl border border-slate-700/70">
+                <form data-requires="manage_holidays" onsubmit="handleCreateMaintenanceWindow(event)" class="space-y-2.5 text-xs bg-slate-900/60 p-3.5 rounded-xl border border-slate-700/70">
                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
                         <input type="text" id="mw-form-name" required placeholder="Window Name (e.g. Sun Patching)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                         <select id="mw-form-type" aria-label="Maintenance window type" onchange="toggleMaintenanceWindowFields()" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
@@ -499,7 +515,7 @@
                     </div>
                 </div>
 
-                <form onsubmit="handleSaveVariable(event)" class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
+                <form data-requires="manage_variables" onsubmit="handleSaveVariable(event)" class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
                     <input type="text" id="var-form-key" required placeholder="KEY (e.g. SQL_PROD_SERVER)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
                     <input type="text" id="var-form-val" required placeholder="Value (e.g. sql01.corp.local)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
                     <input type="text" id="var-form-desc" placeholder="Optional description" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
@@ -564,7 +580,7 @@
                         <button id="btn-dpapi-wrap-env" onclick="wrapEnvKeyWithDpapi()" class="hidden px-3 py-2 rounded-xl bg-cyan-900/70 hover:bg-cyan-800 border border-cyan-600/70 text-cyan-200 text-xs font-semibold flex items-center" title="Bind ENCRYPTION_MASTER_KEY in .env to this Windows Server via Crypt32 DPAPI">
                             <i aria-hidden="true" class="fa-solid fa-shield-halved mr-1.5"></i> Bind .env Key with DPAPI
                         </button>
-                        <button onclick="openCredentialModal()" class="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold shadow flex items-center">
+                        <button data-requires="manage_credentials" onclick="openCredentialModal()" class="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold shadow flex items-center">
                             <i aria-hidden="true" class="fa-solid fa-key mr-1.5"></i> + Store New Credential
                         </button>
                     </div>
@@ -593,14 +609,14 @@
                             <h3 class="text-sm font-bold text-white flex items-center">
                                 <i aria-hidden="true" class="fa-solid fa-users-gear text-indigo-400 mr-2"></i> Scheduler Access Control (RBAC) &amp; API Keys
                             </h3>
-                            <p class="text-[11px] text-slate-400">Roles: <b>admin</b> (full + secret reveal), <b>operator</b> (jobs/runs), <b>credential_rotator</b> (password rotation), <b>viewer</b> (read-only).</p>
+                            <p class="text-[11px] text-slate-400">Roles: <b>admin</b> (everything, including users and secret reveal), <b>operator</b> (write and run jobs), <b>job_author</b> (write, not run), <b>job_runner</b> (run, not write), <b>job_approver</b> (approve other people's changes), <b>auditor</b> (read-only plus the audit log), <b>credential_rotator</b> (password rotation only), <b>viewer</b> (read-only).</p>
                         </div>
-                        <button onclick="toggleStrictAuthMode()" id="strict-auth-btn" class="px-2.5 py-1 rounded-lg bg-slate-700 text-slate-300 text-[11px] font-semibold">
+                        <button type="button" data-requires="manage_users" onclick="toggleStrictAuthMode()" id="strict-auth-btn" class="px-2.5 py-1 rounded-lg bg-slate-700 text-slate-300 text-[11px] font-semibold">
                             Auth Mode: Optional
                         </button>
                     </div>
 
-                    <form onsubmit="handleCreateUser(event)" class="space-y-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
+                    <form data-requires="manage_users" onsubmit="handleCreateUser(event)" class="space-y-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
                         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
                             <input type="text" id="u-form-username" required placeholder="Username or DOMAIN\user" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                             <select id="u-form-provider" aria-label="User sign-in provider" onchange="onUserProviderChange()" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
@@ -631,7 +647,7 @@
                             <div class="text-xs font-semibold text-cyan-300"><i aria-hidden="true" class="fa-solid fa-building-shield mr-1"></i> Active Directory &amp; OIDC Group / User Role Mappings</div>
                             <span id="sso-status-pill" class="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800 text-[10px]">AD Enabled</span>
                         </div>
-                        <form onsubmit="handleCreateSsoMapping(event)" class="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs bg-slate-900/60 p-2.5 rounded-xl border border-slate-700/70">
+                        <form data-requires="manage_users" onsubmit="handleCreateSsoMapping(event)" class="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs bg-slate-900/60 p-2.5 rounded-xl border border-slate-700/70">
                             <select id="sso-map-type" aria-label="Mapping type" class="sm:col-span-3 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="group">AD / OIDC Group</option>
                                 <option value="user">AD / OIDC User</option>
@@ -651,7 +667,7 @@
 
                     <div class="border-t border-slate-700 pt-3 space-y-2">
                         <div class="text-xs font-semibold text-slate-300">Service API Keys (for Password Rotation &amp; Automation)</div>
-                        <form onsubmit="handleCreateApiKey(event)" class="flex gap-2 text-xs">
+                        <form data-requires="manage_users" onsubmit="handleCreateApiKey(event)" class="flex gap-2 text-xs">
                             <input type="text" id="ak-form-name" required placeholder="Key Name (e.g. AD-Password-Rotator)" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                             <select id="ak-form-role" aria-label="API key role" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="credential_rotator">credential_rotator</option>
@@ -663,7 +679,7 @@
                             <input type="number" id="ak-form-days" min="0" max="3650" placeholder="Days (90)" aria-label="Days until the key expires" title="Days until the key stops working. Leave empty for the default." class="w-24 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                             <button type="submit" class="bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg px-3 py-1.5 font-semibold">Generate Key</button>
                         </form>
-                        <div id="new-apikey-banner" class="hidden bg-emerald-950/80 border border-emerald-600 rounded-lg p-2.5 text-xs text-emerald-200 font-mono break-all"></div>
+                        <div id="new-apikey-banner" role="status" class="hidden bg-emerald-950/80 border border-emerald-600 rounded-lg p-2.5 text-xs text-emerald-200 font-mono break-all"></div>
                         <div id="apikeys-list-container" class="space-y-1 text-xs"></div>
                     </div>
                 </div>
@@ -697,9 +713,21 @@
                             <input type="date" id="audit-filter-to" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-slate-200">
                         </div>
                         <button type="button" onclick="loadAuditLogs(0)" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Apply</button>
-                        <button type="button" onclick="exportAuditCsv()" title="Download every matching audit entry as CSV" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export audit CSV</button>
-                        <button type="button" onclick="exportRunLedgerCsv()" title="Download the permanent record of every finished run as CSV" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export run ledger CSV</button>
-                        <button type="button" onclick="verifyAuditChain()" title="Check that no audit entry was edited or removed" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-shield-halved mr-1"></i> Verify integrity</button>
+                        <button type="button" onclick="exportAuditCsv()" title="Download every matching audit entry as CSV (the filters and dates above apply)" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export audit CSV</button>
+                        <button type="button" onclick="verifyAuditChain()" title="Check that no audit entry was edited or removed. The check itself is recorded." class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-shield-halved mr-1"></i> Verify integrity</button>
+                    </div>
+                    <!-- Run ledger export: a date range keeps the file a usable size (the ledger holds years of runs) -->
+                    <div class="flex items-end flex-wrap gap-2 text-xs border-t border-slate-700/60 pt-2">
+                        <span class="text-slate-300 font-semibold pb-1">Run ledger</span>
+                        <div>
+                            <label for="ledger-export-from" class="block text-[10px] text-slate-400 mb-0.5">Finished from</label>
+                            <input type="date" id="ledger-export-from" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-slate-200">
+                        </div>
+                        <div>
+                            <label for="ledger-export-to" class="block text-[10px] text-slate-400 mb-0.5">To</label>
+                            <input type="date" id="ledger-export-to" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-slate-200">
+                        </div>
+                        <button type="button" onclick="exportRunLedgerCsv()" title="Download the permanent record of the runs that finished in this date range as CSV (the last 90 days unless changed)" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export run ledger CSV</button>
                     </div>
                     <div id="audit-logs-container" class="max-h-96 overflow-y-auto divide-y divide-slate-700/50 text-xs"></div>
                     <div class="flex items-center justify-between text-[11px] text-slate-400">
@@ -1094,7 +1122,7 @@ cd C:\NexusOrchestrator
                 <h3 id="modal-title" class="text-lg font-bold text-white flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-circle-plus text-indigo-400 mr-2"></i> Create New Scheduled Job
                 </h3>
-                <button onclick="closeModal()" class="text-slate-400 hover:text-white text-lg">&times;</button>
+                <button type="button" onclick="closeModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
 
             <form id="job-form" onsubmit="handleFormSubmit(event)" class="space-y-4 text-xs">
@@ -1570,7 +1598,7 @@ cd C:\NexusOrchestrator
                     </label>
                     <div class="flex space-x-3">
                         <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 font-medium">Cancel</button>
-                        <button type="submit" class="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow-md">Save Job</button>
+                        <button type="submit" id="job-form-save-btn" class="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow-md">Save Job</button>
                     </div>
                 </div>
             </form>
@@ -1586,7 +1614,7 @@ cd C:\NexusOrchestrator
                 <h3 class="text-base font-bold text-white flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-sliders text-amber-400 mr-2"></i> Enter Job Parameters
                 </h3>
-                <button onclick="closeRunPromptModal()" class="text-slate-400 hover:text-white text-lg">&times;</button>
+                <button type="button" onclick="closeRunPromptModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
             <p id="run-prompt-job-label" class="text-xs text-slate-400"></p>
             <form id="run-prompt-form" onsubmit="submitRunWithPrompts(event)" class="space-y-3 text-xs">
@@ -1609,7 +1637,7 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl p-6 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 id="customer-modal-title" class="text-base font-bold text-white">Customer Folder &amp; Defaults</h3>
-                <button onclick="closeCustomerModal()" class="text-slate-400 hover:text-white text-lg">&times;</button>
+                <button type="button" onclick="closeCustomerModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
             <form id="customer-form" onsubmit="handleSaveCustomer(event)" class="space-y-3 text-xs">
                 <input type="hidden" id="cust-form-id">
@@ -1733,7 +1761,7 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-xl w-full shadow-2xl p-6 space-y-4 text-xs">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 class="text-base font-bold text-white flex items-center"><i aria-hidden="true" class="fa-solid fa-certificate text-amber-400 mr-2"></i> Apply License Key</h3>
-                <button type="button" onclick="closeLicenseModal()" aria-label="Close" class="text-slate-400 hover:text-white text-lg">&times;</button>
+                <button type="button" onclick="closeLicenseModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
             <form id="license-form" onsubmit="handleApplyLicense(event)" class="space-y-3">
                 <label for="license-key-input" class="block text-slate-300">Paste the license key exactly as issued (it starts with NXO1-):</label>
@@ -1751,7 +1779,7 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-lg w-full shadow-2xl p-6 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 id="cred-modal-title" class="text-base font-bold text-white flex items-center"><i aria-hidden="true" class="fa-solid fa-lock text-emerald-400 mr-2"></i> <span id="cred-modal-title-text">Store Encrypted Credential</span></h3>
-                <button onclick="closeCredentialModal()" class="text-slate-400 hover:text-white text-lg">&times;</button>
+                <button type="button" onclick="closeCredentialModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
             <form id="credential-form" onsubmit="handleSaveCredential(event)" class="space-y-3 text-xs">
                 <input type="hidden" id="cred-form-id" value="">
@@ -1829,7 +1857,7 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-sm w-full shadow-2xl p-6 space-y-4 text-xs">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 class="text-base font-bold text-white flex items-center"><i aria-hidden="true" class="fa-solid fa-user-shield text-emerald-400 mr-2"></i> Scheduler Access Control</h3>
-                <button onclick="closeAuthModal()" class="text-slate-400 hover:text-white text-lg">&times;</button>
+                <button type="button" onclick="closeAuthModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
             <div id="auth-session-info" class="bg-slate-900 border border-slate-700 rounded-lg p-3 space-y-1"></div>
             <form id="login-form" onsubmit="handleLogin(event)" class="space-y-3">
@@ -1846,11 +1874,11 @@ cd C:\NexusOrchestrator
                 </div>
                 <div>
                     <label class="block text-slate-300 mb-1">Username</label>
-                    <input type="text" id="login-username" required placeholder="Username or DOMAIN\username" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                    <input type="text" id="login-username" required autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="Username or DOMAIN\username" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                 </div>
                 <div>
                     <label class="block text-slate-300 mb-1">Password</label>
-                    <input type="password" id="login-password" required placeholder="Password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                    <input type="password" id="login-password" required autocomplete="current-password" placeholder="Password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                 </div>
                 <div id="oidc-login-wrap" class="hidden pt-1">
                     <a href="/api/auth/oidc/login" id="btn-oidc-login" class="w-full py-2 rounded-lg bg-cyan-700 hover:bg-cyan-600 text-white font-semibold flex items-center justify-center">
@@ -1885,7 +1913,7 @@ cd C:\NexusOrchestrator
             <div class="flex items-center justify-between border-b border-slate-700 pb-3 gap-2 flex-wrap">
                 <div class="flex items-center space-x-2.5">
                     <h3 id="log-modal-title" class="text-base font-bold text-white">Execution Log</h3>
-                    <span id="log-modal-status" class="px-2 py-0.5 rounded text-xs font-semibold">SUCCESS</span>
+                    <span id="log-modal-status" role="status" class="px-2 py-0.5 rounded text-xs font-semibold">SUCCESS</span>
                     <span id="log-live-indicator" class="hidden px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-600 text-emerald-300 text-[10px] font-semibold items-center">
                         <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5 animate-ping"></span>LIVE STREAMING
                     </span>
@@ -1897,7 +1925,7 @@ cd C:\NexusOrchestrator
                     <button type="button" id="btn-log-ask-assistant" onclick="askAssistantAboutRun()" title="Sends this run's output (secrets and personal data masked) to the AI help assistant" class="hidden px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold items-center shadow">
                         <i aria-hidden="true" class="fa-solid fa-comments mr-1.5"></i> Ask about this run
                     </button>
-                    <button onclick="closeLogModal()" class="text-slate-400 hover:text-white text-lg">&times;</button>
+                    <button type="button" onclick="closeLogModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
                 </div>
             </div>
 
@@ -1916,11 +1944,11 @@ cd C:\NexusOrchestrator
                 <div id="log-console-scroll" class="flex-1 overflow-y-auto bg-black/90 border border-slate-700 rounded-xl p-4 font-mono text-xs space-y-3">
                     <div>
                         <div class="text-slate-400 text-[10px] uppercase font-bold mb-1">Standard Output (stdout)</div>
-                        <pre id="log-stdout" class="text-emerald-400 whitespace-pre-wrap leading-relaxed select-text">No output captured.</pre>
+                        <pre id="log-stdout" role="log" aria-live="polite" aria-atomic="false" aria-label="Standard output" tabindex="0" class="text-emerald-400 whitespace-pre-wrap leading-relaxed select-text">No output captured.</pre>
                     </div>
                     <div id="log-stderr-container">
                         <div class="text-rose-400 text-[10px] uppercase font-bold mb-1">Standard Error / Diagnostics (stderr)</div>
-                        <pre id="log-stderr" class="text-rose-400 whitespace-pre-wrap leading-relaxed select-text"></pre>
+                        <pre id="log-stderr" role="log" aria-live="polite" aria-atomic="false" aria-label="Standard error and diagnostics" tabindex="0" class="text-rose-400 whitespace-pre-wrap leading-relaxed select-text"></pre>
                     </div>
                 </div>
             </div>
@@ -1937,8 +1965,8 @@ cd C:\NexusOrchestrator
     <div id="job-changes-modal" role="dialog" aria-modal="true" aria-labelledby="job-changes-title" class="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-4xl w-full max-h-[88vh] flex flex-col shadow-2xl p-6 space-y-3">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3 gap-2">
-                <h3 id="job-changes-title" class="text-base font-bold text-white">Job changes</h3>
-                <button type="button" onclick="closeJobChangesModal()" aria-label="Close" class="text-slate-400 hover:text-white"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+                <h3 id="job-changes-title" tabindex="-1" class="text-base font-bold text-white">Change requests</h3>
+                <button type="button" onclick="closeJobChangesModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
             </div>
             <div id="job-changes-body" class="overflow-y-auto text-xs text-slate-300 space-y-3 pr-1"></div>
             <div class="flex justify-end border-t border-slate-700 pt-3">
@@ -1965,7 +1993,7 @@ cd C:\NexusOrchestrator
                         <p id="about-modal-subtitle" class="text-[11px] text-slate-400">Enterprise Automation &amp; Multi-Cloud Batch Orchestration Platform</p>
                     </div>
                 </div>
-                <button onclick="closeAboutModal()" class="text-slate-400 hover:text-white text-lg">&times;</button>
+                <button type="button" onclick="closeAboutModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
 
             <div id="about-modal-body" class="space-y-4"></div>
@@ -1991,7 +2019,7 @@ cd C:\NexusOrchestrator
                 </div>
                 <div class="flex items-center gap-2">
                     <button type="button" onclick="newAssistantChat()" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100">New chat</button>
-                    <button type="button" onclick="closeAssistant()" aria-label="Close help assistant" class="text-slate-300 hover:text-white text-lg px-1">&times;</button>
+                    <button type="button" onclick="closeAssistant()" data-close aria-label="Close help assistant" class="text-slate-300 hover:text-white text-lg px-1"><span aria-hidden="true">&times;</span></button>
                 </div>
             </div>
             <div id="assistant-log" role="log" aria-live="polite" aria-label="Conversation with the help assistant" tabindex="0" class="flex-1 overflow-y-auto px-4 py-3 space-y-3"></div>
@@ -1999,6 +2027,71 @@ cd C:\NexusOrchestrator
                 <label for="assistant-input" class="sr-only">Your question</label>
                 <textarea id="assistant-input" rows="2" maxlength="6000" placeholder="e.g. How do I run a job only on weekdays?" class="flex-1 bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-slate-100 placeholder-slate-400 focus:outline-none focus:border-indigo-400 resize-none"></textarea>
                 <button type="submit" id="assistant-send" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold">Send</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- VAULT: SHOW A STORED SECRET (reason first, masked value, cleared after 30 seconds) -->
+    <!-- ===================================================================== -->
+    <div id="secret-reveal-modal" class="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-md w-full shadow-2xl p-6 space-y-3 text-xs">
+            <div class="flex items-center justify-between border-b border-slate-700 pb-3">
+                <h3 class="text-base font-bold text-white"><i aria-hidden="true" class="fa-solid fa-eye text-amber-400 mr-2"></i>Show stored secret</h3>
+                <button type="button" onclick="closeRevealSecretModal()" data-close aria-label="Close and clear the secret" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+            </div>
+            <div class="text-slate-300">Credential: <b id="secret-reveal-name" class="text-emerald-300 font-mono"></b></div>
+            <form id="secret-reveal-form" onsubmit="handleRevealSecret(event)" class="space-y-2">
+                <input type="hidden" id="secret-reveal-id">
+                <div id="secret-reveal-ask" class="space-y-2">
+                    <p class="text-slate-400">Showing a secret is recorded in the audit trail with your name and the reason you give.</p>
+                    <label for="secret-reveal-reason" class="block text-slate-300 font-medium">Why do you need it?</label>
+                    <input type="text" id="secret-reveal-reason" required minlength="5" maxlength="300" autocomplete="off" placeholder="e.g. ticket INC-1234: partner asked us to confirm the SFTP password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                    <div class="flex justify-end gap-2 pt-1">
+                        <button type="button" onclick="closeRevealSecretModal()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Cancel</button>
+                        <button type="submit" class="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-600 text-white font-semibold">Show the secret</button>
+                    </div>
+                </div>
+                <div id="secret-reveal-error" role="alert" class="text-rose-400"></div>
+            </form>
+            <div id="secret-reveal-result" class="hidden space-y-2">
+                <div class="text-slate-300">Account: <span id="secret-reveal-user" class="font-mono text-slate-100"></span></div>
+                <label for="secret-reveal-value" class="block text-slate-300 font-medium">Secret</label>
+                <div class="flex gap-2">
+                    <input type="password" id="secret-reveal-value" readonly autocomplete="off" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono">
+                    <button type="button" id="secret-reveal-show" onclick="toggleRevealedSecret()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Show</button>
+                    <button type="button" onclick="copyRevealedSecret()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Copy</button>
+                </div>
+                <div id="secret-reveal-countdown" role="status" class="text-amber-300"></div>
+                <div class="flex justify-end">
+                    <button type="button" onclick="closeRevealSecretModal()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Done, clear it</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- VAULT: ROTATE A SECRET (typed twice, masked) -->
+    <!-- ===================================================================== -->
+    <div id="secret-rotate-modal" class="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-md w-full shadow-2xl p-6 space-y-3 text-xs">
+            <div class="flex items-center justify-between border-b border-slate-700 pb-3">
+                <h3 class="text-base font-bold text-white"><i aria-hidden="true" class="fa-solid fa-arrows-rotate text-indigo-400 mr-2"></i>Rotate secret</h3>
+                <button type="button" onclick="closeRotateSecretModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+            </div>
+            <div class="text-slate-300">Credential: <b id="secret-rotate-name" class="text-emerald-300 font-mono"></b></div>
+            <p class="text-slate-400">Every job that uses this credential gets the new value on its next run. Enter it twice so a typing slip cannot lock the account out.</p>
+            <form id="secret-rotate-form" onsubmit="handleRotateSecret(event)" class="space-y-2">
+                <input type="hidden" id="secret-rotate-id">
+                <label for="secret-rotate-new" class="block text-slate-300 font-medium">New password or secret</label>
+                <input type="password" id="secret-rotate-new" required autocomplete="new-password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                <label for="secret-rotate-confirm" class="block text-slate-300 font-medium">Enter it again</label>
+                <input type="password" id="secret-rotate-confirm" required autocomplete="new-password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                <div id="secret-rotate-error" role="alert" class="text-rose-400"></div>
+                <div class="flex justify-end gap-2 pt-1">
+                    <button type="button" onclick="closeRotateSecretModal()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Cancel</button>
+                    <button type="submit" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold">Rotate</button>
+                </div>
             </form>
         </div>
     </div>
@@ -2024,7 +2117,7 @@ cd C:\NexusOrchestrator
             <p class="text-[11px] text-slate-400">Folder-limited users can do everything in their own folders. Shared items (queues, holiday calendars, global variables) are use-only, and they only see credentials their folders' jobs already use.</p>
             <div id="user-edit-error" role="alert" class="text-rose-400 text-xs"></div>
             <div class="flex justify-end gap-2">
-                <button type="button" onclick="closeUserEditModal()" class="px-3 py-1.5 rounded-lg bg-slate-700 text-slate-200">Cancel</button>
+                <button type="button" onclick="closeUserEditModal()" data-close class="px-3 py-1.5 rounded-lg bg-slate-700 text-slate-200">Cancel</button>
                 <button type="button" id="user-edit-save" onclick="saveUserEdit()" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold">Save</button>
             </div>
         </div>

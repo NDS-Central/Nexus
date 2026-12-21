@@ -191,3 +191,6 @@ pre {
 
 /* Keep keyboard focus clear of the sticky header (WCAG 2.4.11 Focus Not Obscured) */
 html { scroll-padding-top: 6rem; }
+
+/* A control the signed-in role cannot use (data-requires in index.html, see applyPermissionVisibility). */
+.perm-hidden { display: none !important; }
