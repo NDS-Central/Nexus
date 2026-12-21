@@ -69,3 +69,7 @@ htmlcov/
 
 # UI stylesheet build tooling (npm ci)
 node_modules/
+
+# Local tooling and scratch files that do not belong in the repository
+.claude/
+test.txt
