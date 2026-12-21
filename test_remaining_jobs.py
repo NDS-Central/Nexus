@@ -366,7 +366,15 @@ def test_c106_priority():
     res = asyncio.run(run_script(script_type="python", script_content=probe, timeout_seconds=60))
     line = next((l for l in (res.stdout or "").splitlines() if l.startswith("PRIO")), "")
     if os.name == "nt":
-        check("priority: with JOB_LOWER_PRIORITY off it runs at normal priority", line.endswith("0x20"), line)
+        # Switched off, the job simply inherits its parent's priority class. Compare with this process's own class
+        # instead of assuming NORMAL: CI runners (and some services) start their children at another class.
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.GetPriorityClass.argtypes = [ctypes.c_void_p]
+        parent_class = hex(k32.GetPriorityClass(k32.GetCurrentProcess()))
+        check("priority: with JOB_LOWER_PRIORITY off a job inherits its parent's priority class",
+              line.endswith(parent_class), f"{line} (parent {parent_class})")
     settings.JOB_LOWER_PRIORITY = True
 
 

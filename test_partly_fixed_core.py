@@ -213,6 +213,16 @@ with get_db_context() as db:
     check("stored output after incremental syncs equals the full output",
           db.query(JobRun).filter(JobRun.id == rid).first().stdout == "abcdefghi")
 
+# ---- a PostgreSQL URL without a driver names the driver this server ships (SQLAlchemy 2.1 would pick psycopg 3)
+from app import config as _cfg
+for given, want in (("postgresql://u:p@h:5432/d", "postgresql+psycopg2://u:p@h:5432/d"),
+                    ("postgres://u:p@h/d", "postgresql+psycopg2://u:p@h/d"),
+                    ("postgresql+psycopg2://u:p@/d?host=/cloudsql/x", "postgresql+psycopg2://u:p@/d?host=/cloudsql/x"),
+                    ("postgresql+pg8000://u:p@h/d", "postgresql+pg8000://u:p@h/d")):
+    os.environ["DATABASE_URL"] = given
+    check(f"database url: {given.split('@')[0].split('://')[0]}:// -> {want.split('://')[0]}://", _cfg._resolve_database_url() == want, _cfg._resolve_database_url())
+os.environ.pop("DATABASE_URL", None)
+
 print()
 print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED: {FAILS}")
 sys.exit(1 if FAILS else 0)

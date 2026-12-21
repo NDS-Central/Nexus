@@ -65,6 +65,11 @@ def _resolve_database_url() -> str:
         p = Path(rel_part)
         if not p.is_absolute():
             return f"sqlite:///{(PROJECT_DIR / p).resolve().as_posix()}"
+    # A PostgreSQL URL without a driver ("postgresql://", or Heroku-style "postgres://") means psycopg 2 to SQLAlchemy
+    # 2.0 but psycopg 3 from SQLAlchemy 2.1, and only psycopg 2 is installed. Name the driver this server ships.
+    for bare in ("postgresql://", "postgres://"):
+        if raw.startswith(bare):
+            return "postgresql+psycopg2://" + raw[len(bare):]
     return raw
 
 

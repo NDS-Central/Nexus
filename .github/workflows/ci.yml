@@ -115,7 +115,7 @@ jobs:
           fetch-depth: 0
       - name: gitleaks
         run: |
-          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 detect --source /repo --redact --no-banner
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 detect --source /repo --redact --verbose --no-banner
 
   container-image:
     runs-on: ubuntu-latest
@@ -131,6 +131,11 @@ jobs:
           docker run --rm --entrypoint python nexus-ci:${{ github.sha }} -c "import os; assert os.environ['AUTH_REQUIRED'] == 'true' and os.environ['APP_ENV'] == 'production'"
           test "$(docker inspect --format '{{json .Config.Cmd}}' nexus-ci:${{ github.sha }})" = '["python","run.py"]'
           test "$(docker inspect --format '{{.Config.User}}' nexus-ci:${{ github.sha }})" = 'nexus'
+      - name: Where the scanned packages live in the image
+        # Shows what the scan below sees, so a flagged package can be traced to whatever installed it.
+        run: |
+          docker run --rm --entrypoint python nexus-ci:${{ github.sha }} -m pip list --format=freeze
+          docker run --rm --entrypoint sh nexus-ci:${{ github.sha }} -c "find / -xdev \( -iname 'msgpack*' -o -iname 'urllib3*' -o -iname 'setuptools*' \) -not -path '/proc/*' 2>/dev/null | head -40"
       - name: Vulnerability scan (fixable critical and high)
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 image \
@@ -166,19 +171,20 @@ jobs:
         run: python -m pip install -r requirements-dev.txt -c constraints.txt -c constraints-dev.txt
       - name: PostgreSQL smoke test
         env:
-          NEXUS_TEST_POSTGRES_URL: postgresql://nexus:nexus_ci_only@localhost:5432/nexus_test
+          NEXUS_TEST_POSTGRES_URL: postgresql+psycopg2://nexus:nexus_ci_only@localhost:5432/nexus_test
         run: python test_remaining_postgres_smoke.py
 
   mypy:
-    # Advisory: the code base is not fully annotated, so this reports and never blocks a merge.
+    # Advisory: the code base is not fully annotated, so this reports and never blocks a merge. The step (not the
+    # job) continues on error, so the check shows green on the pull request while the findings stay in the log.
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: mypy app/
+      - name: mypy app/ (findings are advisory)
+        continue-on-error: true
         run: |
           python -m pip install mypy
           mypy --config-file mypy.ini app
