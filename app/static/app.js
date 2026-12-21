@@ -719,12 +719,12 @@ function renderShortCodeMenuItems(scope) {
         return `
             <div class="flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-slate-800/90 group">
                 <label class="flex items-center space-x-2 cursor-pointer flex-1 min-w-0">
-                    <input type="checkbox" ${checked} onchange="toggleShortCodeSelection('${scope}', ${jsArg(item.code)})" class="rounded bg-slate-800 border-slate-600 text-cyan-500 focus:ring-0">
+                    <input type="checkbox" ${checked} data-action-change="toggleShortCodeSelection" data-args-change="${dataArgs([scope, sArg(item.code)])}" class="rounded bg-slate-800 border-slate-600 text-cyan-500 focus:ring-0">
                     <span class="font-mono font-bold text-cyan-300 text-[11px] shrink-0">${escapeHtml(item.code)}</span>
                     <span class="text-slate-300 text-[11px] truncate" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
                 </label>
                 <div class="flex items-center space-x-1.5 shrink-0 ml-2">
-                    <button type="button" onclick="selectOnlyShortCode('${scope}', ${jsArg(item.code)})" class="opacity-0 group-hover:opacity-100 text-[10px] text-indigo-400 hover:text-indigo-300 px-1 transition" title="Select only ${escapeHtml(item.code)}">only</button>
+                    <button type="button" data-action="selectOnlyShortCode" data-args="${dataArgs([scope, sArg(item.code)])}" class="opacity-0 group-hover:opacity-100 text-[10px] text-indigo-400 hover:text-indigo-300 px-1 transition" title="Select only ${escapeHtml(item.code)}">only</button>
                     <span class="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">${intArg(item.job_count)}</span>
                 </div>
             </div>
@@ -764,10 +764,10 @@ function syncShortCodeFilterUI(scope) {
                 codes.map(code => `
                     <span class="inline-flex items-center space-x-1.5 px-2 py-0.5 rounded-md bg-cyan-950/80 border border-cyan-700/80 text-cyan-200 font-mono text-[11px]">
                         <span>${escapeHtml(code)}</span>
-                        <button type="button" onclick="toggleShortCodeSelection('${scope}', ${jsArg(code)})" class="text-cyan-400 hover:text-white ml-1" title="Remove ${escapeHtml(code)}">&times;</button>
+                        <button type="button" data-action="toggleShortCodeSelection" data-args="${dataArgs([scope, sArg(code)])}" class="text-cyan-400 hover:text-white ml-1" title="Remove ${escapeHtml(code)}">&times;</button>
                     </span>
                 `).join('') +
-                `<button type="button" onclick="clearShortCodeFilter('${scope}')" class="text-[11px] text-slate-400 hover:text-white underline ml-1.5">Show All</button>`;
+                `<button type="button" data-action="clearShortCodeFilter" data-args="${dataArgs([scope])}" class="text-[11px] text-slate-400 hover:text-white underline ml-1.5">Show All</button>`;
         }
     }
 
@@ -832,7 +832,7 @@ function renderCustomerFolderPills() {
 
     const allActive = selectedJobShortCodes.size === 0;
     let html = `
-        <button onclick="clearShortCodeFilter('job')" class="px-3 py-1 rounded-lg transition font-medium ${
+        <button data-action="clearShortCodeFilter" data-args="${dataArgs(['job'])}" class="px-3 py-1 rounded-lg transition font-medium ${
             allActive ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-900 text-slate-300 hover:bg-slate-700 border border-slate-700/70'
         }">
             <i aria-hidden="true" class="fa-solid fa-layer-group mr-1"></i> All Folders
@@ -847,7 +847,7 @@ function renderCustomerFolderPills() {
             : (c.is_generic ? 'fa-screwdriver-wrench text-amber-400' : 'fa-folder text-cyan-400');
         const pausedTag = c.is_paused ? ' <span class="text-[10px] text-rose-400">(PAUSED)</span>' : '';
         html += `
-            <button onclick="toggleShortCodeSelection('job', ${jsArg(code)})" title="${escapeHtml(c.name)} (${escapeHtml(code)}) — click to toggle filter" class="px-2.5 py-1 rounded-lg transition font-medium flex items-center space-x-1.5 ${
+            <button data-action="toggleShortCodeSelection" data-args="${dataArgs(['job', sArg(code)])}" title="${escapeHtml(c.name)} (${escapeHtml(code)}) — click to toggle filter" class="px-2.5 py-1 rounded-lg transition font-medium flex items-center space-x-1.5 ${
                 active ? 'bg-cyan-700 text-white border border-cyan-400 shadow-sm' : 'bg-slate-900 text-slate-300 hover:bg-slate-700 border border-slate-700/70'
             }">
                 <i aria-hidden="true" class="fa-solid ${icon} text-[11px]"></i>
@@ -1117,7 +1117,7 @@ function renderJobsTable(jobs) {
         const statusText = escapeHtml(statusLabels[effStatus] || String(effStatus).toUpperCase());
         // Clicking the status opens the log of the current run (live) or of the most recent run.
         const statusBadge = latestRunId
-            ? `<button type="button" onclick="viewRunLog(${latestRunId})" class="${statusClasses} hover:brightness-125 cursor-pointer underline decoration-dotted underline-offset-2" title="Click to view the ${(effStatus === 'running' || effStatus === 'queued') ? 'live log of the current run' : 'log of the last run'} (Run #${latestRunId})" aria-label="${statusText} - view log of run ${latestRunId}">${statusText}</button>`
+            ? `<button type="button" data-action="viewRunLog" data-args="${dataArgs([latestRunId])}" class="${statusClasses} hover:brightness-125 cursor-pointer underline decoration-dotted underline-offset-2" title="Click to view the ${(effStatus === 'running' || effStatus === 'queued') ? 'live log of the current run' : 'log of the last run'} (Run #${latestRunId})" aria-label="${statusText} - view log of run ${latestRunId}">${statusText}</button>`
             : `<span class="${statusClasses}">${statusText}</span>`;
 
         const prompts = parsePromptSchema(job.parameters_schema);
@@ -1129,7 +1129,7 @@ function renderJobsTable(jobs) {
         const effectiveAlertEmail = job.effective_alert_email || job.alert_email || (custObj && custObj.alert_email) || '';
         const alertSource = job.alert_email ? 'Job Override' : (effectiveAlertEmail ? 'Client Fallback' : '');
         const alertBadge = effectiveAlertEmail
-            ? `<button type="button" onclick="testJobAlertEmail(${jobId})" class="text-[10px] ${
+            ? `<button type="button" data-action="testJobAlertEmail" data-args="${dataArgs([jobId])}" class="text-[10px] ${
                 job.alert_email ? 'bg-rose-950/80 text-rose-300 border-rose-800' : 'bg-slate-800 text-cyan-300 border-slate-700'
               } hover:border-rose-400 border px-1.5 py-0.5 rounded transition inline-flex items-center" title="Error Alert Email (${escapeHtml(alertSource)}): ${escapeHtml(effectiveAlertEmail)} — click to test"><i aria-hidden="true" class="fa-regular fa-envelope mr-1"></i>${job.alert_email ? 'Job Email' : 'Client Email'}</button>`
             : '';
@@ -1137,7 +1137,7 @@ function renderJobsTable(jobs) {
         const effectiveAlertSms = job.effective_alert_sms || job.alert_sms || (custObj && custObj.alert_sms) || '';
         const smsSource = job.alert_sms ? 'Job Override' : (effectiveAlertSms ? 'Client Fallback' : '');
         const smsBadge = effectiveAlertSms
-            ? `<button type="button" onclick="testJobAlertSms(${jobId})" class="text-[10px] ${
+            ? `<button type="button" data-action="testJobAlertSms" data-args="${dataArgs([jobId])}" class="text-[10px] ${
                 job.alert_sms ? 'bg-emerald-950/80 text-emerald-300 border-emerald-800' : 'bg-slate-800 text-teal-300 border-slate-700'
               } hover:border-emerald-400 border px-1.5 py-0.5 rounded transition inline-flex items-center" title="Error Alert SMS (${escapeHtml(smsSource)}): ${escapeHtml(effectiveAlertSms)} — click to test"><i aria-hidden="true" class="fa-solid fa-comment-sms mr-1"></i>${job.alert_sms ? 'Job SMS' : 'Client SMS'}</button>`
             : '';
@@ -1216,7 +1216,7 @@ function renderJobsTable(jobs) {
         return `
             <tr class="hover:bg-slate-800/70 transition" data-row-key="job-${jobId}">
                 <td class="px-3 py-2.5 whitespace-nowrap ${dimCls}">
-                    <button type="button" onclick="toggleShortCodeSelection('job', ${jsArg(shortCode)})" title="${escapeHtml(custName)} — click to filter by ${escapeHtml(shortCode)}" class="px-2.5 py-1 rounded-md border font-mono text-xs font-bold tracking-wide transition inline-flex items-center ${
+                    <button type="button" data-action="toggleShortCodeSelection" data-args="${dataArgs(['job', sArg(shortCode)])}" title="${escapeHtml(custName)} — click to filter by ${escapeHtml(shortCode)}" class="px-2.5 py-1 rounded-md border font-mono text-xs font-bold tracking-wide transition inline-flex items-center ${
                         codeSelected ? 'bg-cyan-700 text-white border-cyan-400' : 'bg-cyan-950/60 hover:bg-cyan-900/70 text-cyan-300 border-cyan-800/80'
                     }">
                         ${escapeHtml(shortCode)}
@@ -1224,7 +1224,7 @@ function renderJobsTable(jobs) {
                 </td>
                 <td class="px-3 py-2.5 ${dimCls}">
                     <div class="font-semibold text-slate-100 flex items-center flex-wrap gap-1.5">
-                        <button type="button" onclick="editJob(${jobId})" class="hover:text-indigo-300 hover:underline text-left font-semibold transition max-w-[230px] truncate" title="${escapeHtml(job.name)} — click to view ${mayEdit ? 'or edit ' : ''}job">${escapeHtml(job.name)}</button>
+                        <button type="button" data-action="editJob" data-args="${dataArgs([jobId])}" class="hover:text-indigo-300 hover:underline text-left font-semibold transition max-w-[230px] truncate" title="${escapeHtml(job.name)} — click to view ${mayEdit ? 'or edit ' : ''}job">${escapeHtml(job.name)}</button>
                         ${!job.is_enabled ? '<span class="text-[10px] bg-amber-950 text-amber-300 border border-amber-700 px-1.5 py-0.5 rounded">PAUSED</span>' : ''}
                         ${promptBadge}
                         ${alertBadge}
@@ -1254,25 +1254,25 @@ function renderJobsTable(jobs) {
                 <td class="px-3 py-2.5 whitespace-nowrap ${dimCls}">${statusBadge}</td>
                 <td class="sticky-actions-td px-3 py-2.5 text-right whitespace-nowrap space-x-1">
                     ${isActiveExecution ? `
-                    ${mayRun ? `<button onclick="cancelJobFromRow(${jobId})" title="Stop / Cancel Active Run" class="px-2 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition">
+                    ${mayRun ? `<button data-action="cancelJobFromRow" data-args="${dataArgs([jobId])}" title="Stop / Cancel Active Run" class="px-2 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition">
                         <i aria-hidden="true" class="fa-solid fa-stop"></i> Stop
                     </button>` : ''}
-                    ${latestRunId ? `<button onclick="viewRunLog(${latestRunId})" title="Open Live Streaming Console" class="px-2 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-emerald-300 text-xs transition"><i aria-hidden="true" class="fa-solid fa-terminal"></i> Live</button>` : ''}
+                    ${latestRunId ? `<button data-action="viewRunLog" data-args="${dataArgs([latestRunId])}" title="Open Live Streaming Console" class="px-2 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-emerald-300 text-xs transition"><i aria-hidden="true" class="fa-solid fa-terminal"></i> Live</button>` : ''}
                     ` : `
-                    ${mayRun ? `<button onclick="onRunButtonClick(${jobId})" title="Run Job" class="px-2 py-1 rounded-lg bg-emerald-700/70 hover:bg-emerald-600 text-emerald-100 text-xs transition">
+                    ${mayRun ? `<button data-action="onRunButtonClick" data-args="${dataArgs([jobId])}" title="Run Job" class="px-2 py-1 rounded-lg bg-emerald-700/70 hover:bg-emerald-600 text-emerald-100 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-play"></i> Run
                     </button>` : ''}
                     `}
-                    ${mayRun ? `<button onclick="toggleJob(${jobId})" title="${job.is_enabled ? 'Pause Job' : 'Resume Job'}" aria-label="${job.is_enabled ? 'Pause' : 'Resume'} job ${escapeHtml(job.name)}" class="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-amber-300 text-xs transition">
+                    ${mayRun ? `<button data-action="toggleJob" data-args="${dataArgs([jobId])}" title="${job.is_enabled ? 'Pause Job' : 'Resume Job'}" aria-label="${job.is_enabled ? 'Pause' : 'Resume'} job ${escapeHtml(job.name)}" class="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-amber-300 text-xs transition">
                         <i aria-hidden="true" class="fa-solid ${job.is_enabled ? 'fa-pause' : 'fa-play'}"></i>
                     </button>` : ''}
-                    <button onclick="editJob(${jobId})" title="${mayEdit ? 'Edit Job' : 'View Job'}" class="px-2 py-1 rounded-lg bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200 text-xs transition">
+                    <button data-action="editJob" data-args="${dataArgs([jobId])}" title="${mayEdit ? 'Edit Job' : 'View Job'}" class="px-2 py-1 rounded-lg bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200 text-xs transition">
                         <i aria-hidden="true" class="fa-solid ${mayEdit ? 'fa-pen-to-square' : 'fa-eye'} mr-1"></i>${mayEdit ? 'Edit' : 'View'}
                     </button>
-                    <button onclick="openJobHistory(${jobId})" title="Version history (v${intArg(job.version || 1)})" aria-label="Version history of ${escapeHtml(job.name)}" class="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-cyan-200 text-xs transition">
+                    <button data-action="openJobHistory" data-args="${dataArgs([jobId])}" title="Version history (v${intArg(job.version || 1)})" aria-label="Version history of ${escapeHtml(job.name)}" class="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-cyan-200 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-clock-rotate-left"></i>
                     </button>
-                    ${mayEdit ? `<button onclick="deleteJob(${jobId}, ${jsArg(job.name)})" title="Delete Job" aria-label="Delete job ${escapeHtml(job.name)}" class="p-1.5 rounded-lg bg-rose-900/60 hover:bg-rose-700 text-rose-200 text-xs transition">
+                    ${mayEdit ? `<button data-action="deleteJob" data-args="${dataArgs([jobId, sArg(job.name)])}" title="Delete Job" aria-label="Delete job ${escapeHtml(job.name)}" class="p-1.5 rounded-lg bg-rose-900/60 hover:bg-rose-700 text-rose-200 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-trash"></i>
                     </button>` : ''}
                 </td>
@@ -1591,8 +1591,8 @@ async function openJobHistory(jobId) {
                     <td class="pr-2">${escapeHtml(v.approved_by || '')}</td>
                     <td class="pr-2">${intArg(v.runs || 0)}</td>
                     <td class="text-right whitespace-nowrap">
-                        <button type="button" onclick="viewJobVersion(${intArg(data.job_id)}, ${intArg(v.version)})" aria-label="View version ${intArg(v.version)}" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">View</button>
-                        ${mayRestore && data.exists && v.version !== data.current_version && v.action !== 'deleted' ? `<button type="button" onclick="restoreJobVersion(${intArg(data.job_id)}, ${intArg(v.version)})" aria-label="Restore version ${intArg(v.version)}" class="px-2 py-0.5 rounded bg-indigo-800 hover:bg-indigo-700 text-indigo-100 ml-1">Restore</button>` : ''}
+                        <button type="button" data-action="viewJobVersion" data-args="${dataArgs([Number(intArg(data.job_id)), Number(intArg(v.version))])}" aria-label="View version ${intArg(v.version)}" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">View</button>
+                        ${mayRestore && data.exists && v.version !== data.current_version && v.action !== 'deleted' ? `<button type="button" data-action="restoreJobVersion" data-args="${dataArgs([Number(intArg(data.job_id)), Number(intArg(v.version))])}" aria-label="Restore version ${intArg(v.version)}" class="px-2 py-0.5 rounded bg-indigo-800 hover:bg-indigo-700 text-indigo-100 ml-1">Restore</button>` : ''}
                     </td>
                 </tr>`).join('')}
             </tbody>
@@ -1652,9 +1652,9 @@ async function openDeletedJobs() {
                 <td class="py-1.5 pr-2 font-semibold text-white">${escapeHtml(j.job_name || '')} <span class="text-[10px] text-slate-400 font-mono">#${intArg(j.job_id)}</span></td>
                 <td class="pr-2 whitespace-nowrap">${changeWhen(j.deleted_at)}</td>
                 <td class="pr-2">${escapeHtml(j.deleted_by || '')}</td>
-                <td class="text-right"><button type="button" onclick="openJobHistory(${intArg(j.job_id)})" aria-label="Version history of deleted job ${escapeHtml(j.job_name || '')}" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">History</button></td>
+                <td class="text-right"><button type="button" data-action="openJobHistory" data-args="${dataArgs([Number(intArg(j.job_id))])}" aria-label="Version history of deleted job ${escapeHtml(j.job_name || '')}" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">History</button></td>
             </tr>`).join('')}</tbody></table>` : '<div class="py-3 text-slate-400">No deleted jobs on record.</div>'}
-        <div class="pt-1"><button type="button" onclick="openChangeRequests()" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">Back to change requests</button></div>`;
+        <div class="pt-1"><button type="button" data-action="openChangeRequests" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">Back to change requests</button></div>`;
     focusChangeDialog('job-changes-title');
 }
 
@@ -1682,7 +1682,7 @@ async function openChangeRequests(message) {
             <td class="pr-2">${escapeHtml(changeObjectName(r))}${r.fields && r.fields.length ? `<div class="text-[10px] text-slate-400 font-mono">${escapeHtml(r.fields.join(', '))}</div>` : ''}</td>
             <td class="pr-2">${escapeHtml(r.requested_by)}<div class="text-[10px] text-slate-400">${changeWhen(r.requested_at)}</div></td>
             <td class="pr-2">${escapeHtml(r.status)}${r.decided_by ? `<div class="text-[10px] text-slate-400">${escapeHtml(r.decided_by)} ${changeWhen(r.decided_at)}</div>` : ''}</td>
-            <td class="text-right"><button type="button" onclick="viewChangeRequest(${intArg(r.id)})" aria-label="${r.status === 'pending' ? 'Review' : 'View'} request ${intArg(r.id)}" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">${r.status === 'pending' ? 'Review' : 'View'}</button></td>
+            <td class="text-right"><button type="button" data-action="viewChangeRequest" data-args="${dataArgs([Number(intArg(r.id))])}" aria-label="${r.status === 'pending' ? 'Review' : 'View'} request ${intArg(r.id)}" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">${r.status === 'pending' ? 'Review' : 'View'}</button></td>
         </tr>`;
     const table = list => `<table class="w-full text-left"><thead class="text-[10px] uppercase text-slate-400 border-b border-slate-700"><tr>
         <th scope="col" class="py-1.5 pr-2">Request</th><th scope="col" class="pr-2">Kind</th><th scope="col" class="pr-2">What</th><th scope="col" class="pr-2">Name</th><th scope="col" class="pr-2">Requested by</th><th scope="col" class="pr-2">Status</th><th scope="col"><span class="sr-only">Actions</span></th>
@@ -1696,7 +1696,7 @@ async function openChangeRequests(message) {
         ${pending.length ? table(pending) : '<div class="py-1 text-slate-400">Nothing is waiting for approval.</div>'}
         <div id="change-request-detail"></div>
         <details class="border border-slate-700 rounded-lg p-2" ${pending.length ? '' : 'open'}><summary class="cursor-pointer text-slate-300">Decided requests: approved, rejected, withdrawn, superseded (${intArg(decided.length)})</summary><div class="mt-2">${decided.length ? table(decided) : '<div class="text-slate-400">None yet.</div>'}</div></details>
-        <div class="pt-1"><button type="button" onclick="openDeletedJobs()" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-clock-rotate-left mr-1"></i>History of deleted jobs</button></div>`;
+        <div class="pt-1"><button type="button" data-action="openDeletedJobs" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-clock-rotate-left mr-1"></i>History of deleted jobs</button></div>`;
     focusChangeDialog('job-changes-title', message || '');
 }
 
@@ -1727,12 +1727,12 @@ async function viewChangeRequest(reqId) {
             ${r.kind === 'delete' && pending ? `<div class="text-rose-300">Approving removes the ${escapeHtml(label)}${(r.object_type || 'job') === 'job' ? ' and its run logs' : ''}. The definition being removed:</div>` : ''}
             ${renderFieldChanges(changes)}
             ${canApprove || canReject ? `
-            ${canApprove && truncated ? `<label class="flex items-start gap-2 text-rose-100"><input type="checkbox" id="change-read-all" onchange="document.getElementById('change-approve-btn').disabled = !this.checked" class="mt-0.5"> <span>I have read the complete before and after text of every field above, not only the shortened comparison.</span></label>` : ''}
+            ${canApprove && truncated ? `<label class="flex items-start gap-2 text-rose-100"><input type="checkbox" id="change-read-all" data-action-change="syncChangeApproveButton" class="mt-0.5"> <span>I have read the complete before and after text of every field above, not only the shortened comparison.</span></label>` : ''}
             <div class="flex items-center gap-2 flex-wrap pt-1">
                 <label class="sr-only" for="change-decision-note">Note for the record (optional)</label>
                 <input id="change-decision-note" type="text" maxlength="500" placeholder="Note for the record (optional)" class="flex-1 min-w-[12rem] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
-                ${canApprove ? `<button type="button" id="change-approve-btn" ${truncated ? 'disabled' : ''} onclick="decideChangeRequest(${intArg(r.id)}, true)" class="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium">Approve and apply</button>` : ''}
-                ${canReject ? `<button type="button" onclick="decideChangeRequest(${intArg(r.id)}, false)" class="px-3 py-1.5 rounded-lg bg-rose-800 hover:bg-rose-700 text-white font-medium">${r.is_mine ? 'Withdraw' : 'Reject'}</button>` : ''}
+                ${canApprove ? `<button type="button" id="change-approve-btn" ${truncated ? 'disabled' : ''} data-action="decideChangeRequest" data-args="${dataArgs([Number(intArg(r.id)), true])}" class="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium">Approve and apply</button>` : ''}
+                ${canReject ? `<button type="button" data-action="decideChangeRequest" data-args="${dataArgs([Number(intArg(r.id)), false])}" class="px-3 py-1.5 rounded-lg bg-rose-800 hover:bg-rose-700 text-white font-medium">${r.is_mine ? 'Withdraw' : 'Reject'}</button>` : ''}
             </div>` : ''}
         </div>`;
     box.scrollIntoView({ block: 'nearest' });
@@ -1931,7 +1931,7 @@ function renderRunsTable() {
             <tr class="hover:bg-slate-800/70 transition text-xs" data-row-key="run-${runId}">
                 <td class="px-4 py-2.5 font-mono text-slate-400">#${runId}</td>
                 <td class="px-4 py-2.5 whitespace-nowrap">
-                    <button type="button" onclick="toggleShortCodeSelection('run', ${jsArg(shortCode)})" title="${escapeHtml(custName)}" class="px-2 py-0.5 rounded border font-mono text-[11px] font-bold transition ${
+                    <button type="button" data-action="toggleShortCodeSelection" data-args="${dataArgs(['run', sArg(shortCode)])}" title="${escapeHtml(custName)}" class="px-2 py-0.5 rounded border font-mono text-[11px] font-bold transition ${
                         codeSelected ? 'bg-cyan-700 text-white border-cyan-400' : 'bg-cyan-950/60 hover:bg-cyan-900/70 text-cyan-300 border-cyan-800/80'
                     }">
                         ${escapeHtml(shortCode)}
@@ -1951,10 +1951,10 @@ function renderRunsTable() {
                 <td class="px-3 py-2.5 font-mono ${run.exit_code === 0 ? 'text-emerald-400' : 'text-rose-400'}">${exitCode}</td>
                 <td class="sticky-actions-td px-3 py-2.5 text-right whitespace-nowrap space-x-1">
                     ${mayStop && (runStatus === 'running' || runStatus === 'queued') ? `
-                    <button onclick="cancelRunById(${runId})" title="Stop / Kill Process" aria-label="Stop run ${runId}" class="px-2 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition">
+                    <button data-action="cancelRunById" data-args="${dataArgs([runId])}" title="Stop / Kill Process" aria-label="Stop run ${runId}" class="px-2 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition">
                         <i aria-hidden="true" class="fa-solid fa-stop mr-0.5"></i> Stop
                     </button>` : ''}
-                    <button onclick="viewRunLog(${runId})" aria-label="${runStatus === 'running' ? 'Live output' : 'Log'} of run ${runId}" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-indigo-300 text-xs transition">
+                    <button data-action="viewRunLog" data-args="${dataArgs([runId])}" aria-label="${runStatus === 'running' ? 'Live output' : 'Log'} of run ${runId}" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-indigo-300 text-xs transition">
                         <i aria-hidden="true" class="fa-solid fa-terminal mr-1"></i> ${runStatus === 'running' ? 'Live Tail' : 'Log'}
                     </button>
                 </td>
@@ -2268,10 +2268,10 @@ async function loadCustomersTab() {
                 </div>
 
                 <div class="flex justify-end space-x-2 pt-1">
-                    <button onclick="selectCustomerFilter(${custId}); switchTab('jobs');" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-cyan-300">View Jobs</button>
-                    ${mayPause ? `<button onclick="toggleCustomerPause(${custId})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${c.is_paused ? 'Resume Folder' : 'Pause Folder'}</button>` : ''}
-                    ${mayManage ? `<button onclick="openCustomerModal(${custId})" class="px-2.5 py-1 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white">Edit Defaults</button>` : ''}
-                    ${mayManage && !c.is_generic ? `<button onclick="deleteCustomer(${custId}, ${jsArg(c.name)})" aria-label="Delete Client Folder ${escapeHtml(c.name)}" class="px-2.5 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
+                    <button data-action="filterCustomerAndShowJobs" data-args="${dataArgs([custId])}" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-cyan-300">View Jobs</button>
+                    ${mayPause ? `<button data-action="toggleCustomerPause" data-args="${dataArgs([custId])}" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${c.is_paused ? 'Resume Folder' : 'Pause Folder'}</button>` : ''}
+                    ${mayManage ? `<button data-action="openCustomerModal" data-args="${dataArgs([custId])}" class="px-2.5 py-1 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white">Edit Defaults</button>` : ''}
+                    ${mayManage && !c.is_generic ? `<button data-action="deleteCustomer" data-args="${dataArgs([custId, sArg(c.name)])}" aria-label="Delete Client Folder ${escapeHtml(c.name)}" class="px-2.5 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
                 </div>
             </div>
         `;
@@ -2426,8 +2426,8 @@ function renderQueuesPanel() {
                     </div>
                 </div>
                 <div class="space-x-1">
-                    ${mayPause ? `<button onclick="toggleQueuePause(${queueId})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${q.is_paused ? 'Resume' : 'Pause'}</button>` : ''}
-                    ${mayManage && !['Single-Thread-Serial', 'Default-MultiThread'].includes(q.name) ? `<button onclick="deleteQueue(${queueId}, ${jsArg(q.name)})" aria-label="Delete queue ${escapeHtml(q.name)}" class="px-2 py-1 rounded bg-rose-900/60 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
+                    ${mayPause ? `<button data-action="toggleQueuePause" data-args="${dataArgs([queueId])}" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${q.is_paused ? 'Resume' : 'Pause'}</button>` : ''}
+                    ${mayManage && !['Single-Thread-Serial', 'Default-MultiThread'].includes(q.name) ? `<button data-action="deleteQueue" data-args="${dataArgs([queueId, sArg(q.name)])}" aria-label="Delete queue ${escapeHtml(q.name)}" class="px-2 py-1 rounded bg-rose-900/60 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
                 </div>
             </div>
         `;
@@ -2492,7 +2492,7 @@ function renderSelectedHolidayCalendar() {
     list.innerHTML = cal.dates.map(d => `
         <div class="flex items-center justify-between py-2 px-2">
             <div><code class="text-rose-300 font-bold mr-2">${escapeHtml(d.date_str)}</code> <span class="text-slate-200">${escapeHtml(d.name)}</span></div>
-            ${can('manage_holidays') ? `<button onclick="deleteHolidayDate(${intArg(cal.id)}, ${intArg(d.id)}, ${jsArg(d.date_str + ' ' + d.name)})" aria-label="Delete holiday ${escapeHtml(d.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>` : ''}
+            ${can('manage_holidays') ? `<button data-action="deleteHolidayDate" data-args="${dataArgs([Number(intArg(cal.id)), Number(intArg(d.id)), sArg(d.date_str + ' ' + d.name)])}" aria-label="Delete holiday ${escapeHtml(d.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>` : ''}
         </div>
     `).join('');
 }
@@ -2589,8 +2589,8 @@ function renderMaintenanceWindows() {
                     <div class="text-[11px] text-slate-400 mt-0.5 font-mono">${schedSummary} • <span class="text-cyan-300">${escapeHtml(scopeLabel)}</span></div>
                 </div>
                 <div class="space-x-1">
-                    ${mayToggle ? `<button onclick="toggleMaintenanceWindow(${mwId})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${mw.is_active ? 'Disable' : 'Enable'}</button>` : ''}
-                    ${mayManage ? `<button onclick="deleteMaintenanceWindow(${mwId}, ${jsArg(mw.name)})" aria-label="Delete blackout window ${escapeHtml(mw.name)}" class="px-2 py-1 rounded bg-rose-900/60 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
+                    ${mayToggle ? `<button data-action="toggleMaintenanceWindow" data-args="${dataArgs([mwId])}" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-amber-300">${mw.is_active ? 'Disable' : 'Enable'}</button>` : ''}
+                    ${mayManage ? `<button data-action="deleteMaintenanceWindow" data-args="${dataArgs([mwId, sArg(mw.name)])}" aria-label="Delete blackout window ${escapeHtml(mw.name)}" class="px-2 py-1 rounded bg-rose-900/60 hover:bg-rose-700 text-rose-200"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
                 </div>
             </div>
         `;
@@ -2668,7 +2668,7 @@ function renderVariablesPanel() {
                 <div class="font-mono text-slate-200 truncate">${escapeHtml(v.value)}</div>
                 ${v.description ? `<div class="text-[10px] text-slate-400 truncate">${escapeHtml(v.description)}</div>` : ''}
             </div>
-            ${can('manage_variables') ? `<button onclick="deleteVariable(${intArg(v.id)}, ${jsArg(v.key)})" aria-label="Delete variable ${escapeHtml(v.key)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
+            ${can('manage_variables') ? `<button data-action="deleteVariable" data-args="${dataArgs([Number(intArg(v.id)), sArg(v.key)])}" aria-label="Delete variable ${escapeHtml(v.key)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>` : ''}
         </div>
     `).join('');
 }
@@ -2779,16 +2779,16 @@ function renderCredentialsTable() {
                             ${c.rotated_by ? `<span class="text-[10px] text-indigo-300 block">by ${escapeHtml(c.rotated_by)}</span>` : ''}
                         </td>
                         <td class="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
-                            ${mayManage ? `<button type="button" onclick="openCredentialModal(${intArg(c.id)})" class="px-2 py-1 rounded bg-sky-900/70 hover:bg-sky-700 text-sky-200" title="Edit this credential (host, port, username, settings, password)">
+                            ${mayManage ? `<button type="button" data-action="openCredentialModal" data-args="${dataArgs([Number(intArg(c.id))])}" class="px-2 py-1 rounded bg-sky-900/70 hover:bg-sky-700 text-sky-200" title="Edit this credential (host, port, username, settings, password)">
                                 <i aria-hidden="true" class="fa-solid fa-pen-to-square mr-1"></i>Edit
                             </button>` : ''}
-                            ${mayRotate ? `<button type="button" onclick="openRotateSecretModal(${intArg(c.id)})" class="px-2 py-1 rounded bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200" title="Rotate Password">
+                            ${mayRotate ? `<button type="button" data-action="openRotateSecretModal" data-args="${dataArgs([Number(intArg(c.id))])}" class="px-2 py-1 rounded bg-indigo-900/70 hover:bg-indigo-700 text-indigo-200" title="Rotate Password">
                                 <i aria-hidden="true" class="fa-solid fa-arrows-rotate mr-1"></i>Rotate
                             </button>` : ''}
-                            ${mayReveal ? `<button type="button" onclick="openRevealSecretModal(${intArg(c.id)})" class="px-2 py-1 rounded bg-amber-900/70 hover:bg-amber-700 text-amber-200" title="Show the stored secret (asks for a reason; recorded in the audit trail)">
+                            ${mayReveal ? `<button type="button" data-action="openRevealSecretModal" data-args="${dataArgs([Number(intArg(c.id))])}" class="px-2 py-1 rounded bg-amber-900/70 hover:bg-amber-700 text-amber-200" title="Show the stored secret (asks for a reason; recorded in the audit trail)">
                                 <i aria-hidden="true" class="fa-solid fa-eye mr-1"></i>Pull Secret
                             </button>` : ''}
-                            ${mayManage ? `<button type="button" onclick="deleteCredential(${intArg(c.id)}, ${jsArg(c.name)})" aria-label="Delete credential ${escapeHtml(c.name)}" class="px-2 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200">
+                            ${mayManage ? `<button type="button" data-action="deleteCredential" data-args="${dataArgs([Number(intArg(c.id)), sArg(c.name)])}" aria-label="Delete credential ${escapeHtml(c.name)}" class="px-2 py-1 rounded bg-rose-900/70 hover:bg-rose-700 text-rose-200">
                                 <i aria-hidden="true" class="fa-solid fa-trash"></i>
                             </button>` : ''}
                         </td>
@@ -3100,7 +3100,7 @@ async function loadUsersAndKeys() {
                     ${formatScopeBadge(u.allowed_customer_ids)}
                     ${lastSeen}
                 </div>
-                <div class="whitespace-nowrap">${u.is_active === false ? '<span class="text-[10px] text-amber-300 mr-2">disabled</span>' : ''}${u.must_change_password ? '<span class="text-[10px] text-slate-400 mr-2" title="Must choose a new password at next sign-in">new password due</span>' : ''}<button onclick="openUserEditModal(${intArg(u.id)})" aria-label="Edit access for ${escapeHtml(u.username)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-cyan-300 mr-1"><i aria-hidden="true" class="fa-solid fa-pen"></i></button><button onclick="deleteUser(${intArg(u.id)}, ${jsArg(u.username)})" aria-label="Delete ${escapeHtml(u.username)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button></div>
+                <div class="whitespace-nowrap">${u.is_active === false ? '<span class="text-[10px] text-amber-300 mr-2">disabled</span>' : ''}${u.must_change_password ? '<span class="text-[10px] text-slate-400 mr-2" title="Must choose a new password at next sign-in">new password due</span>' : ''}<button data-action="openUserEditModal" data-args="${dataArgs([Number(intArg(u.id))])}" aria-label="Edit access for ${escapeHtml(u.username)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-cyan-300 mr-1"><i aria-hidden="true" class="fa-solid fa-pen"></i></button><button data-action="deleteUser" data-args="${dataArgs([Number(intArg(u.id)), sArg(u.username)])}" aria-label="Delete ${escapeHtml(u.username)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button></div>
             </div>
         `;
     }).join('');
@@ -3119,7 +3119,7 @@ async function loadUsersAndKeys() {
             return `
             <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5 ${k.is_active ? '' : 'opacity-60'}">
                 <div><span class="font-semibold text-emerald-300">${escapeHtml(k.name)}</span> <code class="text-slate-400 ml-1">${escapeHtml(k.key_prefix)}...</code> <span class="text-[10px] text-indigo-300 ml-1">[${escapeHtml(k.role)}]</span>${formatScopeBadge(k.allowed_customer_ids)}${state}${k.created_by ? `<span class="text-[10px] text-slate-400 ml-1">made by ${escapeHtml(k.created_by)}</span>` : ''}</div>
-                ${k.is_active ? `<div class="whitespace-nowrap"><button onclick="rotateApiKey(${intArg(k.id)}, ${jsArg(k.name)})" aria-label="Rotate API key ${escapeHtml(k.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 text-cyan-300 hover:text-cyan-200 text-[11px] mr-1">Rotate</button><button onclick="revokeApiKey(${intArg(k.id)}, ${jsArg(k.name)})" aria-label="Revoke API key ${escapeHtml(k.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 text-rose-400 hover:text-rose-300 text-[11px]">Revoke</button></div>` : ''}
+                ${k.is_active ? `<div class="whitespace-nowrap"><button data-action="rotateApiKey" data-args="${dataArgs([Number(intArg(k.id)), sArg(k.name)])}" aria-label="Rotate API key ${escapeHtml(k.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 text-cyan-300 hover:text-cyan-200 text-[11px] mr-1">Rotate</button><button data-action="revokeApiKey" data-args="${dataArgs([Number(intArg(k.id)), sArg(k.name)])}" aria-label="Revoke API key ${escapeHtml(k.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 text-rose-400 hover:text-rose-300 text-[11px]">Revoke</button></div>` : ''}
             </div>`;
         }).join('');
     }
@@ -3137,7 +3137,7 @@ async function loadUsersAndKeys() {
                         <span class="px-1.5 py-0.2 rounded bg-indigo-950 text-indigo-300 text-[10px] ml-1">&rarr; ${escapeHtml(m.role)}</span>
                         ${formatScopeBadge(m.allowed_customer_ids)}
                     </div>
-                    <button onclick="deleteSsoMapping(${intArg(m.id)}, ${jsArg(m.match_type + ' ' + m.match_value + ' -> ' + m.role)})" aria-label="Delete mapping ${escapeHtml(m.match_value)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
+                    <button data-action="deleteSsoMapping" data-args="${dataArgs([Number(intArg(m.id)), sArg(m.match_type + ' ' + m.match_value + ' -> ' + m.role)])}" aria-label="Delete mapping ${escapeHtml(m.match_value)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
                 </div>
             `).join('') : '<div class="text-slate-400 text-[11px] py-1">No AD / OIDC group mappings yet. Add an AD Security Group or DOMAIN\\user above to grant SSO access.</div>';
         }
@@ -3235,8 +3235,8 @@ function showNewApiKey(data, heading) {
     banner.innerHTML = `<div class="flex items-start justify-between gap-2">
             <div><b>${escapeHtml(heading)}:</b><br/><span id="new-apikey-value">${escapeHtml(data.raw_api_key)}</span><br/><span class="text-emerald-300/80">${data.expires_at ? 'Stops working ' + escapeHtml(formatDateTime(data.expires_at)) + '. Rotate it before then.' : 'This key never expires.'} It is removed from this page in ${intArg(API_KEY_BANNER_SECONDS / 60)} minutes.</span></div>
             <div class="whitespace-nowrap font-sans">
-                <button type="button" onclick="copyNewApiKey()" class="px-2 py-0.5 rounded bg-emerald-800 hover:bg-emerald-700 text-white">Copy</button>
-                <button type="button" onclick="clearNewApiKeyBanner()" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white ml-1">Done, remove it</button>
+                <button type="button" data-action="copyNewApiKey" class="px-2 py-0.5 rounded bg-emerald-800 hover:bg-emerald-700 text-white">Copy</button>
+                <button type="button" data-action="clearNewApiKeyBanner" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white ml-1">Done, remove it</button>
             </div>
         </div>`;
     banner.classList.remove('hidden');
@@ -3773,7 +3773,7 @@ function addPromptParamRow(param = { name: '', label: '', default: '', required:
         <input type="text" placeholder="Question prompt shown to user" value="${escapeHtml(param.label || '')}" class="pp-label sm:col-span-4 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200">
         <input type="text" placeholder="Default value" value="${escapeHtml(param.default || '')}" class="pp-default sm:col-span-3 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 font-mono">
         <label class="sm:col-span-1 inline-flex items-center text-[10px] text-slate-400"><input type="checkbox" class="pp-req mr-1" ${param.required !== false ? 'checked' : ''}>Req</label>
-        <button type="button" onclick="this.parentElement.remove()" class="sm:col-span-1 text-rose-400 hover:text-rose-300 text-right"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
+        <button type="button" data-action="removeParentElement" class="sm:col-span-1 text-rose-400 hover:text-rose-300 text-right"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
     `;
     // The editor has no fields for these, so carry them on the row and write them back unchanged on save.
     row.dataset.ppType = param.type || 'text';
@@ -4004,7 +4004,7 @@ function renderSyntaxCheckResult(result) {
     const remote = (document.getElementById('form-exec-mode')?.value || '').startsWith('remote')
         ? ['This job runs on a remote server, which may have a different interpreter version than the one used for this check.'] : [];
     const issues = (result.issues || []).map(i =>
-        `<li><button type="button" class="text-left underline decoration-dotted hover:brightness-125" onclick="goToScriptLine(${Number(i.line) || 0}, ${Number(i.column) || 0})">${escapeHtml(syntaxIssueText(i))}</button></li>`).join('');
+        `<li><button type="button" class="text-left underline decoration-dotted hover:brightness-125" data-action="goToScriptLine" data-args="${dataArgs([Number(i.line) || 0, Number(i.column) || 0])}">${escapeHtml(syntaxIssueText(i))}</button></li>`).join('');
     const notes = [...(result.notes || []), ...remote].map(n => `<div class="mt-1 opacity-80">${escapeHtml(n)}</div>`).join('');
     box.className = `mt-2 rounded-lg border px-3 py-2 text-xs ${classes}`;
     box.innerHTML = `<div class="font-semibold"><i aria-hidden="true" class="fa-solid ${icon} mr-1"></i>${title}</div>`
@@ -4250,10 +4250,20 @@ function serverDate(value) {
 }
 
 // A value as a JavaScript string literal that is safe inside an inline handler attribute, e.g.
-//   onclick="deleteJob(${intArg(job.id)}, ${jsArg(job.name)})"
+//   data-action="deleteJob" data-args="${dataArgs([Number(intArg(job.id)), sArg(job.name)])}"
 // escapeHtml alone is NOT enough there: the browser turns &#039; back into ' before running the handler, so a
 // name containing a quote could break out of the string and run script. JSON.stringify makes the literal,
 // escapeHtml then protects the attribute.
+// Values that go into a data-args attribute: a JSON array, escaped for the attribute. The delegated dispatcher
+// at the end of this file reads it back, so no value is ever evaluated as script (the CSP forbids inline script).
+function dataArgs(list) {
+    return escapeHtml(JSON.stringify(list));
+}
+
+function sArg(value) {
+    return value === null || value === undefined ? '' : String(value);
+}
+
 function jsArg(value) {
     return escapeHtml(JSON.stringify(value === null || value === undefined ? '' : String(value)));
 }
@@ -5342,7 +5352,7 @@ function renderFaqList() {
     pillsEl.innerHTML = FAQ_CATEGORIES.map(cat => {
         const isActive = activeFaqCategory === cat.id;
         return `
-            <button type="button" onclick="setFaqCategory(${jsArg(cat.id)})" class="px-3 py-1 rounded-lg font-medium transition flex items-center space-x-1.5 ${
+            <button type="button" data-action="setFaqCategory" data-args="${dataArgs([sArg(cat.id)])}" class="px-3 py-1 rounded-lg font-medium transition flex items-center space-x-1.5 ${
                 isActive ? 'bg-cyan-700 text-white border border-cyan-400 shadow-sm' : 'bg-slate-900 text-slate-300 hover:bg-slate-700 border border-slate-700/70'
             }">
                 <i aria-hidden="true" class="fa-solid ${cat.icon} text-[11px]"></i>
@@ -5367,7 +5377,7 @@ function renderFaqList() {
         const isOpen = openFaqIds.has(item.id) || !!query;
         return `
             <div class="border ${isOpen ? 'border-cyan-700/60 bg-slate-900/80' : 'border-slate-700/80 bg-slate-900/40'} rounded-xl overflow-hidden transition">
-                <button type="button" onclick="toggleFaqItem(${jsArg(item.id)})" aria-expanded="${isOpen}" aria-controls="faq-answer-${escapeHtml(item.id)}" class="w-full px-4 py-3 text-left flex items-center justify-between gap-3 hover:bg-slate-800/60 transition">
+                <button type="button" data-action="toggleFaqItem" data-args="${dataArgs([sArg(item.id)])}" aria-expanded="${isOpen}" aria-controls="faq-answer-${escapeHtml(item.id)}" class="w-full px-4 py-3 text-left flex items-center justify-between gap-3 hover:bg-slate-800/60 transition">
                     <div class="flex items-center gap-2.5 min-w-0">
                         <span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-semibold text-cyan-300 shrink-0">${escapeHtml(catLabelMap[item.category] || 'FAQ')}</span>
                         <span class="font-semibold text-slate-100 text-xs sm:text-sm">${escapeHtml(item.question)}</span>
@@ -5601,7 +5611,7 @@ document.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     const t = e.target;
     if (!(t instanceof HTMLElement)) return;
-    if (t.matches('[role="button"][onclick]:not(button), th.sortable-th[onclick]')) {
+    if (t.matches('[role="button"][data-action]:not(button), th.sortable-th[data-action]')) {
         e.preventDefault();
         t.click();
     }
@@ -5915,7 +5925,7 @@ function renderScopePicker(containerId, selectedIds) {
     const sel = new Set(selectedIds || []);
     const boxes = allCustomers.map(c => `
         <label class="flex items-center gap-2 px-2 py-1 hover:bg-slate-800 rounded cursor-pointer">
-            <input type="checkbox" value="${intArg(c.id)}" ${sel.has(c.id) ? 'checked' : ''} onchange="updateScopeSummary(${jsArg(containerId)})">
+            <input type="checkbox" value="${intArg(c.id)}" ${sel.has(c.id) ? 'checked' : ''} data-action-change="updateScopeSummary" data-args-change="${dataArgs([sArg(containerId)])}">
             <span class="font-mono text-cyan-300">${escapeHtml(c.code)}</span> <span class="text-slate-400 truncate">${escapeHtml(c.name)}</span>
         </label>`).join('');
     el.innerHTML = `<details class="bg-slate-900 border border-slate-700 rounded-lg text-slate-200">
@@ -5989,3 +5999,182 @@ async function saveUserEdit() {
     closeUserEditModal();
     await loadSecurityTab();
 }
+
+// =============================================================================
+// DELEGATED UI ACTIONS (replaces inline on* handlers so the CSP can drop 'unsafe-inline' from script-src)
+// Markup carries data-action (click) or data-action-change / -input / -submit / -keydown, naming the handler,
+// plus an optional JSON array in data-args (or data-args-<event>). Only names registered below can run. The few
+// multi-step handlers read this.event / this.el.
+// =============================================================================
+const UI_ACTIONS = {
+    addPromptParamRow,
+    askAssistantAboutRun,
+    cancelActiveModalRun,
+    cancelJobFromRow,
+    cancelRunById,
+    checkScriptSyntax,
+    clearHistory,
+    clearNewApiKeyBanner,
+    clearShortCodeFilter,
+    closeAboutModal,
+    closeAssistant,
+    closeAuthModal,
+    closeCredentialModal,
+    closeCustomerModal,
+    closeJobChangesModal,
+    closeLicenseModal,
+    closeLogModal,
+    closeModal,
+    closeRevealSecretModal,
+    closeRotateSecretModal,
+    closeRunPromptModal,
+    closeUserEditModal,
+    copyNewApiKey,
+    copyRevealedSecret,
+    decideChangeRequest,
+    deleteCredential,
+    deleteCustomer,
+    deleteHolidayDate,
+    deleteJob,
+    deleteMaintenanceWindow,
+    deleteQueue,
+    deleteSsoMapping,
+    deleteUser,
+    deleteVariable,
+    downloadDoc,
+    editJob,
+    expandAllFaqs,
+    exportAuditCsv,
+    exportRunLedgerCsv,
+    fillWinScpTemplate,
+    filterJobs,
+    goToScriptLine,
+    handleAddHolidayDate,
+    handleApplyLicense,
+    handleChangePassword,
+    handleCreateApiKey,
+    handleCreateMaintenanceWindow,
+    handleCreateQueue,
+    handleCreateSsoMapping,
+    handleCreateUser,
+    handleFormSubmit,
+    handleLogin,
+    handleLogout,
+    handleRevealSecret,
+    handleRotateSecret,
+    handleSaveCredential,
+    handleSaveCustomer,
+    handleSaveVariable,
+    jumpToStep,
+    loadAuditLogs,
+    loadIsolationReport,
+    loadJobs,
+    loadRuns,
+    loadSecurityTab,
+    loadVideoTutorial,
+    newAssistantChat,
+    onCredTypeChange,
+    onJobCustomerChange,
+    onLoginProviderChange,
+    onRunButtonClick,
+    onUserProviderChange,
+    openAboutModal,
+    openAssistant,
+    openAuthModal,
+    openChangeRequests,
+    openCreateModal,
+    openCredentialModal,
+    openCustomerModal,
+    openDeletedJobs,
+    openJobHistory,
+    openLicenseModal,
+    openRevealSecretModal,
+    openRotateSecretModal,
+    openUserEditModal,
+    pageAuditLogs,
+    promptNewHolidayCalendar,
+    pruneRunsNow,
+    renderFaqList,
+    renderSelectedHolidayCalendar,
+    renderShortCodeMenuItems,
+    restartVideo,
+    restoreJobVersion,
+    revokeApiKey,
+    rotateApiKey,
+    saveUserEdit,
+    scanMissedJobs,
+    scrollToFaqSection,
+    seekVideo,
+    seekVideoByKey,
+    selectAllShortCodes,
+    selectOnlyShortCode,
+    sendAssistantMessage,
+    setFaqCategory,
+    setVideoSpeed,
+    setWeekdayPreset,
+    sortJobsBy,
+    sortRunsBy,
+    submitRunWithPrompts,
+    switchTab,
+    testJobAlertEmail,
+    testJobAlertSms,
+    toggleArchiveAction,
+    toggleCustomerPause,
+    toggleFaqItem,
+    toggleJob,
+    toggleMaintenanceWindow,
+    toggleMaintenanceWindowFields,
+    toggleQueuePause,
+    toggleRevealedSecret,
+    toggleScriptSource,
+    toggleShortCodeMenu,
+    toggleShortCodeSelection,
+    toggleStrictAuthMode,
+    toggleVideoPlay,
+    toggleVideoSound,
+    updateSchedulePlaceholder,
+    updateScopeSummary,
+    updateScriptSourceLabels,
+    verifyAuditChain,
+    viewChangeRequest,
+    viewJobVersion,
+    viewRunLog,
+    wrapEnvKeyWithDpapi,
+    stopThenOpenAbout() { this.event.stopPropagation(); openAboutModal(); },
+    filterCustomerAndShowJobs(custId) { selectCustomerFilter(custId); switchTab('jobs'); },
+    playMasterVideo() { loadVideoTutorial('master_all'); if (!isVideoPlaying) toggleVideoPlay(); },
+    removeParentElement() { if (this.el.parentElement) this.el.parentElement.remove(); },
+    syncChangeApproveButton() { document.getElementById('change-approve-btn').disabled = !this.el.checked; },
+    printPage() { window.print(); },
+};
+
+(function installUiActionDelegation() {
+    const events = { click: ['data-action', 'data-args'], change: ['data-action-change', 'data-args-change'],
+        input: ['data-action-input', 'data-args-input'], submit: ['data-action-submit', 'data-args-submit'],
+        keydown: ['data-action-keydown', 'data-args-keydown'] };
+    Object.keys(events).forEach((type) => {
+        const [actionAttr, argsAttr] = events[type];
+        // On the root element (not document) so a handler's stopPropagation still keeps document listeners
+        // from seeing the event, as the inline handlers did.
+        (document.documentElement || document).addEventListener(type, (event) => {
+            let el = event.target instanceof Element ? event.target.closest('[' + actionAttr + ']') : null;
+            while (el) {
+                const name = el.getAttribute(actionAttr);
+                const fn = Object.prototype.hasOwnProperty.call(UI_ACTIONS, name) ? UI_ACTIONS[name] : null;
+                if (fn) {
+                    let args = [];
+                    try { args = JSON.parse(el.getAttribute(argsAttr) || '[]'); } catch (e) { args = []; }
+                    args = args.map((a) => (a === '$event' ? event : a === '$this' ? el : a));
+                    // handlers that read event.currentTarget expect the element that carries the action
+                    Object.defineProperty(event, 'currentTarget', { value: el, configurable: true });
+                    const result = fn.apply({ event, el }, args);
+                    if (result === false) event.preventDefault();
+                } else {
+                    console.error('No UI action registered for', name);
+                }
+                if (event.cancelBubble) break;
+                el = el.parentElement ? el.parentElement.closest('[' + actionAttr + ']') : null;
+            }
+        });
+    });
+})();

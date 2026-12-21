@@ -230,7 +230,7 @@ def test_security_headers():
     page = client.get("/")
     csp = page.headers.get("content-security-policy", "")
     check("page has a content security policy", "default-src 'self'" in csp and "frame-ancestors 'none'" in csp and "object-src 'none'" in csp, csp)
-    check("no outside host may serve scripts", "script-src 'self' 'unsafe-inline';" in csp, csp)
+    check("no outside host may serve scripts", "script-src 'self';" in csp, csp)
     check("the policy names no outside host at all (Font Awesome is served from here)",
           "https://" not in csp and "http://" not in csp, csp)
     check("the page may only connect back to this server (no WebSocket to any host)",

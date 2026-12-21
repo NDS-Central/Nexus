@@ -70,12 +70,12 @@ ALLOWED_MOUSE_ONLY = []
 CLICKABLE_JS = """
 (() => {
   const bad = [];
-  document.querySelectorAll('[onclick]').forEach(el => {
+  document.querySelectorAll('[data-action]').forEach(el => {
     if (el.offsetParent === null && getComputedStyle(el).position !== 'fixed') return;
     const native = ['A','BUTTON','INPUT','SELECT','TEXTAREA','SUMMARY'].includes(el.tagName);
     if (native || el.tabIndex >= 0) return;
     if (el.closest('button,a[href],select,[tabindex="0"]')) return;
-    bad.push(el.getAttribute('onclick').slice(0,60));
+    bad.push(el.getAttribute('data-action').slice(0,60));
   });
   return bad;
 })()
@@ -265,10 +265,10 @@ async def run_browser_checks(debug_port, base_url, res):
         # ---- 2b. a table that redraws itself must not take the keyboard position away ----
         await ev("switchTab('jobs'); 1")
         await asyncio.sleep(1.5)
-        await ev("(()=>{const b=document.querySelector('#jobs-table-body tr[data-row-key] button[onclick^=\"openJobHistory\"]'); if(b) b.focus(); return 1})()")
+        await ev("(()=>{const b=document.querySelector('#jobs-table-body tr[data-row-key] button[data-action=\"openJobHistory\"]'); if(b) b.focus(); return 1})()")
         before_key = await ev("(()=>{const r=document.activeElement&&document.activeElement.closest('[data-row-key]');return r?r.getAttribute('data-row-key'):null})()")
         await ev("lastJobsPayloadText=''; filterJobs(); 1")
-        after = await ev("(()=>{const e=document.activeElement,r=e&&e.closest('[data-row-key]');return r?[r.getAttribute('data-row-key'),e.getAttribute('onclick')||'']:null})()")
+        after = await ev("(()=>{const e=document.activeElement,r=e&&e.closest('[data-row-key]');return r?[r.getAttribute('data-row-key'),e.getAttribute('data-action')||'']:null})()")
         res.check(bool(before_key) and bool(after) and after[0] == before_key and "openJobHistory" in after[1],
                   "keyboard focus stays on the same row control when the jobs table is redrawn", f"before={before_key} after={after}")
         await ev("loadJobs(false, true).then(()=>1)")

@@ -19,13 +19,13 @@
     <header class="bg-slate-800 border-b border-slate-700 sticky top-0 z-30 shadow-md">
         <div class="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2">
             <div class="flex items-center space-x-3">
-                <button type="button" id="nav-logo-home" onclick="switchTab('jobs')" aria-label="NexusOrchestrator: go to Jobs" class="bg-indigo-600 hover:bg-indigo-500 text-white p-2.5 rounded-lg shadow-md flex items-center justify-center">
+                <button type="button" id="nav-logo-home" data-action="switchTab" data-args='["jobs"]' aria-label="NexusOrchestrator: go to Jobs" class="bg-indigo-600 hover:bg-indigo-500 text-white p-2.5 rounded-lg shadow-md flex items-center justify-center">
                     <i aria-hidden="true" class="fa-solid fa-network-wired text-xl"></i>
                 </button>
                 <div>
                     <div class="flex items-center space-x-2">
                         <h1 class="font-bold text-lg text-white tracking-wide">NexusOrchestrator</h1>
-                        <button type="button" id="nav-version-badge" onclick="event.stopPropagation(); openAboutModal();" class="min-h-[24px] min-w-[24px] px-2 py-0.5 rounded-full bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-700/80 text-indigo-300 font-mono text-[11px] font-semibold transition" title="About NexusOrchestrator &amp; Version History">v2.4.0</button>
+                        <button type="button" id="nav-version-badge" data-action="stopThenOpenAbout" class="min-h-[24px] min-w-[24px] px-2 py-0.5 rounded-full bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-700/80 text-indigo-300 font-mono text-[11px] font-semibold transition" title="About NexusOrchestrator &amp; Version History">v2.4.0</button>
                     </div>
                     <p class="text-[11px] text-slate-400 hidden sm:block">Enterprise Queues • Customer Folders • Encrypted Vault • Multi-Cloud</p>
                 </div>
@@ -39,20 +39,20 @@
                 <span id="db-type-badge" class="px-2.5 py-1 rounded-full bg-blue-900/60 text-blue-300 border border-blue-700 font-medium hidden lg:inline-flex">
                     <i aria-hidden="true" class="fa-solid fa-database mr-1.5 mt-0.5"></i> <span id="db-name">DB</span>
                 </span>
-                <button onclick="openAuthModal()" id="rbac-user-btn" class="px-2.5 py-1.5 rounded-lg bg-slate-700/90 hover:bg-slate-600 border border-slate-600 text-slate-200 transition font-medium flex items-center" title="Sign in, sign out or change your password">
+                <button data-action="openAuthModal" id="rbac-user-btn" class="px-2.5 py-1.5 rounded-lg bg-slate-700/90 hover:bg-slate-600 border border-slate-600 text-slate-200 transition font-medium flex items-center" title="Sign in, sign out or change your password">
                     <i aria-hidden="true" class="fa-solid fa-user-shield mr-1.5 text-emerald-400"></i>
                     <span id="current-user-label">Sign in</span>
                 </button>
-                <button onclick="switchTab('help')" class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 transition font-medium hidden sm:flex items-center">
+                <button data-action="switchTab" data-args='["help"]' class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 transition font-medium hidden sm:flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-circle-question mr-1.5 text-indigo-400"></i> Help &amp; Videos
                 </button>
-                <button onclick="openAboutModal()" class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 transition font-medium hidden md:flex items-center" title="About &amp; Version Info">
+                <button data-action="openAboutModal" class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 transition font-medium hidden md:flex items-center" title="About &amp; Version Info">
                     <i aria-hidden="true" class="fa-solid fa-circle-info mr-1.5 text-cyan-400"></i> About
                 </button>
-                <a href="#" onclick="return downloadDoc(event, '/api/docs/pdf', 'NexusOrchestrator_User_Guide.pdf')" class="px-2.5 py-1.5 rounded-lg bg-emerald-700/80 hover:bg-emerald-600 text-emerald-100 transition font-medium hidden xl:flex items-center" title="Download User Manual PDF">
+                <a href="#" data-action="downloadDoc" data-args='["$event", "/api/docs/pdf", "NexusOrchestrator_User_Guide.pdf"]' class="px-2.5 py-1.5 rounded-lg bg-emerald-700/80 hover:bg-emerald-600 text-emerald-100 transition font-medium hidden xl:flex items-center" title="Download User Manual PDF">
                     <i aria-hidden="true" class="fa-solid fa-file-pdf mr-1.5"></i> PDF Manual
                 </a>
-                <button id="btn-new-job-header" data-requires="manage_jobs" onclick="openCreateModal()" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow-md transition flex items-center">
+                <button id="btn-new-job-header" data-requires="manage_jobs" data-action="openCreateModal" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow-md transition flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-plus mr-1.5"></i> New Job
                 </button>
             </div>
@@ -83,11 +83,11 @@
                 <i aria-hidden="true" class="fa-solid fa-screwdriver-wrench text-amber-400 animate-pulse"></i>
                 <span id="active-maintenance-text">Active Maintenance / Blackout Window</span>
             </div>
-            <button type="button" onclick="switchTab('orchestration')" class="px-2.5 py-1 rounded-lg bg-amber-800/80 hover:bg-amber-700 text-amber-100 font-semibold text-[11px]">Manage Blackout Windows</button>
+            <button type="button" data-action="switchTab" data-args='["orchestration"]' class="px-2.5 py-1 rounded-lg bg-amber-800/80 hover:bg-amber-700 text-amber-100 font-semibold text-[11px]">Manage Blackout Windows</button>
         </div>
         <!-- Metric Cards -->
         <div class="grid grid-cols-2 lg:grid-cols-5 gap-3">
-            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition" onclick="switchTab('jobs')" role="button" tabindex="0">
+            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition" data-action="switchTab" data-args='["jobs"]' role="button" tabindex="0">
                 <div class="flex items-center justify-between text-slate-400 mb-1">
                     <span class="text-[11px] uppercase font-semibold tracking-wider">Jobs (Active / Paused)</span>
                     <i aria-hidden="true" class="fa-solid fa-list-check text-indigo-400"></i>
@@ -98,7 +98,7 @@
                 </div>
             </div>
 
-            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition" onclick="switchTab('customers')" role="button" tabindex="0">
+            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition" data-action="switchTab" data-args='["customers"]' role="button" tabindex="0">
                 <div class="flex items-center justify-between text-slate-400 mb-1">
                     <span class="text-[11px] uppercase font-semibold tracking-wider">Customer Folders</span>
                     <i aria-hidden="true" class="fa-solid fa-folder-tree text-cyan-400"></i>
@@ -109,7 +109,7 @@
                 </div>
             </div>
 
-            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition" onclick="switchTab('orchestration')" role="button" tabindex="0">
+            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition" data-action="switchTab" data-args='["orchestration"]' role="button" tabindex="0">
                 <div class="flex items-center justify-between text-slate-400 mb-1">
                     <span class="text-[11px] uppercase font-semibold tracking-wider">Batch Queues</span>
                     <i aria-hidden="true" class="fa-solid fa-layer-group text-purple-400"></i>
@@ -120,7 +120,7 @@
                 </div>
             </div>
 
-            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition" onclick="switchTab('runs')" role="button" tabindex="0">
+            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition" data-action="switchTab" data-args='["runs"]' role="button" tabindex="0">
                 <div class="flex items-center justify-between text-slate-400 mb-1">
                     <span class="text-[11px] uppercase font-semibold tracking-wider">Runs &amp; Recovery</span>
                     <i aria-hidden="true" class="fa-solid fa-bolt text-amber-400"></i>
@@ -131,7 +131,7 @@
                 </div>
             </div>
 
-            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition col-span-2 lg:col-span-1" onclick="switchTab('security')" role="button" tabindex="0">
+            <div class="bg-slate-800 border border-slate-700/80 rounded-xl p-3.5 shadow-sm cursor-pointer hover:border-slate-600 transition col-span-2 lg:col-span-1" data-action="switchTab" data-args='["security"]' role="button" tabindex="0">
                 <div class="flex items-center justify-between text-slate-400 mb-1">
                     <span class="text-[11px] uppercase font-semibold tracking-wider">Encrypted Vault</span>
                     <i aria-hidden="true" class="fa-solid fa-vault text-emerald-400"></i>
@@ -148,22 +148,22 @@
 
         <!-- Navigation Tabs -->
         <div class="flex overflow-x-auto border-b border-slate-700 space-x-5 text-xs sm:text-sm font-medium whitespace-nowrap">
-            <button id="tab-jobs-btn" onclick="switchTab('jobs')" aria-current="page" class="pb-3 border-b-2 border-indigo-500 text-indigo-400 flex items-center">
+            <button id="tab-jobs-btn" data-action="switchTab" data-args='["jobs"]' aria-current="page" class="pb-3 border-b-2 border-indigo-500 text-indigo-400 flex items-center">
                 <i aria-hidden="true" class="fa-solid fa-gear mr-1.5"></i> Jobs &amp; Folders (<span id="jobs-count-tab">0</span>)
             </button>
-            <button id="tab-runs-btn" onclick="switchTab('runs')" class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
+            <button id="tab-runs-btn" data-action="switchTab" data-args='["runs"]' class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
                 <i aria-hidden="true" class="fa-solid fa-receipt mr-1.5"></i> Execution History
             </button>
-            <button id="tab-customers-btn" onclick="switchTab('customers')" class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
+            <button id="tab-customers-btn" data-action="switchTab" data-args='["customers"]' class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
                 <i aria-hidden="true" class="fa-solid fa-folder-open mr-1.5 text-cyan-400"></i> Customers &amp; Defaults
             </button>
-            <button id="tab-orchestration-btn" onclick="switchTab('orchestration')" class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
+            <button id="tab-orchestration-btn" data-action="switchTab" data-args='["orchestration"]' class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
                 <i aria-hidden="true" class="fa-solid fa-layer-group mr-1.5 text-purple-400"></i> Queues, Holidays, Blackouts &amp; Vars
             </button>
-            <button id="tab-security-btn" onclick="switchTab('security')" class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
+            <button id="tab-security-btn" data-action="switchTab" data-args='["security"]' class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
                 <i aria-hidden="true" class="fa-solid fa-shield-halved mr-1.5 text-emerald-400"></i> Vault &amp; Access Control
             </button>
-            <button id="tab-help-btn" onclick="switchTab('help')" class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
+            <button id="tab-help-btn" data-action="switchTab" data-args='["help"]' class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center">
                 <i aria-hidden="true" class="fa-solid fa-circle-question mr-1.5 text-indigo-400"></i> Help &amp; Videos
             </button>
         </div>
@@ -175,18 +175,18 @@
             <!-- Job changes waiting for a second person's approval -->
             <div id="job-approval-banner" class="hidden bg-amber-950/60 border border-amber-600/60 rounded-xl p-3 flex items-center justify-between flex-wrap gap-2 text-xs text-amber-100">
                 <div><i aria-hidden="true" class="fa-solid fa-user-check mr-1.5 text-amber-300"></i><span id="job-approval-banner-text"></span></div>
-                <button type="button" onclick="openChangeRequests()" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium">Review changes</button>
+                <button type="button" data-action="openChangeRequests" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium">Review changes</button>
             </div>
             <!-- Customer Folder Pills Bar -->
             <div class="bg-slate-800/70 border border-slate-700/80 rounded-xl p-3 flex items-center justify-between flex-wrap gap-2">
                 <div class="flex items-center flex-wrap gap-1.5 text-xs" id="customer-folder-pills">
-                    <button onclick="clearShortCodeFilter('job')" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-medium">All Folders</button>
+                    <button data-action="clearShortCodeFilter" data-args='["job"]' class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-medium">All Folders</button>
                 </div>
                 <div class="flex items-center space-x-3">
                     <span class="text-[11px] text-slate-400 hidden sm:inline" title="Click one or multiple client folders to combine filters">
                         <i aria-hidden="true" class="fa-solid fa-hand-pointer mr-1 text-slate-400"></i>Click 1 or multiple clients to filter
                     </span>
-                    <button data-requires="manage_customers" onclick="openCustomerModal()" class="text-xs text-cyan-400 hover:text-cyan-300 font-medium flex items-center">
+                    <button data-requires="manage_customers" data-action="openCustomerModal" class="text-xs text-cyan-400 hover:text-cyan-300 font-medium flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-folder-plus mr-1"></i> + Customer Folder
                     </button>
                 </div>
@@ -194,11 +194,11 @@
 
             <div class="flex items-center justify-between flex-wrap gap-2">
                 <div class="flex items-center flex-wrap gap-2">
-                    <input type="text" id="job-search" placeholder="Search jobs, short codes, servers, scripts..." oninput="filterJobs()" class="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 w-60">
+                    <input type="text" id="job-search" placeholder="Search jobs, short codes, servers, scripts..." data-action-input="filterJobs" class="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 w-60">
 
                     <!-- Multi-Select Short Code Filter Dropdown -->
                     <div class="relative" id="job-shortcode-filter-wrap">
-                        <button type="button" id="job-shortcode-btn" onclick="toggleShortCodeMenu('job', event)" class="bg-slate-800 border border-slate-700 hover:border-cyan-500/70 rounded-lg px-3 py-1.5 text-xs text-slate-200 flex items-center transition">
+                        <button type="button" id="job-shortcode-btn" data-action="toggleShortCodeMenu" data-args='["job", "$event"]' class="bg-slate-800 border border-slate-700 hover:border-cyan-500/70 rounded-lg px-3 py-1.5 text-xs text-slate-200 flex items-center transition">
                             <i aria-hidden="true" class="fa-solid fa-tags mr-1.5 text-cyan-400"></i>
                             <span id="job-shortcode-btn-label">Short Codes: All</span>
                             <i aria-hidden="true" class="fa-solid fa-chevron-down ml-2 text-[10px] text-slate-400"></i>
@@ -207,21 +207,21 @@
                             <div class="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800">
                                 <span class="text-[11px] font-semibold text-slate-300">Filter by Short Code(s)</span>
                                 <div class="space-x-2 text-[11px]">
-                                    <button type="button" onclick="selectAllShortCodes('job')" class="text-cyan-400 hover:text-cyan-300">Check All</button>
+                                    <button type="button" data-action="selectAllShortCodes" data-args='["job"]' class="text-cyan-400 hover:text-cyan-300">Check All</button>
                                     <span class="text-slate-600">|</span>
-                                    <button type="button" onclick="clearShortCodeFilter('job')" class="text-slate-400 hover:text-white">Clear</button>
+                                    <button type="button" data-action="clearShortCodeFilter" data-args='["job"]' class="text-slate-400 hover:text-white">Clear</button>
                                 </div>
                             </div>
-                            <input type="text" id="job-shortcode-search" placeholder="Search code or client name..." oninput="renderShortCodeMenuItems('job')" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-cyan-500">
+                            <input type="text" id="job-shortcode-search" placeholder="Search code or client name..." data-action-input="renderShortCodeMenuItems" data-args-input='["job"]' class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-cyan-500">
                             <div id="job-shortcode-list" class="max-h-56 overflow-y-auto space-y-1 pr-0.5"></div>
                         </div>
                     </div>
 
-                    <select id="job-queue-filter" aria-label="Filter jobs by queue" onchange="filterJobs()" class="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500">
+                    <select id="job-queue-filter" aria-label="Filter jobs by queue" data-action-change="filterJobs" class="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500">
                         <option value="">All Batch Queues</option>
                     </select>
 
-                    <select id="job-status-filter" aria-label="Filter jobs by status" onchange="filterJobs()" class="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500">
+                    <select id="job-status-filter" aria-label="Filter jobs by status" data-action-change="filterJobs" class="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500">
                         <option value="">All Job States</option>
                         <option value="running">Running Now</option>
                         <option value="queued">Waiting / Queued</option>
@@ -232,14 +232,14 @@
                     </select>
                 </div>
                 <div class="flex items-center space-x-3">
-                    <button type="button" id="btn-change-requests" onclick="openChangeRequests()" title="Change requests: waiting, approved, rejected and withdrawn; history of deleted jobs" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-amber-500/60 text-xs text-amber-200 flex items-center">
+                    <button type="button" id="btn-change-requests" data-action="openChangeRequests" title="Change requests: waiting, approved, rejected and withdrawn; history of deleted jobs" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-amber-500/60 text-xs text-amber-200 flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-user-check mr-1.5"></i> Change requests
                         <span id="change-requests-count" class="hidden ml-1.5 px-1.5 rounded-full bg-amber-600 text-white text-[10px] font-bold" aria-label="waiting for approval"></span>
                     </button>
-                    <button data-requires="operate" onclick="scanMissedJobs()" title="Scan for jobs missed during server downtime" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-amber-500/60 text-xs text-amber-300 flex items-center">
+                    <button data-requires="operate" data-action="scanMissedJobs" title="Scan for jobs missed during server downtime" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-amber-500/60 text-xs text-amber-300 flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-clock-rotate-left mr-1.5"></i> Check Missed Runs
                     </button>
-                    <button onclick="loadJobs()" class="text-xs text-slate-400 hover:text-white flex items-center">
+                    <button data-action="loadJobs" class="text-xs text-slate-400 hover:text-white flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-rotate-right mr-1.5"></i> Refresh
                     </button>
                 </div>
@@ -254,25 +254,25 @@
                     <table class="w-full text-left text-sm">
                         <thead class="bg-slate-800/80 text-xs uppercase text-slate-400 border-b border-slate-700">
                             <tr>
-                                <th onclick="sortJobsBy('code')" tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Client Short Code">
+                                <th data-action="sortJobsBy" data-args='["code"]' tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Client Short Code">
                                     Short Code <i id="job-sort-icon-code" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortJobsBy('name')" tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Job Name">
+                                <th data-action="sortJobsBy" data-args='["name"]' tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Job Name">
                                     Job <i id="job-sort-icon-name" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortJobsBy('type_target')" tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Script Type & Target Server">
+                                <th data-action="sortJobsBy" data-args='["type_target"]' tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Script Type & Target Server">
                                     Type &amp; Target <i id="job-sort-icon-type_target" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortJobsBy('queue')" tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Batch Queue">
+                                <th data-action="sortJobsBy" data-args='["queue"]' tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Batch Queue">
                                     Batch Queue <i id="job-sort-icon-queue" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortJobsBy('schedule')" tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Schedule">
+                                <th data-action="sortJobsBy" data-args='["schedule"]' tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Schedule">
                                     Schedule &amp; Days <i id="job-sort-icon-schedule" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortJobsBy('next_run')" tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Next Scheduled Run">
+                                <th data-action="sortJobsBy" data-args='["next_run"]' tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Next Scheduled Run">
                                     Next Run <i id="job-sort-icon-next_run" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortJobsBy('status')" tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Job Status (Running / Waiting / Last Result)">
+                                <th data-action="sortJobsBy" data-args='["status"]' tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap" title="Sort by Job Status (Running / Waiting / Last Result)">
                                     Status <i id="job-sort-icon-status" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
                                 <th class="sticky-actions-th px-3 py-3 font-semibold text-right whitespace-nowrap">Actions</th>
@@ -298,7 +298,7 @@
                 <div class="flex items-center flex-wrap gap-2">
                     <!-- Multi-Select Short Code Filter Dropdown for Runs -->
                     <div class="relative" id="run-shortcode-filter-wrap">
-                        <button type="button" id="run-shortcode-btn" onclick="toggleShortCodeMenu('run', event)" class="bg-slate-800 border border-slate-700 hover:border-cyan-500/70 rounded-lg px-3 py-1.5 text-xs text-slate-200 flex items-center transition">
+                        <button type="button" id="run-shortcode-btn" data-action="toggleShortCodeMenu" data-args='["run", "$event"]' class="bg-slate-800 border border-slate-700 hover:border-cyan-500/70 rounded-lg px-3 py-1.5 text-xs text-slate-200 flex items-center transition">
                             <i aria-hidden="true" class="fa-solid fa-tags mr-1.5 text-cyan-400"></i>
                             <span id="run-shortcode-btn-label">Short Codes: All</span>
                             <i aria-hidden="true" class="fa-solid fa-chevron-down ml-2 text-[10px] text-slate-400"></i>
@@ -307,17 +307,17 @@
                             <div class="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800">
                                 <span class="text-[11px] font-semibold text-slate-300">Filter Runs by Short Code(s)</span>
                                 <div class="space-x-2 text-[11px]">
-                                    <button type="button" onclick="selectAllShortCodes('run')" class="text-cyan-400 hover:text-cyan-300">Check All</button>
+                                    <button type="button" data-action="selectAllShortCodes" data-args='["run"]' class="text-cyan-400 hover:text-cyan-300">Check All</button>
                                     <span class="text-slate-600">|</span>
-                                    <button type="button" onclick="clearShortCodeFilter('run')" class="text-slate-400 hover:text-white">Clear</button>
+                                    <button type="button" data-action="clearShortCodeFilter" data-args='["run"]' class="text-slate-400 hover:text-white">Clear</button>
                                 </div>
                             </div>
-                            <input type="text" id="run-shortcode-search" placeholder="Search code or client name..." oninput="renderShortCodeMenuItems('run')" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-cyan-500">
+                            <input type="text" id="run-shortcode-search" placeholder="Search code or client name..." data-action-input="renderShortCodeMenuItems" data-args-input='["run"]' class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-cyan-500">
                             <div id="run-shortcode-list" class="max-h-56 overflow-y-auto space-y-1 pr-0.5"></div>
                         </div>
                     </div>
 
-                    <select id="run-status-filter" aria-label="Filter runs by status" onchange="loadRuns()" class="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500">
+                    <select id="run-status-filter" aria-label="Filter runs by status" data-action-change="loadRuns" class="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500">
                         <option value="">All Statuses</option>
                         <option value="queued">Queued (Waiting in Batch Queue)</option>
                         <option value="running">Running</option>
@@ -333,13 +333,13 @@
                     <span id="runs-retention-summary" class="text-[11px] text-slate-400 hidden lg:inline">
                         <i aria-hidden="true" class="fa-solid fa-recycle mr-1 text-cyan-400"></i>Retention: 30d / 200 runs per job
                     </span>
-                    <button data-requires="operate purge_run_history" onclick="pruneRunsNow()" title="Immediately prune finished logs older than retention days or beyond max run iterations" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-cyan-500/70 text-xs text-cyan-300 flex items-center">
+                    <button data-requires="operate purge_run_history" data-action="pruneRunsNow" title="Immediately prune finished logs older than retention days or beyond max run iterations" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-cyan-500/70 text-xs text-cyan-300 flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-recycle mr-1.5"></i> Enforce Retention
                     </button>
-                    <button data-requires="purge_run_history" onclick="clearHistory()" class="text-xs text-rose-400 hover:text-rose-300 flex items-center">
+                    <button data-requires="purge_run_history" data-action="clearHistory" class="text-xs text-rose-400 hover:text-rose-300 flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-broom mr-1.5"></i> Clear Finished Logs
                     </button>
-                    <button onclick="loadRuns()" class="text-xs text-slate-400 hover:text-white flex items-center">
+                    <button data-action="loadRuns" class="text-xs text-slate-400 hover:text-white flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-rotate-right mr-1.5"></i> Refresh Runs
                     </button>
                 </div>
@@ -352,31 +352,31 @@
                     <table class="w-full text-left text-sm">
                         <thead class="bg-slate-800/80 text-xs uppercase text-slate-400 border-b border-slate-700">
                             <tr>
-                                <th onclick="sortRunsBy('id')" tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
+                                <th data-action="sortRunsBy" data-args='["id"]' tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
                                     Run <i id="run-sort-icon-id" class="fa-solid fa-sort-down sort-icon ml-1 text-indigo-400"></i>
                                 </th>
-                                <th onclick="sortRunsBy('code')" tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
+                                <th data-action="sortRunsBy" data-args='["code"]' tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
                                     Short Code <i id="run-sort-icon-code" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortRunsBy('job')" tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
+                                <th data-action="sortRunsBy" data-args='["job"]' tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
                                     Job <i id="run-sort-icon-job" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortRunsBy('trigger')" tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
+                                <th data-action="sortRunsBy" data-args='["trigger"]' tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
                                     Trigger <i id="run-sort-icon-trigger" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortRunsBy('queue')" tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
+                                <th data-action="sortRunsBy" data-args='["queue"]' tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
                                     Queue &amp; Server <i id="run-sort-icon-queue" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortRunsBy('status')" tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
+                                <th data-action="sortRunsBy" data-args='["status"]' tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
                                     Status <i id="run-sort-icon-status" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortRunsBy('started')" tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
+                                <th data-action="sortRunsBy" data-args='["started"]' tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
                                     Started <i id="run-sort-icon-started" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortRunsBy('duration')" tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
+                                <th data-action="sortRunsBy" data-args='["duration"]' tabindex="0" class="sortable-th px-4 py-3 font-semibold whitespace-nowrap">
                                     Duration <i id="run-sort-icon-duration" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
-                                <th onclick="sortRunsBy('exit_code')" tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap">
+                                <th data-action="sortRunsBy" data-args='["exit_code"]' tabindex="0" class="sortable-th px-3 py-3 font-semibold whitespace-nowrap">
                                     Exit <i id="run-sort-icon-exit_code" class="fa-solid fa-sort sort-icon ml-1 text-slate-400"></i>
                                 </th>
                                 <th class="sticky-actions-th px-3 py-3 font-semibold text-right whitespace-nowrap">Console</th>
@@ -401,7 +401,7 @@
                         Organize jobs per customer (plus the built-in <b>Generic / Internal Support</b> folder). Define default paths, default domain permissions, default server names,queues, and variables once at the customer level.
                     </p>
                 </div>
-                <button data-requires="manage_customers" onclick="openCustomerModal()" class="px-3.5 py-2 rounded-xl bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-semibold shadow flex items-center">
+                <button data-requires="manage_customers" data-action="openCustomerModal" class="px-3.5 py-2 rounded-xl bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-semibold shadow flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-plus mr-1.5"></i> New Customer Folder
                 </button>
             </div>
@@ -426,7 +426,7 @@
                         </div>
                     </div>
 
-                    <form data-requires="manage_queues" onsubmit="handleCreateQueue(event)" class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
+                    <form data-requires="manage_queues" data-action-submit="handleCreateQueue" data-args-submit='["$event"]' class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
                         <input type="text" id="q-form-name" required placeholder="Queue Name (e.g. ETL-Serial)" class="sm:col-span-2 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                         <input type="number" id="q-form-conc" aria-label="Max concurrency" required min="1" max="100" value="1" title="Max Concurrency (1 = Single-Thread Serial)" placeholder="Threads (1=Serial)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                         <button type="submit" class="bg-purple-600 hover:bg-purple-500 text-white rounded-lg px-3 py-1.5 font-semibold">+ Add Queue</button>
@@ -447,11 +447,11 @@
                     </div>
 
                     <div class="flex items-center gap-2 text-xs">
-                        <select id="holiday-cal-select" aria-label="Holiday calendar" onchange="renderSelectedHolidayCalendar()" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-slate-200"></select>
-                        <button data-requires="manage_holidays" onclick="promptNewHolidayCalendar()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium">+ Calendar</button>
+                        <select id="holiday-cal-select" aria-label="Holiday calendar" data-action-change="renderSelectedHolidayCalendar" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-slate-200"></select>
+                        <button data-requires="manage_holidays" data-action="promptNewHolidayCalendar" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium">+ Calendar</button>
                     </div>
 
-                    <form data-requires="manage_holidays" onsubmit="handleAddHolidayDate(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
+                    <form data-requires="manage_holidays" data-action-submit="handleAddHolidayDate" data-args-submit='["$event"]' class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
                         <input type="text" id="hol-date-str" required placeholder="YYYY-MM-DD or *-12-25" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
                         <input type="text" id="hol-date-name" required placeholder="Holiday Name" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                         <button type="submit" class="bg-rose-600 hover:bg-rose-500 text-white rounded-lg px-3 py-1.5 font-semibold">+ Add Holiday</button>
@@ -472,10 +472,10 @@
                     </div>
                 </div>
 
-                <form data-requires="manage_holidays" onsubmit="handleCreateMaintenanceWindow(event)" class="space-y-2.5 text-xs bg-slate-900/60 p-3.5 rounded-xl border border-slate-700/70">
+                <form data-requires="manage_holidays" data-action-submit="handleCreateMaintenanceWindow" data-args-submit='["$event"]' class="space-y-2.5 text-xs bg-slate-900/60 p-3.5 rounded-xl border border-slate-700/70">
                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
                         <input type="text" id="mw-form-name" required placeholder="Window Name (e.g. Sun Patching)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
-                        <select id="mw-form-type" aria-label="Maintenance window type" onchange="toggleMaintenanceWindowFields()" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
+                        <select id="mw-form-type" aria-label="Maintenance window type" data-action-change="toggleMaintenanceWindowFields" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                             <option value="weekly">Weekly Recurring</option>
                             <option value="one_time">One-Time Date Range</option>
                         </select>
@@ -515,7 +515,7 @@
                     </div>
                 </div>
 
-                <form data-requires="manage_variables" onsubmit="handleSaveVariable(event)" class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
+                <form data-requires="manage_variables" data-action-submit="handleSaveVariable" data-args-submit='["$event"]' class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
                     <input type="text" id="var-form-key" required placeholder="KEY (e.g. SQL_PROD_SERVER)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
                     <input type="text" id="var-form-val" required placeholder="Value (e.g. sql01.corp.local)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
                     <input type="text" id="var-form-desc" placeholder="Optional description" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
@@ -535,7 +535,7 @@
             <div id="isolation-card" class="hidden bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-3">
                 <div class="flex items-center justify-between flex-wrap gap-3">
                     <h3 class="text-sm font-bold text-white flex items-center"><i aria-hidden="true" class="fa-solid fa-shield-halved mr-2 text-cyan-300"></i>Job isolation <span id="isolation-overall" class="ml-2 px-2 py-0.5 rounded text-[10px] font-semibold"></span></h3>
-                    <button type="button" onclick="loadIsolationReport()" class="px-3 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs">Check again</button>
+                    <button type="button" data-action="loadIsolationReport" class="px-3 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs">Check again</button>
                 </div>
                 <p class="text-xs text-slate-400">A job is code written by whoever can edit jobs. These checks show whether a job on this server could read the vault master key, the sign-in signing key, <code>.env</code> or the database. <span id="isolation-account"></span></p>
                 <div id="isolation-items" class="space-y-2 text-xs"></div>
@@ -550,7 +550,7 @@
                         </h3>
                         <p id="license-message" class="text-xs text-slate-300 mt-1">Loading license status&hellip;</p>
                     </div>
-                    <button type="button" id="btn-license-apply" onclick="openLicenseModal()" class="hidden px-3.5 py-2 rounded-xl bg-amber-700 hover:bg-amber-600 text-white text-xs font-semibold shadow items-center">
+                    <button type="button" id="btn-license-apply" data-action="openLicenseModal" class="hidden px-3.5 py-2 rounded-xl bg-amber-700 hover:bg-amber-600 text-white text-xs font-semibold shadow items-center">
                         <i aria-hidden="true" class="fa-solid fa-pen-to-square mr-1.5"></i> Apply / Replace License Key
                     </button>
                 </div>
@@ -577,10 +577,10 @@
                         </p>
                     </div>
                     <div class="flex items-center gap-2">
-                        <button id="btn-dpapi-wrap-env" onclick="wrapEnvKeyWithDpapi()" class="hidden px-3 py-2 rounded-xl bg-cyan-900/70 hover:bg-cyan-800 border border-cyan-600/70 text-cyan-200 text-xs font-semibold flex items-center" title="Bind ENCRYPTION_MASTER_KEY in .env to this Windows Server via Crypt32 DPAPI">
+                        <button id="btn-dpapi-wrap-env" data-action="wrapEnvKeyWithDpapi" class="hidden px-3 py-2 rounded-xl bg-cyan-900/70 hover:bg-cyan-800 border border-cyan-600/70 text-cyan-200 text-xs font-semibold flex items-center" title="Bind ENCRYPTION_MASTER_KEY in .env to this Windows Server via Crypt32 DPAPI">
                             <i aria-hidden="true" class="fa-solid fa-shield-halved mr-1.5"></i> Bind .env Key with DPAPI
                         </button>
-                        <button data-requires="manage_credentials" onclick="openCredentialModal()" class="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold shadow flex items-center">
+                        <button data-requires="manage_credentials" data-action="openCredentialModal" class="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold shadow flex items-center">
                             <i aria-hidden="true" class="fa-solid fa-key mr-1.5"></i> + Store New Credential
                         </button>
                     </div>
@@ -611,15 +611,15 @@
                             </h3>
                             <p class="text-[11px] text-slate-400">Roles: <b>admin</b> (everything, including users and secret reveal), <b>operator</b> (write and run jobs), <b>job_author</b> (write, not run), <b>job_runner</b> (run, not write), <b>job_approver</b> (approve other people's changes), <b>auditor</b> (read-only plus the audit log), <b>credential_rotator</b> (password rotation only), <b>viewer</b> (read-only).</p>
                         </div>
-                        <button type="button" data-requires="manage_users" onclick="toggleStrictAuthMode()" id="strict-auth-btn" class="px-2.5 py-1 rounded-lg bg-slate-700 text-slate-300 text-[11px] font-semibold">
+                        <button type="button" data-requires="manage_users" data-action="toggleStrictAuthMode" id="strict-auth-btn" class="px-2.5 py-1 rounded-lg bg-slate-700 text-slate-300 text-[11px] font-semibold">
                             Auth Mode: Optional
                         </button>
                     </div>
 
-                    <form data-requires="manage_users" onsubmit="handleCreateUser(event)" class="space-y-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
+                    <form data-requires="manage_users" data-action-submit="handleCreateUser" data-args-submit='["$event"]' class="space-y-2 text-xs bg-slate-900/60 p-3 rounded-xl border border-slate-700/70">
                         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
                             <input type="text" id="u-form-username" required placeholder="Username or DOMAIN\user" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
-                            <select id="u-form-provider" aria-label="User sign-in provider" onchange="onUserProviderChange()" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
+                            <select id="u-form-provider" aria-label="User sign-in provider" data-action-change="onUserProviderChange" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="local">Local Password</option>
                                 <option value="active_directory">Active Directory (SSO)</option>
                                 <option value="oidc">OIDC / Entra ID</option>
@@ -647,7 +647,7 @@
                             <div class="text-xs font-semibold text-cyan-300"><i aria-hidden="true" class="fa-solid fa-building-shield mr-1"></i> Active Directory &amp; OIDC Group / User Role Mappings</div>
                             <span id="sso-status-pill" class="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800 text-[10px]">AD Enabled</span>
                         </div>
-                        <form data-requires="manage_users" onsubmit="handleCreateSsoMapping(event)" class="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs bg-slate-900/60 p-2.5 rounded-xl border border-slate-700/70">
+                        <form data-requires="manage_users" data-action-submit="handleCreateSsoMapping" data-args-submit='["$event"]' class="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs bg-slate-900/60 p-2.5 rounded-xl border border-slate-700/70">
                             <select id="sso-map-type" aria-label="Mapping type" class="sm:col-span-3 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="group">AD / OIDC Group</option>
                                 <option value="user">AD / OIDC User</option>
@@ -667,7 +667,7 @@
 
                     <div class="border-t border-slate-700 pt-3 space-y-2">
                         <div class="text-xs font-semibold text-slate-300">Service API Keys (for Password Rotation &amp; Automation)</div>
-                        <form data-requires="manage_users" onsubmit="handleCreateApiKey(event)" class="flex gap-2 text-xs">
+                        <form data-requires="manage_users" data-action-submit="handleCreateApiKey" data-args-submit='["$event"]' class="flex gap-2 text-xs">
                             <input type="text" id="ak-form-name" required placeholder="Key Name (e.g. AD-Password-Rotator)" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200">
                             <select id="ak-form-role" aria-label="API key role" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="credential_rotator">credential_rotator</option>
@@ -693,7 +693,7 @@
                             </h3>
                             <p class="text-[11px] text-slate-400">Tracks logins, secret reveals, password rotations, job triggers and changes (with old and new values), and permission changes. Each entry is chained to the one before it, so an edited or removed entry can be detected.</p>
                         </div>
-                        <button onclick="loadSecurityTab()" aria-label="Refresh security data" title="Refresh" class="text-xs text-slate-400 hover:text-white"><i aria-hidden="true" class="fa-solid fa-rotate-right"></i></button>
+                        <button data-action="loadSecurityTab" aria-label="Refresh security data" title="Refresh" class="text-xs text-slate-400 hover:text-white"><i aria-hidden="true" class="fa-solid fa-rotate-right"></i></button>
                     </div>
                     <div class="flex flex-wrap items-end gap-2 text-xs">
                         <div>
@@ -712,9 +712,9 @@
                             <label for="audit-filter-to" class="block text-[10px] text-slate-400 mb-0.5">To</label>
                             <input type="date" id="audit-filter-to" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-slate-200">
                         </div>
-                        <button type="button" onclick="loadAuditLogs(0)" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Apply</button>
-                        <button type="button" onclick="exportAuditCsv()" title="Download every matching audit entry as CSV (the filters and dates above apply)" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export audit CSV</button>
-                        <button type="button" onclick="verifyAuditChain()" title="Check that no audit entry was edited or removed. The check itself is recorded." class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-shield-halved mr-1"></i> Verify integrity</button>
+                        <button type="button" data-action="loadAuditLogs" data-args='[0]' class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Apply</button>
+                        <button type="button" data-action="exportAuditCsv" title="Download every matching audit entry as CSV (the filters and dates above apply)" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export audit CSV</button>
+                        <button type="button" data-action="verifyAuditChain" title="Check that no audit entry was edited or removed. The check itself is recorded." class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-shield-halved mr-1"></i> Verify integrity</button>
                     </div>
                     <!-- Run ledger export: a date range keeps the file a usable size (the ledger holds years of runs) -->
                     <div class="flex items-end flex-wrap gap-2 text-xs border-t border-slate-700/60 pt-2">
@@ -727,14 +727,14 @@
                             <label for="ledger-export-to" class="block text-[10px] text-slate-400 mb-0.5">To</label>
                             <input type="date" id="ledger-export-to" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-slate-200">
                         </div>
-                        <button type="button" onclick="exportRunLedgerCsv()" title="Download the permanent record of the runs that finished in this date range as CSV (the last 90 days unless changed)" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export run ledger CSV</button>
+                        <button type="button" data-action="exportRunLedgerCsv" title="Download the permanent record of the runs that finished in this date range as CSV (the last 90 days unless changed)" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200"><i aria-hidden="true" class="fa-solid fa-file-csv mr-1"></i> Export run ledger CSV</button>
                     </div>
-                    <div id="audit-logs-container" class="max-h-96 overflow-y-auto divide-y divide-slate-700/50 text-xs"></div>
+                    <div id="audit-logs-container" tabindex="0" role="region" aria-label="Audit log entries" class="max-h-96 overflow-y-auto divide-y divide-slate-700/50 text-xs"></div>
                     <div class="flex items-center justify-between text-[11px] text-slate-400">
                         <span id="audit-page-info" role="status"></span>
                         <span>
-                            <button type="button" id="audit-page-newer" onclick="pageAuditLogs(-1)" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-40">Newer</button>
-                            <button type="button" id="audit-page-older" onclick="pageAuditLogs(1)" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-40">Older</button>
+                            <button type="button" id="audit-page-newer" data-action="pageAuditLogs" data-args='[-1]' class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-40">Newer</button>
+                            <button type="button" id="audit-page-older" data-action="pageAuditLogs" data-args='[1]' class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-40">Older</button>
                         </span>
                     </div>
                 </div>
@@ -756,19 +756,19 @@
                     </p>
                 </div>
                 <div class="flex items-center flex-wrap gap-2.5">
-                    <button type="button" onclick="scrollToFaqSection()" class="px-4 py-2 rounded-xl bg-cyan-700 hover:bg-cyan-600 text-white font-medium text-xs shadow-lg transition flex items-center">
+                    <button type="button" data-action="scrollToFaqSection" class="px-4 py-2 rounded-xl bg-cyan-700 hover:bg-cyan-600 text-white font-medium text-xs shadow-lg transition flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-comments mr-2 text-sm"></i> Jump to FAQ
                     </button>
-                    <a href="#" onclick="return downloadDoc(event, '/api/docs/video', 'NexusOrchestrator_Complete_Overview.mp4')" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-medium text-xs shadow-lg transition flex items-center">
+                    <a href="#" data-action="downloadDoc" data-args='["$event", "/api/docs/video", "NexusOrchestrator_Complete_Overview.mp4"]' class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-medium text-xs shadow-lg transition flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-film mr-2 text-sm"></i> Download Combined MP4 Video
                     </a>
-                    <a href="#" onclick="return downloadDoc(event, '/api/docs/pdf', 'NexusOrchestrator_User_Guide.pdf')" class="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white font-medium text-xs shadow-lg transition flex items-center">
+                    <a href="#" data-action="downloadDoc" data-args='["$event", "/api/docs/pdf", "NexusOrchestrator_User_Guide.pdf"]' class="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white font-medium text-xs shadow-lg transition flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-file-pdf mr-2 text-sm"></i> Download PDF Manual
                     </a>
-                    <a href="#" onclick="return downloadDoc(event, '/api/docs/sellsheet', 'NexusOrchestrator_Sell_Sheet.pdf')" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs shadow-lg transition flex items-center">
+                    <a href="#" data-action="downloadDoc" data-args='["$event", "/api/docs/sellsheet", "NexusOrchestrator_Sell_Sheet.pdf"]' class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs shadow-lg transition flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-file-lines mr-2 text-sm"></i> Download 1-Page Sell Sheet
                     </a>
-                    <button onclick="window.print()" class="px-3.5 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium text-xs transition flex items-center">
+                    <button data-action="printPage" class="px-3.5 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium text-xs transition flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-print mr-2"></i> Print / Save PDF
                     </button>
                     <a href="/docs" target="_blank" class="px-3.5 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium text-xs transition flex items-center">
@@ -789,7 +789,7 @@
                             <p class="text-xs text-slate-400">Ready to share via Outlook Email, Microsoft Teams, or SharePoint (~6 MB Full HD H.264 + AAC Audio)</p>
                         </div>
                     </div>
-                    <a href="#" onclick="return downloadDoc(event, '/api/docs/video', 'NexusOrchestrator_Complete_Overview.mp4')" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow flex items-center">
+                    <a href="#" data-action="downloadDoc" data-args='["$event", "/api/docs/video", "NexusOrchestrator_Complete_Overview.mp4"]' class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-download mr-2"></i> Download .MP4 File for Management
                     </a>
                 </div>
@@ -813,64 +813,64 @@
                         </div>
                     </div>
                     <div class="flex items-center space-x-2 text-xs">
-                        <button onclick="loadVideoTutorial('master_all'); if (!isVideoPlaying) toggleVideoPlay();" id="vid-btn-master_all" class="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold mr-2">
+                        <button data-action="playMasterVideo" id="vid-btn-master_all" class="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold mr-2">
                             <i aria-hidden="true" class="fa-solid fa-circle-play mr-1"></i> Play All 10 Combined
                         </button>
                         <span class="text-slate-400 mr-1">Speed:</span>
-                        <button onclick="setVideoSpeed(1)" id="spd-1x" class="px-2 py-0.5 rounded bg-indigo-600 text-white font-semibold">1x</button>
-                        <button onclick="setVideoSpeed(1.5)" id="spd-15x" class="px-2 py-0.5 rounded bg-slate-700 text-slate-300 hover:bg-slate-600">1.5x</button>
-                        <button onclick="setVideoSpeed(2)" id="spd-2x" class="px-2 py-0.5 rounded bg-slate-700 text-slate-300 hover:bg-slate-600">2x</button>
+                        <button data-action="setVideoSpeed" data-args='[1]' id="spd-1x" class="px-2 py-0.5 rounded bg-indigo-600 text-white font-semibold">1x</button>
+                        <button data-action="setVideoSpeed" data-args='[1.5]' id="spd-15x" class="px-2 py-0.5 rounded bg-slate-700 text-slate-300 hover:bg-slate-600">1.5x</button>
+                        <button data-action="setVideoSpeed" data-args='[2]' id="spd-2x" class="px-2 py-0.5 rounded bg-slate-700 text-slate-300 hover:bg-slate-600">2x</button>
                     </div>
                 </div>
 
                 <!-- 10 Video Selectors -->
                 <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
-                    <button onclick="loadVideoTutorial('ps1_quickstart')" id="vid-btn-ps1_quickstart" class="p-2.5 rounded-xl border border-indigo-500 bg-indigo-950/40 text-left transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["ps1_quickstart"]' id="vid-btn-ps1_quickstart" class="p-2.5 rounded-xl border border-indigo-500 bg-indigo-950/40 text-left transition space-y-1">
                         <div class="flex items-center justify-between text-indigo-400 font-semibold"><span>Video 1</span><i aria-hidden="true" class="fa-solid fa-terminal"></i></div>
                         <div class="font-medium text-white truncate">6 Scripts &amp; FTP</div>
                         <div class="text-[10px] text-slate-400">1:30</div>
                     </button>
-                    <button onclick="loadVideoTutorial('interval_scheduling')" id="vid-btn-interval_scheduling" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["interval_scheduling"]' id="vid-btn-interval_scheduling" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
                         <div class="flex items-center justify-between text-emerald-400 font-semibold"><span>Video 2</span><i aria-hidden="true" class="fa-solid fa-clock"></i></div>
                         <div class="font-medium text-white truncate">M-F, Mins &amp; Holidays</div>
                         <div class="text-[10px] text-slate-400">1:45</div>
                     </button>
-                    <button onclick="loadVideoTutorial('file_triggers')" id="vid-btn-file_triggers" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["file_triggers"]' id="vid-btn-file_triggers" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
                         <div class="flex items-center justify-between text-amber-400 font-semibold"><span>Video 3</span><i aria-hidden="true" class="fa-solid fa-folder-tree"></i></div>
                         <div class="font-medium text-white truncate">File Triggers</div>
                         <div class="text-[10px] text-slate-400">2:00</div>
                     </button>
-                    <button onclick="loadVideoTutorial('enterprise_ops')" id="vid-btn-enterprise_ops" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["enterprise_ops"]' id="vid-btn-enterprise_ops" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
                         <div class="flex items-center justify-between text-purple-400 font-semibold"><span>Video 4</span><i aria-hidden="true" class="fa-solid fa-vault"></i></div>
                         <div class="font-medium text-white truncate">Queues, Vault &amp; Prompts</div>
                         <div class="text-[10px] text-slate-400">2:00</div>
                     </button>
-                    <button onclick="loadVideoTutorial('log_diagnostics')" id="vid-btn-log_diagnostics" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["log_diagnostics"]' id="vid-btn-log_diagnostics" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
                         <div class="flex items-center justify-between text-cyan-400 font-semibold"><span>Video 5</span><i aria-hidden="true" class="fa-solid fa-bug"></i></div>
                         <div class="font-medium text-white truncate">Logs &amp; Downtime Rec.</div>
                         <div class="text-[10px] text-slate-400">1:20</div>
                     </button>
-                    <button onclick="loadVideoTutorial('workflows_slas_live')" id="vid-btn-workflows_slas_live" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["workflows_slas_live"]' id="vid-btn-workflows_slas_live" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
                         <div class="flex items-center justify-between text-rose-400 font-semibold"><span>Video 6</span><i aria-hidden="true" class="fa-solid fa-diagram-project"></i></div>
                         <div class="font-medium text-white truncate">DAGs, SLAs &amp; Live Stop</div>
                         <div class="text-[10px] text-slate-400">2:00</div>
                     </button>
-                    <button onclick="loadVideoTutorial('alerts_retention_sso')" id="vid-btn-alerts_retention_sso" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["alerts_retention_sso"]' id="vid-btn-alerts_retention_sso" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
                         <div class="flex items-center justify-between text-teal-400 font-semibold"><span>Video 7</span><i aria-hidden="true" class="fa-solid fa-comment-sms"></i></div>
                         <div class="font-medium text-white truncate">Email/SMS, Logs &amp; SSO</div>
                         <div class="text-[10px] text-slate-400">2:00</div>
                     </button>
-                    <button onclick="loadVideoTutorial('gcp_deploy')" id="vid-btn-gcp_deploy" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["gcp_deploy"]' id="vid-btn-gcp_deploy" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
                         <div class="flex items-center justify-between text-blue-400 font-semibold"><span>Video 8</span><i aria-hidden="true" class="fa-brands fa-google"></i></div>
                         <div class="font-medium text-white truncate">GCP Cloud Deploy</div>
                         <div class="text-[10px] text-slate-400">2:00</div>
                     </button>
-                    <button onclick="loadVideoTutorial('aws_deploy')" id="vid-btn-aws_deploy" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["aws_deploy"]' id="vid-btn-aws_deploy" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
                         <div class="flex items-center justify-between text-amber-400 font-semibold"><span>Video 9</span><i aria-hidden="true" class="fa-brands fa-aws"></i></div>
                         <div class="font-medium text-white truncate">AWS Cloud Deploy</div>
                         <div class="text-[10px] text-slate-400">2:00</div>
                     </button>
-                    <button onclick="loadVideoTutorial('windows_server_deploy')" id="vid-btn-windows_server_deploy" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
+                    <button data-action="loadVideoTutorial" data-args='["windows_server_deploy"]' id="vid-btn-windows_server_deploy" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1">
                         <div class="flex items-center justify-between text-sky-400 font-semibold"><span>Video 10</span><i aria-hidden="true" class="fa-brands fa-windows"></i></div>
                         <div class="font-medium text-white truncate">Windows Server Install</div>
                         <div class="text-[10px] text-slate-400">2:00</div>
@@ -892,18 +892,18 @@
                     <div id="video-stage" class="flex-1 flex flex-col justify-center items-center py-6 px-4 text-center space-y-4 min-h-[220px]"></div>
 
                     <div class="space-y-2 pt-2 border-t border-slate-800">
-                        <div class="video-progress-bar" onclick="seekVideo(event)" role="slider" tabindex="0" aria-label="Video position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" onkeydown="seekVideoByKey(event)">
+                        <div class="video-progress-bar" data-action="seekVideo" data-args='["$event"]' role="slider" tabindex="0" aria-label="Video position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-action-keydown="seekVideoByKey" data-args-keydown='["$event"]'>
                             <div id="video-progress-fill" class="video-progress-fill"></div>
                         </div>
                         <div class="flex items-center justify-between text-xs text-slate-400">
                             <div class="flex items-center space-x-3">
-                                <button onclick="toggleVideoPlay()" id="vid-play-btn" aria-label="Play narrated video" class="p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white w-8 h-8 flex items-center justify-center">
+                                <button data-action="toggleVideoPlay" id="vid-play-btn" aria-label="Play narrated video" class="p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white w-8 h-8 flex items-center justify-center">
                                     <i aria-hidden="true" class="fa-solid fa-play"></i>
                                 </button>
-                                <button onclick="restartVideo()" title="Restart" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 w-8 h-8 flex items-center justify-center">
+                                <button data-action="restartVideo" title="Restart" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 w-8 h-8 flex items-center justify-center">
                                     <i aria-hidden="true" class="fa-solid fa-rotate-left"></i>
                                 </button>
-                                <button onclick="toggleVideoSound()" id="vid-sound-btn" title="Toggle Voice Narration" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 w-8 h-8 flex items-center justify-center">
+                                <button data-action="toggleVideoSound" id="vid-sound-btn" title="Toggle Voice Narration" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 w-8 h-8 flex items-center justify-center">
                                     <i aria-hidden="true" class="fa-solid fa-volume-high"></i>
                                 </button>
                                 <span id="video-sound-status" class="text-[11px] text-emerald-400 hidden sm:inline"><i aria-hidden="true" class="fa-solid fa-headphones mr-1"></i>Voice Narration ON</span>
@@ -911,10 +911,10 @@
                             </div>
                             <div class="flex items-center space-x-2 text-[11px]">
                                 <span class="hidden sm:inline">Jump to step:</span>
-                                <button onclick="jumpToStep(1)" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">1</button>
-                                <button onclick="jumpToStep(2)" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">2</button>
-                                <button onclick="jumpToStep(3)" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">3</button>
-                                <button onclick="jumpToStep(4)" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">4</button>
+                                <button data-action="jumpToStep" data-args='[1]' class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">1</button>
+                                <button data-action="jumpToStep" data-args='[2]' class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">2</button>
+                                <button data-action="jumpToStep" data-args='[3]' class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">3</button>
+                                <button data-action="jumpToStep" data-args='[4]' class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">4</button>
                             </div>
                         </div>
                     </div>
@@ -1078,9 +1078,9 @@ cd C:\NexusOrchestrator
                         </div>
                     </div>
                     <div class="flex items-center flex-wrap gap-2 text-xs">
-                        <input type="text" id="faq-search-input" oninput="renderFaqList()" placeholder="Search FAQ questions..." class="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-500 w-56">
-                        <button type="button" onclick="expandAllFaqs(true)" class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 transition">Expand All</button>
-                        <button type="button" onclick="expandAllFaqs(false)" class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 transition">Collapse All</button>
+                        <input type="text" id="faq-search-input" data-action-input="renderFaqList" placeholder="Search FAQ questions..." class="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-500 w-56">
+                        <button type="button" data-action="expandAllFaqs" data-args='[true]' class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 transition">Expand All</button>
+                        <button type="button" data-action="expandAllFaqs" data-args='[false]' class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 transition">Collapse All</button>
                     </div>
                 </div>
 
@@ -1122,10 +1122,10 @@ cd C:\NexusOrchestrator
                 <h3 id="modal-title" class="text-lg font-bold text-white flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-circle-plus text-indigo-400 mr-2"></i> Create New Scheduled Job
                 </h3>
-                <button type="button" onclick="closeModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                <button type="button" data-action="closeModal" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
 
-            <form id="job-form" onsubmit="handleFormSubmit(event)" class="space-y-4 text-xs">
+            <form id="job-form" data-action-submit="handleFormSubmit" data-args-submit='["$event"]' class="space-y-4 text-xs">
                 <input type="hidden" id="form-job-id">
 
                 <!-- Row 1: Job Name, Customer Folder & Batch Queue -->
@@ -1146,7 +1146,7 @@ cd C:\NexusOrchestrator
                                 <span class="tooltip-box"><strong>Customer Job Folder</strong><br/>Assigns the job to a specific Customer folder or <b>Generic / Internal Support</b>. Blank server/path/permission fields automatically inherit from the Customer!</span>
                             </span>
                         </label>
-                        <select id="form-customer-id" onchange="onJobCustomerChange()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200"></select>
+                        <select id="form-customer-id" data-action-change="onJobCustomerChange" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200"></select>
                     </div>
                     <div>
                         <label class="block text-slate-300 font-medium mb-1">
@@ -1168,7 +1168,7 @@ cd C:\NexusOrchestrator
                                 <span class="tooltip-box"><strong>Script Interpreter</strong><br/>Supports PowerShell (<code>.ps1</code> including WinSCP/FTP modules), Windows Batch (<code>.bat/.cmd</code>), Python (<code>.py</code>), Bash (<code>.sh/.bash</code>), Perl (<code>.pl</code>), and POSIX Shell (<code>.sh</code>).</span>
                             </span>
                         </label>
-                        <select id="form-script-type" onchange="updateScriptSourceLabels()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                        <select id="form-script-type" data-action-change="updateScriptSourceLabels" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                             <option value="powershell">PowerShell (.ps1)</option>
                             <option value="batch">Windows Batch (.bat / .cmd)</option>
                             <option value="python">Python Script (.py)</option>
@@ -1199,15 +1199,15 @@ cd C:\NexusOrchestrator
                                 </span>
                             </label>
                             <label class="inline-flex items-center cursor-pointer">
-                                <input type="radio" name="script_source" value="file" checked onchange="toggleScriptSource()" class="text-indigo-600">
+                                <input type="radio" name="script_source" value="file" checked data-action-change="toggleScriptSource" class="text-indigo-600">
                                 <span class="ml-1.5 text-slate-300">Hard Drive File Path</span>
                             </label>
                             <label class="inline-flex items-center cursor-pointer">
-                                <input type="radio" name="script_source" value="inline" onchange="toggleScriptSource()" class="text-indigo-600">
+                                <input type="radio" name="script_source" value="inline" data-action-change="toggleScriptSource" class="text-indigo-600">
                                 <span class="ml-1.5 text-slate-300">Inline Code</span>
                             </label>
                         </div>
-                        <button type="button" onclick="fillWinScpTemplate()" class="text-[11px] text-cyan-400 hover:text-cyan-300">
+                        <button type="button" data-action="fillWinScpTemplate" class="text-[11px] text-cyan-400 hover:text-cyan-300">
                             <i aria-hidden="true" class="fa-solid fa-cloud-arrow-down mr-1"></i> Use WinSCP FTP/SFTP Poll Script
                         </button>
                     </div>
@@ -1231,7 +1231,7 @@ cd C:\NexusOrchestrator
                         </label>
                         <textarea id="form-script-content" rows="5" placeholder="# Enter PowerShell, Batch, or Python script here..." class="w-full font-mono bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200"></textarea>
                         <div class="mt-2 flex items-center gap-3 flex-wrap">
-                            <button type="button" id="btn-check-syntax" onclick="checkScriptSyntax()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 text-slate-100 text-xs font-semibold">
+                            <button type="button" id="btn-check-syntax" data-action="checkScriptSyntax" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 text-slate-100 text-xs font-semibold">
                                 <i aria-hidden="true" class="fa-solid fa-spell-check mr-1"></i>Check syntax
                             </button>
                             <span class="text-[11px] text-slate-400">Parses the script on the scheduler server. Nothing is run.</span>
@@ -1326,7 +1326,7 @@ cd C:\NexusOrchestrator
                                     <span class="tooltip-box"><strong>Schedule Type</strong><br/>Supports Every X Minutes, Every X Hours, Daily at HH:MM, 5-part Cron, File Arrival Triggers, or Manual.</span>
                                 </span>
                             </label>
-                            <select id="form-schedule-type" onchange="updateSchedulePlaceholder()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                            <select id="form-schedule-type" data-action-change="updateSchedulePlaceholder" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                                 <option value="interval_mins">Repeat Every X Minutes</option>
                                 <option value="interval_hours">Repeat Every X Hours</option>
                                 <option value="daily">Daily / Selected Days at Specific Time (HH:MM)</option>
@@ -1353,8 +1353,8 @@ cd C:\NexusOrchestrator
                                 </span>
                             </label>
                             <div class="space-x-1.5 text-[11px]">
-                                <button type="button" onclick="setWeekdayPreset('mf')" class="px-2 py-0.5 rounded bg-indigo-900/70 text-indigo-300 hover:bg-indigo-800">M–F Weekdays</button>
-                                <button type="button" onclick="setWeekdayPreset('all')" class="px-2 py-0.5 rounded bg-slate-700 text-slate-300 hover:bg-slate-600">All 7 Days</button>
+                                <button type="button" data-action="setWeekdayPreset" data-args='["mf"]' class="px-2 py-0.5 rounded bg-indigo-900/70 text-indigo-300 hover:bg-indigo-800">M–F Weekdays</button>
+                                <button type="button" data-action="setWeekdayPreset" data-args='["all"]' class="px-2 py-0.5 rounded bg-slate-700 text-slate-300 hover:bg-slate-600">All 7 Days</button>
                             </div>
                         </div>
                         <div class="flex flex-wrap gap-3 pt-1" id="weekday-checkboxes">
@@ -1435,7 +1435,7 @@ cd C:\NexusOrchestrator
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                             <div>
                                 <label class="block text-slate-300 mb-1">Action After Successful Run</label>
-                                <select id="form-watch-action" onchange="toggleArchiveAction()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                                <select id="form-watch-action" data-action-change="toggleArchiveAction" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                                     <option value="none">None (Keep file in folder)</option>
                                     <option value="archive">Move to Archive Folder</option>
                                     <option value="delete">Delete processed file</option>
@@ -1458,7 +1458,7 @@ cd C:\NexusOrchestrator
                                 <span class="tooltip-box"><strong>Ask User for Input at Run Time</strong><br/>Define parameters that pop up and prompt the operator when clicking <b>Run</b>. Injected into <code>{{ParamName}}</code> and <code>$env:PARAM_ParamName</code>! Scheduled runs use the Default value.</span>
                             </span>
                         </label>
-                        <button type="button" onclick="addPromptParamRow()" class="px-2.5 py-1 rounded bg-amber-700/80 hover:bg-amber-600 text-white text-[11px] font-semibold">
+                        <button type="button" data-action="addPromptParamRow" class="px-2.5 py-1 rounded bg-amber-700/80 hover:bg-amber-600 text-white text-[11px] font-semibold">
                             + Add Prompt Question
                         </button>
                     </div>
@@ -1597,7 +1597,7 @@ cd C:\NexusOrchestrator
                         <span class="ml-2 text-slate-300 font-medium">Job Active (Uncheck to Pause Job)</span>
                     </label>
                     <div class="flex space-x-3">
-                        <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 font-medium">Cancel</button>
+                        <button type="button" data-action="closeModal" class="px-4 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 font-medium">Cancel</button>
                         <button type="submit" id="job-form-save-btn" class="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow-md">Save Job</button>
                     </div>
                 </div>
@@ -1614,14 +1614,14 @@ cd C:\NexusOrchestrator
                 <h3 class="text-base font-bold text-white flex items-center">
                     <i aria-hidden="true" class="fa-solid fa-sliders text-amber-400 mr-2"></i> Enter Job Parameters
                 </h3>
-                <button type="button" onclick="closeRunPromptModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                <button type="button" data-action="closeRunPromptModal" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
             <p id="run-prompt-job-label" class="text-xs text-slate-400"></p>
-            <form id="run-prompt-form" onsubmit="submitRunWithPrompts(event)" class="space-y-3 text-xs">
+            <form id="run-prompt-form" data-action-submit="submitRunWithPrompts" data-args-submit='["$event"]' class="space-y-3 text-xs">
                 <input type="hidden" id="run-prompt-job-id">
                 <div id="run-prompt-fields" class="space-y-3"></div>
                 <div class="flex justify-end space-x-2 pt-3 border-t border-slate-700">
-                    <button type="button" onclick="closeRunPromptModal()" class="px-3.5 py-1.5 rounded-lg bg-slate-700 text-slate-300">Cancel</button>
+                    <button type="button" data-action="closeRunPromptModal" class="px-3.5 py-1.5 rounded-lg bg-slate-700 text-slate-300">Cancel</button>
                     <button type="submit" class="px-4 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-semibold">
                         <i aria-hidden="true" class="fa-solid fa-play mr-1"></i> Launch Job
                     </button>
@@ -1637,9 +1637,9 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl p-6 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 id="customer-modal-title" class="text-base font-bold text-white">Customer Folder &amp; Defaults</h3>
-                <button type="button" onclick="closeCustomerModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                <button type="button" data-action="closeCustomerModal" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
-            <form id="customer-form" onsubmit="handleSaveCustomer(event)" class="space-y-3 text-xs">
+            <form id="customer-form" data-action-submit="handleSaveCustomer" data-args-submit='["$event"]' class="space-y-3 text-xs">
                 <input type="hidden" id="cust-form-id">
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -1747,7 +1747,7 @@ cd C:\NexusOrchestrator
                     <input type="text" id="cust-form-vars" placeholder='{"DB_HOST": "sql-software1", "FTP_FOLDER": "/software1/in"}' class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200 font-mono">
                 </div>
                 <div class="flex justify-end space-x-2 pt-3 border-t border-slate-700">
-                    <button type="button" onclick="closeCustomerModal()" class="px-4 py-2 rounded-lg bg-slate-700 text-slate-300">Cancel</button>
+                    <button type="button" data-action="closeCustomerModal" class="px-4 py-2 rounded-lg bg-slate-700 text-slate-300">Cancel</button>
                     <button type="submit" class="px-5 py-2 rounded-lg bg-cyan-700 hover:bg-cyan-600 text-white font-semibold">Save Customer Folder</button>
                 </div>
             </form>
@@ -1761,14 +1761,14 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-xl w-full shadow-2xl p-6 space-y-4 text-xs">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 class="text-base font-bold text-white flex items-center"><i aria-hidden="true" class="fa-solid fa-certificate text-amber-400 mr-2"></i> Apply License Key</h3>
-                <button type="button" onclick="closeLicenseModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                <button type="button" data-action="closeLicenseModal" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
-            <form id="license-form" onsubmit="handleApplyLicense(event)" class="space-y-3">
+            <form id="license-form" data-action-submit="handleApplyLicense" data-args-submit='["$event"]' class="space-y-3">
                 <label for="license-key-input" class="block text-slate-300">Paste the license key exactly as issued (it starts with NXO1-):</label>
                 <textarea id="license-key-input" rows="5" required spellcheck="false" autocomplete="off" placeholder="NXO1-ACME-20271231-ENT-..." class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono text-[11px] break-all"></textarea>
                 <p id="license-error" role="alert" class="hidden text-rose-300 bg-rose-950/60 border border-rose-800 rounded-lg px-3 py-2"></p>
                 <div class="flex justify-end space-x-2 pt-3 border-t border-slate-700">
-                    <button type="button" onclick="closeLicenseModal()" class="px-4 py-2 rounded-lg bg-slate-700 text-slate-300">Cancel</button>
+                    <button type="button" data-action="closeLicenseModal" class="px-4 py-2 rounded-lg bg-slate-700 text-slate-300">Cancel</button>
                     <button type="submit" id="license-submit" class="px-5 py-2 rounded-lg bg-amber-700 hover:bg-amber-600 text-white font-semibold">Verify &amp; Apply</button>
                 </div>
             </form>
@@ -1779,9 +1779,9 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-lg w-full shadow-2xl p-6 space-y-4">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 id="cred-modal-title" class="text-base font-bold text-white flex items-center"><i aria-hidden="true" class="fa-solid fa-lock text-emerald-400 mr-2"></i> <span id="cred-modal-title-text">Store Encrypted Credential</span></h3>
-                <button type="button" onclick="closeCredentialModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                <button type="button" data-action="closeCredentialModal" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
-            <form id="credential-form" onsubmit="handleSaveCredential(event)" class="space-y-3 text-xs">
+            <form id="credential-form" data-action-submit="handleSaveCredential" data-args-submit='["$event"]' class="space-y-3 text-xs">
                 <input type="hidden" id="cred-form-id" value="">
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -1790,7 +1790,7 @@ cd C:\NexusOrchestrator
                     </div>
                     <div>
                         <label class="block text-slate-300 mb-1">Credential Type *</label>
-                        <select id="cred-form-type" onchange="onCredTypeChange()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                        <select id="cred-form-type" data-action-change="onCredTypeChange" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                             <option value="domain_account">Domain Account (Job Run-As)</option>
                             <option value="ftp_sftp">FTP / SFTP Site (WinSCP / PS)</option>
                             <option value="encryption_key">File Encryption Key / Passphrase</option>
@@ -1843,7 +1843,7 @@ cd C:\NexusOrchestrator
                     <input type="text" id="cred-form-desc" placeholder="Usage notes" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                 </div>
                 <div class="flex justify-end space-x-2 pt-3 border-t border-slate-700">
-                    <button type="button" onclick="closeCredentialModal()" class="px-4 py-2 rounded-lg bg-slate-700 text-slate-300">Cancel</button>
+                    <button type="button" data-action="closeCredentialModal" class="px-4 py-2 rounded-lg bg-slate-700 text-slate-300">Cancel</button>
                     <button type="submit" class="px-5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-semibold">Encrypt &amp; Save</button>
                 </div>
             </form>
@@ -1857,13 +1857,13 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-sm w-full shadow-2xl p-6 space-y-4 text-xs">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 class="text-base font-bold text-white flex items-center"><i aria-hidden="true" class="fa-solid fa-user-shield text-emerald-400 mr-2"></i> Scheduler Access Control</h3>
-                <button type="button" onclick="closeAuthModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                <button type="button" data-action="closeAuthModal" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
             <div id="auth-session-info" class="bg-slate-900 border border-slate-700 rounded-lg p-3 space-y-1"></div>
-            <form id="login-form" onsubmit="handleLogin(event)" class="space-y-3">
+            <form id="login-form" data-action-submit="handleLogin" data-args-submit='["$event"]' class="space-y-3">
                 <div>
                     <label class="block text-slate-300 mb-1">Authentication Method</label>
-                    <select id="login-provider" onchange="onLoginProviderChange()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
+                    <select id="login-provider" data-action-change="onLoginProviderChange" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                         <option value="local">Local Scheduler Account</option>
                         <option value="active_directory">Active Directory (Windows Domain / LDAP)</option>
                     </select>
@@ -1886,11 +1886,11 @@ cd C:\NexusOrchestrator
                     </a>
                 </div>
                 <div class="flex justify-between pt-2">
-                    <button type="button" onclick="handleLogout()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300">Sign Out</button>
+                    <button type="button" data-action="handleLogout" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300">Sign Out</button>
                     <button type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold">Sign In</button>
                 </div>
             </form>
-            <form id="change-password-form" onsubmit="handleChangePassword(event)" class="hidden space-y-2 border-t border-slate-700 pt-3">
+            <form id="change-password-form" data-action-submit="handleChangePassword" data-args-submit='["$event"]' class="hidden space-y-2 border-t border-slate-700 pt-3">
                 <div class="font-semibold text-slate-200">Change my password</div>
                 <div id="change-password-note" class="text-slate-400"></div>
                 <input type="password" id="cp-current" required autocomplete="current-password" aria-label="Current password" placeholder="Current password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
@@ -1899,7 +1899,7 @@ cd C:\NexusOrchestrator
                 <div id="change-password-error" role="alert" class="text-rose-300"></div>
                 <div class="flex justify-between flex-row-reverse">
                     <button type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold">Change Password</button>
-                    <button type="button" id="change-password-signout" onclick="handleLogout()" class="hidden px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300">Sign Out</button>
+                    <button type="button" id="change-password-signout" data-action="handleLogout" class="hidden px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300">Sign Out</button>
                 </div>
             </form>
         </div>
@@ -1919,13 +1919,13 @@ cd C:\NexusOrchestrator
                     </span>
                 </div>
                 <div class="flex items-center space-x-2">
-                    <button type="button" id="btn-log-cancel-run" onclick="cancelActiveModalRun()" class="hidden px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold items-center shadow">
+                    <button type="button" id="btn-log-cancel-run" data-action="cancelActiveModalRun" class="hidden px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold items-center shadow">
                         <i aria-hidden="true" class="fa-solid fa-stop mr-1.5"></i> Stop / Kill Process
                     </button>
-                    <button type="button" id="btn-log-ask-assistant" onclick="askAssistantAboutRun()" title="Sends this run's output (secrets and personal data masked) to the AI help assistant" class="hidden px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold items-center shadow">
+                    <button type="button" id="btn-log-ask-assistant" data-action="askAssistantAboutRun" title="Sends this run's output (secrets and personal data masked) to the AI help assistant" class="hidden px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold items-center shadow">
                         <i aria-hidden="true" class="fa-solid fa-comments mr-1.5"></i> Ask about this run
                     </button>
-                    <button type="button" onclick="closeLogModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                    <button type="button" data-action="closeLogModal" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
                 </div>
             </div>
 
@@ -1954,7 +1954,7 @@ cd C:\NexusOrchestrator
             </div>
 
             <div class="flex justify-end border-t border-slate-700 pt-3">
-                <button onclick="closeLogModal()" class="px-4 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 text-xs font-medium">Close</button>
+                <button data-action="closeLogModal" class="px-4 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 text-xs font-medium">Close</button>
             </div>
         </div>
     </div>
@@ -1966,11 +1966,11 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-4xl w-full max-h-[88vh] flex flex-col shadow-2xl p-6 space-y-3">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3 gap-2">
                 <h3 id="job-changes-title" tabindex="-1" class="text-base font-bold text-white">Change requests</h3>
-                <button type="button" onclick="closeJobChangesModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+                <button type="button" data-action="closeJobChangesModal" data-close aria-label="Close" class="text-slate-400 hover:text-white"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
             </div>
             <div id="job-changes-body" class="overflow-y-auto text-xs text-slate-300 space-y-3 pr-1"></div>
             <div class="flex justify-end border-t border-slate-700 pt-3">
-                <button type="button" onclick="closeJobChangesModal()" class="px-4 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 text-xs font-medium">Close</button>
+                <button type="button" data-action="closeJobChangesModal" class="px-4 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 text-xs font-medium">Close</button>
             </div>
         </div>
     </div>
@@ -1993,20 +1993,20 @@ cd C:\NexusOrchestrator
                         <p id="about-modal-subtitle" class="text-[11px] text-slate-400">Enterprise Automation &amp; Multi-Cloud Batch Orchestration Platform</p>
                     </div>
                 </div>
-                <button type="button" onclick="closeAboutModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                <button type="button" data-action="closeAboutModal" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
 
             <div id="about-modal-body" class="space-y-4"></div>
 
             <div class="flex items-center justify-between border-t border-slate-700 pt-3">
                 <span class="text-[11px] text-slate-400">Version source: <code>app/version.py</code></span>
-                <button type="button" onclick="closeAboutModal()" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold">Close</button>
+                <button type="button" data-action="closeAboutModal" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold">Close</button>
             </div>
         </div>
     </div>
 
     <!-- Help Assistant launcher (shown only when the server has the assistant configured) -->
-    <button type="button" id="assistant-launcher" onclick="openAssistant()" class="hidden fixed bottom-5 right-5 z-40 px-4 py-2.5 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold shadow-lg flex items-center gap-2">
+    <button type="button" id="assistant-launcher" data-action="openAssistant" class="hidden fixed bottom-5 right-5 z-40 px-4 py-2.5 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold shadow-lg flex items-center gap-2">
         <i aria-hidden="true" class="fa-solid fa-comments"></i> Ask the Help Assistant
     </button>
 
@@ -2018,12 +2018,12 @@ cd C:\NexusOrchestrator
                     <p class="text-[11px] text-slate-300">NexusOrchestrator how-to, job errors &amp; scripting only. Never paste passwords or keys.</p>
                 </div>
                 <div class="flex items-center gap-2">
-                    <button type="button" onclick="newAssistantChat()" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100">New chat</button>
-                    <button type="button" onclick="closeAssistant()" data-close aria-label="Close help assistant" class="text-slate-300 hover:text-white text-lg px-1"><span aria-hidden="true">&times;</span></button>
+                    <button type="button" data-action="newAssistantChat" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100">New chat</button>
+                    <button type="button" data-action="closeAssistant" data-close aria-label="Close help assistant" class="text-slate-300 hover:text-white text-lg px-1"><span aria-hidden="true">&times;</span></button>
                 </div>
             </div>
             <div id="assistant-log" role="log" aria-live="polite" aria-label="Conversation with the help assistant" tabindex="0" class="flex-1 overflow-y-auto px-4 py-3 space-y-3"></div>
-            <form id="assistant-form" onsubmit="return sendAssistantMessage(event)" class="border-t border-slate-700 p-3 flex items-end gap-2">
+            <form id="assistant-form" data-action-submit="sendAssistantMessage" data-args-submit='["$event"]' class="border-t border-slate-700 p-3 flex items-end gap-2">
                 <label for="assistant-input" class="sr-only">Your question</label>
                 <textarea id="assistant-input" rows="2" maxlength="6000" placeholder="e.g. How do I run a job only on weekdays?" class="flex-1 bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-slate-100 placeholder-slate-400 focus:outline-none focus:border-indigo-400 resize-none"></textarea>
                 <button type="submit" id="assistant-send" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold">Send</button>
@@ -2038,17 +2038,17 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-md w-full shadow-2xl p-6 space-y-3 text-xs">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 class="text-base font-bold text-white"><i aria-hidden="true" class="fa-solid fa-eye text-amber-400 mr-2"></i>Show stored secret</h3>
-                <button type="button" onclick="closeRevealSecretModal()" data-close aria-label="Close and clear the secret" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                <button type="button" data-action="closeRevealSecretModal" data-close aria-label="Close and clear the secret" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
             <div class="text-slate-300">Credential: <b id="secret-reveal-name" class="text-emerald-300 font-mono"></b></div>
-            <form id="secret-reveal-form" onsubmit="handleRevealSecret(event)" class="space-y-2">
+            <form id="secret-reveal-form" data-action-submit="handleRevealSecret" data-args-submit='["$event"]' class="space-y-2">
                 <input type="hidden" id="secret-reveal-id">
                 <div id="secret-reveal-ask" class="space-y-2">
                     <p class="text-slate-400">Showing a secret is recorded in the audit trail with your name and the reason you give.</p>
                     <label for="secret-reveal-reason" class="block text-slate-300 font-medium">Why do you need it?</label>
                     <input type="text" id="secret-reveal-reason" required minlength="5" maxlength="300" autocomplete="off" placeholder="e.g. ticket INC-1234: partner asked us to confirm the SFTP password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                     <div class="flex justify-end gap-2 pt-1">
-                        <button type="button" onclick="closeRevealSecretModal()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Cancel</button>
+                        <button type="button" data-action="closeRevealSecretModal" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Cancel</button>
                         <button type="submit" class="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-600 text-white font-semibold">Show the secret</button>
                     </div>
                 </div>
@@ -2059,12 +2059,12 @@ cd C:\NexusOrchestrator
                 <label for="secret-reveal-value" class="block text-slate-300 font-medium">Secret</label>
                 <div class="flex gap-2">
                     <input type="password" id="secret-reveal-value" readonly autocomplete="off" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono">
-                    <button type="button" id="secret-reveal-show" onclick="toggleRevealedSecret()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Show</button>
-                    <button type="button" onclick="copyRevealedSecret()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Copy</button>
+                    <button type="button" id="secret-reveal-show" data-action="toggleRevealedSecret" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Show</button>
+                    <button type="button" data-action="copyRevealedSecret" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Copy</button>
                 </div>
                 <div id="secret-reveal-countdown" role="status" class="text-amber-300"></div>
                 <div class="flex justify-end">
-                    <button type="button" onclick="closeRevealSecretModal()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Done, clear it</button>
+                    <button type="button" data-action="closeRevealSecretModal" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Done, clear it</button>
                 </div>
             </div>
         </div>
@@ -2077,11 +2077,11 @@ cd C:\NexusOrchestrator
         <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-md w-full shadow-2xl p-6 space-y-3 text-xs">
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <h3 class="text-base font-bold text-white"><i aria-hidden="true" class="fa-solid fa-arrows-rotate text-indigo-400 mr-2"></i>Rotate secret</h3>
-                <button type="button" onclick="closeRotateSecretModal()" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
+                <button type="button" data-action="closeRotateSecretModal" data-close aria-label="Close" class="text-slate-400 hover:text-white text-lg"><span aria-hidden="true">&times;</span></button>
             </div>
             <div class="text-slate-300">Credential: <b id="secret-rotate-name" class="text-emerald-300 font-mono"></b></div>
             <p class="text-slate-400">Every job that uses this credential gets the new value on its next run. Enter it twice so a typing slip cannot lock the account out.</p>
-            <form id="secret-rotate-form" onsubmit="handleRotateSecret(event)" class="space-y-2">
+            <form id="secret-rotate-form" data-action-submit="handleRotateSecret" data-args-submit='["$event"]' class="space-y-2">
                 <input type="hidden" id="secret-rotate-id">
                 <label for="secret-rotate-new" class="block text-slate-300 font-medium">New password or secret</label>
                 <input type="password" id="secret-rotate-new" required autocomplete="new-password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
@@ -2089,7 +2089,7 @@ cd C:\NexusOrchestrator
                 <input type="password" id="secret-rotate-confirm" required autocomplete="new-password" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                 <div id="secret-rotate-error" role="alert" class="text-rose-400"></div>
                 <div class="flex justify-end gap-2 pt-1">
-                    <button type="button" onclick="closeRotateSecretModal()" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Cancel</button>
+                    <button type="button" data-action="closeRotateSecretModal" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200">Cancel</button>
                     <button type="submit" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold">Rotate</button>
                 </div>
             </form>
@@ -2117,8 +2117,8 @@ cd C:\NexusOrchestrator
             <p class="text-[11px] text-slate-400">Folder-limited users can do everything in their own folders. Shared items (queues, holiday calendars, global variables) are use-only, and they only see credentials their folders' jobs already use.</p>
             <div id="user-edit-error" role="alert" class="text-rose-400 text-xs"></div>
             <div class="flex justify-end gap-2">
-                <button type="button" onclick="closeUserEditModal()" data-close class="px-3 py-1.5 rounded-lg bg-slate-700 text-slate-200">Cancel</button>
-                <button type="button" id="user-edit-save" onclick="saveUserEdit()" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold">Save</button>
+                <button type="button" data-action="closeUserEditModal" data-close class="px-3 py-1.5 rounded-lg bg-slate-700 text-slate-200">Cancel</button>
+                <button type="button" id="user-edit-save" data-action="saveUserEdit" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold">Save</button>
             </div>
         </div>
     </div>

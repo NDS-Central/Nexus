@@ -146,7 +146,7 @@ def test_run_and_approval():
     check("G55: a 409 on approval shows the request again", "res.status === 409" in function_body("decideChangeRequest")
           and "viewChangeRequest(reqId)" in function_body("decideChangeRequest"))
     check("C130: change requests can always be opened, not only from the pending banner",
-          'id="btn-change-requests"' in HTML and "openChangeRequests()" in HTML)
+          'id="btn-change-requests"' in HTML and 'data-action="openChangeRequests"' in HTML)
     check("C130: decided requests and the history of deleted jobs are reachable",
           "Decided requests" in function_body("openChangeRequests") and "/api/job-changes/deleted-jobs" in function_body("openDeletedJobs"))
     check("C130: a request shows what kind of object it changes", "object_type" in JS and "function changeObjectLabel(" in JS)
@@ -165,7 +165,7 @@ def test_secrets_and_audit():
           and "do not match" in function_body("handleRotateSecret"))
     check("F76: the new-API-key banner is cleared on dismiss, tab change, sign-out and a timer",
           "clearNewApiKeyBanner()" in function_body("switchTab") and "clearNewApiKeyBanner()" in function_body("resetClientState")
-          and "setTimeout(clearNewApiKeyBanner" in function_body("showNewApiKey") and 'onclick="clearNewApiKeyBanner()"' in function_body("showNewApiKey"))
+          and "setTimeout(clearNewApiKeyBanner" in function_body("showNewApiKey") and 'data-action="clearNewApiKeyBanner"' in function_body("showNewApiKey"))
     verify = function_body("verifyAuditChain")
     check("G23: verifying the audit chain is a POST", "'/api/auth/audit-logs/verify', { method: 'POST' }" in verify)
     check("G23: 'incomplete' and 'broken' are reported as such", "incomplete" in verify and "NOT FULLY PROTECTED" in verify and "AUDIT TRAIL PROBLEM" in verify)
@@ -354,6 +354,30 @@ def test_behaviour():
     check("C32: the token goes to sessionStorage only", out["token_storage"] == {"session": "tok", "local": None}, str(out["token_storage"]))
 
 
+def test_no_inline_script():
+    """C32/C33: no inline handler anywhere, every data-action has a registered handler, CSP script-src is strict."""
+    handler = re.compile(r"""[\s"'<]on[a-z]+\s*=\s*["']""")
+    page_hits = [m.group(0) for m in re.finditer(r"<[a-zA-Z][^<>]*?\son[a-z]+\s*=", HTML)]
+    check("C32: index.html has no on*= attribute", not page_hits, str(page_hits[:3]))
+    js_hits = re.findall(r"""\bon(?:click|change|input|submit|keydown|keyup|load|error|focus|blur|mouse\w+)=["'\\]""", JS)
+    check("C32: app.js builds no markup with an on*= attribute", not js_hits, str(js_hits[:3]))
+    check("C32: no javascript: URL", "javascript:" not in HTML and "javascript:" not in JS)
+    inline = re.findall(r"<script(?![^>]*\ssrc=)[^>]*>", HTML)
+    check("C33: index.html has no inline <script>", not inline, str(inline))
+    registry = re.search(r"const UI_ACTIONS = \{(.*?)\n\};", JS, re.S)
+    check("C32: the action registry exists", bool(registry))
+    reg_names = set(re.findall(r"^\s+(\w+)[,(]", registry.group(1), re.M)) if registry else set()
+    used = set(re.findall(r'data-action(?:-[a-z]+)?="(\w+)"', HTML + JS))
+    check("C32: data-action is used", len(used) > 100, str(len(used)))
+    check("C32: every data-action name has a registered handler", used <= reg_names, ", ".join(sorted(used - reg_names)))
+    funcs = set(re.findall(r"^(?:async )?function (\w+)", JS, re.M))
+    check("C32: every registered handler is a defined function", all(n in funcs or n in {"stopThenOpenAbout", "filterCustomerAndShowJobs", "playMasterVideo", "removeParentElement", "syncChangeApproveButton", "printPage"} for n in reg_names),
+          ", ".join(sorted(n for n in reg_names if n not in funcs)))
+    main_py = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+    csp = re.search(r'"script-src ([^"]*)"', main_py)
+    check("C32: the Content-Security-Policy script-src has no 'unsafe-inline'", bool(csp) and "unsafe-inline" not in csp.group(1), csp.group(1) if csp else "")
+
+
 def main():
     test_escaping()
     test_session_and_identity()
@@ -362,6 +386,7 @@ def main():
     test_secrets_and_audit()
     test_polling()
     test_page_markup()
+    test_no_inline_script()
     test_vendored_icons()
     test_behaviour()
     print()
