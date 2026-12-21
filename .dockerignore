@@ -1,6 +1,7 @@
 # Keeps secrets, local data and bulky tooling out of the Docker build context.
-# The image only needs app/, scripts/, requirements.txt and constraints.txt (see gcp/Dockerfile).
+# The image only needs app/, the sample scripts, run.py, requirements.txt and constraints.txt (see gcp/Dockerfile).
 .git
+.github
 .claude
 .vscode
 .venv
@@ -11,18 +12,43 @@ logs
 temp
 temp_incoming
 temp_archive
+backups
 **/__pycache__
 **/*.pyc
 
+# Vendor-only and test-only material: never part of a server image
+licensing_service
+LICENSING_*.md
+test_*.py
+battery_tests.py
+run_tests.py
+tailwind
+*CODE_REVIEW*
+*Code_Review*
+
 # Secrets and local state: never send these to a build
 .env
+.env.*
 **/.env
+**/.env.*
+!.env.example
+!**/.env.example
 *.key
 **/*.key
+*.pem
+**/*.pem
+# ...except public CA bundles the image is meant to carry (see gcp/ca-bundles/README.txt)
+!gcp/ca-bundles/*.pem
 *.crt
 *.pfx
+*.p12
 certs
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
 .initial_admin_password.txt
+.rotated_passwords.txt
+.shutdown_request

@@ -1,25 +1,25 @@
-# Known-good versions (pip freeze of the environment the tests pass in, Python 3.13).
-# Use with:  pip install -r requirements.txt -c constraints.txt
-# Refresh after upgrading and re-running the tests:  pip freeze > constraints.txt (keep these comment lines)
-aiohappyeyeballs==2.7.1
-aiohttp==3.14.5
-aiosignal==1.4.0
+# Pinned versions of the server's runtime packages: exactly what requirements.txt asks for plus what those
+# packages pull in, as installed in the environment the test suite last passed in (Python 3.13).
+# Every install path uses it:  pip install -r requirements.txt -c constraints.txt
+#
+# To refresh: upgrade in a clean virtual environment, run the tests (python run_tests.py), then copy the new
+# versions of THESE packages from `pip freeze`. Do not paste a whole `pip freeze` here: packages that
+# requirements.txt does not ask for do not belong in this file (test_deploy_scripts.py checks).
+# Document / video tooling is pinned separately in constraints-dev.txt.
+#
+# Not pinned here: uvloop (pulled in by uvicorn[standard] on Linux only, so it is absent from the Windows
+# environment these versions were taken from). Pin it when refreshing from a Linux build.
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anthropic==2.17.0
 anyio==4.16.0
-APScheduler==3.11.3
-attrs==26.1.0
 certifi==2026.11.20
 cffi==2.1.1
-charset-normalizer==3.5.3
 click==8.5.1
 croniter==7.0.0
 cryptography==51.0.0
 docstring_parser==0.18.0
-edge-tts==7.4.2
 fastapi==0.165.0
-frozenlist==1.8.0
 h11==0.16.0
 httpcore==1.0.9
 httpcore2==2.18.1
@@ -27,12 +27,8 @@ httptools==0.9.0
 httpx==0.29.0
 httpx2==2.18.1
 idna==3.20
-imageio-ffmpeg==0.8.2
 jiter==0.19.0
-multidict==7.2.1
 opentelemetry-api==1.45.3
-pillow==13.0.0
-propcache==0.5.4
 psycopg2-binary==2.9.13
 pycparser==3.12
 pydantic==2.14.4
@@ -40,17 +36,13 @@ pydantic_core==2.50.5
 python-dateutil==4.0.0
 python-dotenv==1.2.4
 PyYAML==6.0.4
-reportlab==5.1.3
 sniffio==1.3.1
 SQLAlchemy==2.1.9
 starlette==1.10.0
-tabulate==0.10.0
 truststore==0.10.5
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 tzdata==2026.6
-tzlocal==5.4.5
 uvicorn==0.55.0
 watchfiles==1.3.0
 websockets==17.4
-yarl==1.25.1

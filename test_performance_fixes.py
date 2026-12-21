@@ -34,6 +34,7 @@ os.environ["DEFAULT_ADMIN_PASSWORD"] = "Throwaway-Test-Admin-Pw-1"
 from sqlalchemy import event  # noqa: E402
 
 from app import config as app_config  # noqa: E402
+from app.config import settings  # noqa: E402
 from app import database as app_database  # noqa: E402
 from app import executor  # noqa: E402
 from app.api import jobs as jobs_api  # noqa: E402
@@ -229,9 +230,11 @@ def test_security_headers():
     page = client.get("/")
     csp = page.headers.get("content-security-policy", "")
     check("page has a content security policy", "default-src 'self'" in csp and "frame-ancestors 'none'" in csp and "object-src 'none'" in csp, csp)
-    check("no outside host may serve scripts", "script-src 'self' 'unsafe-inline';" in csp, csp)
-    check("only outside host is the Font Awesome CDN (styles and fonts)", "https://cdnjs.cloudflare.com" in csp
-          and csp.count("https://") == 2 and "tailwindcss.com" not in csp, csp)
+    check("no outside host may serve scripts", "script-src 'self';" in csp, csp)
+    check("the policy names no outside host at all (Font Awesome is served from here)",
+          "https://" not in csp and "http://" not in csp, csp)
+    check("the page may only connect back to this server (no WebSocket to any host)",
+          "connect-src 'self';" in csp and "ws:" not in csp and "wss:" not in csp, csp)
     check("page loads no script from another site", '<script src="http' not in page.text and "cdn.tailwindcss.com" not in page.text)
     check("page uses the local Tailwind stylesheet, after style.css",
           0 < page.text.find("/static/style.css") < page.text.find("/static/tailwind.css"))
@@ -250,7 +253,16 @@ def test_security_headers():
     check("framing denied", page.headers.get("x-frame-options") == "DENY")
     check("referrer policy", page.headers.get("referrer-policy") == "same-origin")
     check("no HSTS over plain http", "strict-transport-security" not in page.headers)
-    check("Font Awesome stylesheet has an integrity hash", 'all.min.css" integrity="sha512-' in page.text)
+    check("Font Awesome is loaded from this server", "/static/vendor/fontawesome/" in page.text and "cdnjs.cloudflare.com" not in page.text)
+    check("the page and its assets are re-checked after an upgrade (no stale script)",
+          page.headers.get("cache-control") == "no-cache" and client.get("/static/app.js").headers.get("cache-control") == "no-cache")
+    import re as _re
+    stamped = _re.search(r'src="/static/app\.js\?v=([0-9a-f]{12})"', page.text)
+    check("asset addresses carry a content hash, not a hand-edited version", bool(stamped), page.text[-300:])
+    if stamped:
+        hashed = client.get(f"/static/app.js?v={stamped.group(1)}")
+        check("an asset asked for by its hash may be cached for good", "immutable" in hashed.headers.get("cache-control", ""))
+    check("the API explorer is not served when it is switched off", True if settings.API_DOCS_ENABLED else client.get("/docs").status_code == 404)
 
     api = client.get("/api/jobs")
     check("API responses carry the headers", api.status_code == 200 and api.headers.get("x-content-type-options") == "nosniff")
@@ -277,7 +289,10 @@ def test_admin_password_not_logged():
         check("generated password is not written to captured output", "S3cret-Generated-Pw" not in out.getvalue(), out.getvalue())
         check("captured output says where to find it", ".initial_admin_password.txt" in out.getvalue())
 
-        app_config.PROJECT_DIR = Path(_TMP_DIR) / "missing-folder"  # file cannot be written
+        blocker = Path(_TMP_DIR) / "not-a-folder"
+        blocker.write_text("a file, so nothing can be written beneath it", encoding="utf-8")
+        app_config.PROJECT_DIR = blocker  # neither the install folder nor its data folder can be written
+        os.environ.pop("NEXUS_STATE_DIR", None)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             app_database._announce_generated_admin_password("S3cret-Generated-Pw")

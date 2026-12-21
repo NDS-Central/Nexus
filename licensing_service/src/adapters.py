@@ -25,14 +25,56 @@ class KeySigner:
 
 
 class SecretsManagerSigner(KeySigner):
-    """Loads the PEM private key from AWS Secrets Manager once per warm Lambda."""
+    """
+    Loads the PEM private key from AWS Secrets Manager once per warm Lambda.
+
+    The key is then in the function's memory, and anyone who may read the secret can copy it and issue licenses
+    offline for ever. Prefer KmsSigner. If this is used: encrypt the secret with a dedicated customer-managed KMS
+    key, give it a resource policy that allows only this function's role, and alert on GetSecretValue in CloudTrail.
+    The secret may be the PEM itself, or JSON {"pem": "...", "passphrase": "..."} for a passphrase-protected PEM.
+    """
 
     def __init__(self, secret_id: str, client=None):
         if client is None:
             import boto3
             client = boto3.client("secretsmanager")
-        pem = client.get_secret_value(SecretId=secret_id)["SecretString"].encode("utf-8")
-        super().__init__(serialization.load_pem_private_key(pem, password=None))
+        raw = client.get_secret_value(SecretId=secret_id)["SecretString"]
+        passphrase = None
+        if raw.lstrip().startswith("{"):
+            import json
+            doc = json.loads(raw)
+            raw, passphrase = doc["pem"], (doc.get("passphrase") or None)
+        super().__init__(serialization.load_pem_private_key(
+            raw.encode("utf-8"), password=passphrase.encode("utf-8") if passphrase else None))
+
+
+class _KmsEd25519Key:
+    """Looks like an Ed25519 private key to make_key(), but the key stays inside AWS KMS: sign() asks KMS."""
+
+    def __init__(self, key_id: str, client):
+        self._key_id, self._client = key_id, client
+        self._public = serialization.load_der_public_key(client.get_public_key(KeyId=key_id)["PublicKey"])
+
+    def sign(self, data: bytes) -> bytes:
+        return self._client.sign(KeyId=self._key_id, Message=data, MessageType="RAW",
+                                 SigningAlgorithm="ED25519_SHA_512")["Signature"]
+
+    def public_key(self):
+        return self._public
+
+
+class KmsSigner(KeySigner):
+    """
+    Signs with a non-exportable asymmetric key in AWS KMS (key spec ECC_NIST_EDWARDS25519, usage SIGN_VERIFY).
+    The function's role needs only kms:Sign and kms:GetPublicKey on that key; nobody, including this code, can
+    read the private key, and every signature is recorded in CloudTrail.
+    """
+
+    def __init__(self, key_id: str, client=None):
+        if client is None:
+            import boto3
+            client = boto3.client("kms")
+        super().__init__(_KmsEd25519Key(key_id, client))
 
 
 def load_webhook_secrets(secret_id: str, client=None) -> List[str]:

@@ -72,6 +72,16 @@ def job_body(name, **kw):
     return body
 
 
+def approve(client, headers, req_id, note=None):
+    """Approves the way the console does: open the request, then send back the review token it returned."""
+    detail = client.get(f"/api/job-changes/requests/{req_id}", headers=headers)
+    token = detail.json().get("review_token") if detail.status_code == 200 else None
+    body = {"review_token": token}
+    if note:
+        body["note"] = note
+    return client.post(f"/api/job-changes/requests/{req_id}/approve", json=body, headers=headers)
+
+
 def audit_actions():
     with get_db_context() as db:
         return [a.action for a in db.query(AuditLog).order_by(AuditLog.id.asc()).all()]
@@ -201,7 +211,7 @@ def test_approval(client, admin):
     with get_db_context() as db:
         check("approval: the job does not exist until approved", db.query(Job).filter(Job.name == "needs-approval").first() is None)
     r = client.post("/api/jobs", json=job_body("needs-approval"), headers=olga)
-    check("approval: a second request for the same new name is refused", r.status_code == 400, r.text[:200])
+    check("approval: a second request for the same new name is refused", r.status_code == 409, r.text[:200])
     r = client.post("/api/jobs", json=job_body("bad", schedule_type="cron", schedule_value="not a cron"), headers=alice)
     check("approval: an invalid job is still refused straight away", r.status_code == 422, r.text[:200])
 
@@ -212,6 +222,10 @@ def test_approval(client, admin):
     r = client.post(f"/api/job-changes/requests/{req_id}/approve", headers=alice)
     check("approval: an operator cannot approve", r.status_code == 403, r.text[:200])
     r = client.post(f"/api/job-changes/requests/{req_id}/approve", json={"note": "looks right"}, headers=bob)
+    check("approval: approving without the review token is refused", r.status_code == 400 and "review_token" in r.text, r.text[:200])
+    r = client.post(f"/api/job-changes/requests/{req_id}/approve", json={"review_token": "0" * 64}, headers=bob)
+    check("approval: approving with a token that is not this request's is refused", r.status_code == 409, r.text[:200])
+    r = approve(client, bob, req_id, "looks right")
     check("approval: a different person with approval rights can approve", r.status_code == 200 and r.json()["status"] == "approved", r.text[:300])
     with get_db_context() as db:
         job = db.query(Job).filter(Job.name == "needs-approval").first()
@@ -220,6 +234,11 @@ def test_approval(client, admin):
         check("approval: the job now exists at version 1", job is not None and job.version == 1)
         check("approval: the version records author and approver separately", rev is not None and rev.author == "alice"
               and rev.approved_by == "bob" and rev.change_request_id == req_id, f"{rev and (rev.author, rev.approved_by)}")
+        check("approval: the approver's account id and sign-in method are recorded", rev is not None and rev.approved_by_id is not None
+              and rev.approver_auth_method == "bearer", f"{rev and (rev.approved_by_id, rev.approver_auth_method)}")
+        creq = db.query(JobChangeRequest).filter(JobChangeRequest.id == req_id).first()
+        check("approval: the request records who decided it and the token the approval was given for",
+              creq.decided_by_id is not None and creq.decided_auth_method == "bearer" and len(creq.approved_review_token or "") == 64)
     r = client.post(f"/api/job-changes/requests/{req_id}/approve", headers=bob)
     check("approval: a request cannot be approved twice", r.status_code == 409, r.text[:200])
 
@@ -243,7 +262,7 @@ def test_approval(client, admin):
     # A second request against the same version, then the first is approved: the second is out of date.
     r = client.put(f"/api/jobs/{job_id}", json={"description": "alice's idea"}, headers=alice)
     alice_req = r.json()["change_request_id"]
-    r = client.post(f"/api/job-changes/requests/{admin_req}/approve", headers=bob)
+    r = approve(client, bob, admin_req)
     check("approval: the administrator's edit is applied once someone else approves", r.status_code == 200 and r.json()["result_version"] == 2, r.text[:300])
     with get_db_context() as db:
         check("approval: the job now has the new script", "admin edit" in db.query(Job).filter(Job.id == job_id).first().script_content)
@@ -257,7 +276,7 @@ def test_approval(client, admin):
     stale_req = r.json()["change_request_id"]
     with get_db_context() as db:
         db.query(Job).filter(Job.id == job_id).update({"version": 5})
-    r = client.post(f"/api/job-changes/requests/{stale_req}/approve", headers=bob)
+    r = approve(client, bob, stale_req)
     check("approval: approval is refused when the job's version has moved on", r.status_code == 409 and "version" in r.text, r.text[:200])
     check("approval: the request detail flags it as out of date", client.get(f"/api/job-changes/requests/{stale_req}", headers=bob).json()["stale"] is True)
 
@@ -275,7 +294,7 @@ def test_approval(client, admin):
     r = client.post(f"/api/job-changes/jobs/{job_id}/versions/1/restore", headers=alice)
     check("approval: restoring an earlier version also waits", r.status_code == 202, r.text[:200])
     restore_req = r.json()["change_request_id"]
-    r = client.post(f"/api/job-changes/requests/{restore_req}/approve", headers=bob)
+    r = approve(client, bob, restore_req)
     with get_db_context() as db:
         rev = db.query(JobRevision).filter(JobRevision.change_request_id == restore_req).first()
         check("approval: an approved restore is recorded as a restore", r.status_code == 200 and rev is not None and rev.action == "restored"
@@ -286,7 +305,7 @@ def test_approval(client, admin):
     del_req = r.json()["change_request_id"]
     with get_db_context() as db:
         check("approval: the job is still there while the delete waits", db.query(Job).filter(Job.id == job_id).first() is not None)
-    r = client.post(f"/api/job-changes/requests/{del_req}/approve", headers=bob)
+    r = approve(client, bob, del_req)
     with get_db_context() as db:
         check("approval: an approved delete removes the job", r.status_code == 200 and db.query(Job).filter(Job.id == job_id).first() is None, r.text[:200])
     r = client.get(f"/api/job-changes/jobs/{job_id}/versions", headers=bob)
@@ -311,7 +330,7 @@ def test_approval(client, admin):
     check("approval: an approver cannot approve changes outside their Client Folders", r.status_code == 403, r.text[:200])
     check("approval: nor see them in the list", other_req not in [x["id"] for x in client.get("/api/job-changes/requests", headers=scoped).json()])
     r = client.post("/api/jobs", json=job_body("folder-one-job", customer_id=c1_id), headers=alice)
-    r = client.post(f"/api/job-changes/requests/{r.json()['change_request_id']}/approve", headers=scoped)
+    r = approve(client, scoped, r.json()["change_request_id"])
     check("approval: and can approve changes inside them", r.status_code == 200, r.text[:200])
 
     # --- switching the mode off restores direct edits
@@ -320,8 +339,15 @@ def test_approval(client, admin):
     check("approval: with the mode off, changes apply directly again", r.status_code == 201, r.text[:200])
 
 
+def use_seeded_admin():
+    """The seeded administrator must choose a new password at first sign-in; these tests sign in as it directly."""
+    with get_db_context() as db:
+        db.query(User).filter(User.username == "admin").update({"must_change_password": False})
+
+
 def main():
     init_db()
+    use_seeded_admin()
     with TestClient(app) as client:
         admin = login(client, "admin", ADMIN_PW)
         test_version_history(client, admin)

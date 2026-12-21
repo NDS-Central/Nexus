@@ -40,9 +40,10 @@ os.environ["DEFAULT_ADMIN_PASSWORD"] = "Throwaway-Test-Admin-Pw-1"
 from sqlalchemy import event, text  # noqa: E402
 
 from app import notifications, scheduler as sched_mod  # noqa: E402
+from app.config import settings  # noqa: E402
 from app.database import SessionLocal, engine as db_engine, get_db_context, init_db  # noqa: E402
-from app.leader import LEASE_KEY, SchedulerLease, _process_alive  # noqa: E402
-from app.models import Job, JobRun, SystemState  # noqa: E402
+from app.leader import LEASE_KEY, SchedulerLease, _process_alive, machine_identity  # noqa: E402
+from app.models import AuditLog, Job, JobRun, SystemState  # noqa: E402
 from app.scheduler import JobSchedulerEngine, utcnow  # noqa: E402
 
 FAILS = []
@@ -161,7 +162,8 @@ def test_lease():
     check("lease: this process is seen as alive", _process_alive(os.getpid()) is True)
     with get_db_context() as db:
         db.query(SystemState).filter(SystemState.key == LEASE_KEY).update({"value": json.dumps({
-            "instance": "dead:1:x", "host": socket.gethostname(), "pid": gone.pid, "beat": 9, "at": "earlier"})})
+            "instance": "dead:1:x", "host": socket.gethostname(), "machine": machine_identity(), "pid": gone.pid,
+            "beat": 9, "at": "earlier"})})
     d = short_lease(60)
     ok, why = d.try_acquire()
     check("lease: a crashed holder on the same machine is replaced at once", ok and "no longer running" in why, why)
@@ -378,11 +380,92 @@ async def test_shutdown_interrupt():
           len(rows) == 1 and rows[0]["status"] == "cancelled" and rows[0]["pending"] is False, str(rows))
 
 
+async def test_file_trigger_memory():
+    """Files are remembered in their own table, must stop changing first, and are worked through in batches."""
+    from app.models import ProcessedFile
+    watch = Path(_TMP_DIR) / "incoming_settle"
+    watch.mkdir()
+    job_id = make_job(name="settle-watcher", schedule_type="file_watch", watch_folder=str(watch), watch_pattern="*.dat")
+    eng = JobSchedulerEngine()
+
+    # 1. A file is not complete just because it was unchanged for an instant.
+    settings.FILE_WATCH_SETTLE_SECONDS = 2
+    target = watch / "upload.dat"
+    target.write_text("part 1")
+    await eng._check_file_triggers()
+    check("settle: a file that has only just appeared does not start a run", len(runs_of(job_id)) == 0, str(runs_of(job_id)))
+    await asyncio.sleep(1.2)
+    target.write_text("part 1 and part 2")          # the upload carries on
+    await eng._check_file_triggers()
+    await asyncio.sleep(1.2)
+    await eng._check_file_triggers()
+    check("settle: a file that is still changing keeps waiting", len(runs_of(job_id)) == 0, str(runs_of(job_id)))
+    await asyncio.sleep(2.1)
+    await eng._check_file_triggers()
+    check("settle: once it has stopped changing for the settle time it starts one run", len(runs_of(job_id)) == 1, str(runs_of(job_id)))
+    (watch / "still-arriving.dat.part").write_text("x")
+    settings.FILE_WATCH_SETTLE_SECONDS = 0
+    await eng._check_file_triggers()
+    check("settle: a file with a 'still arriving' name (.part, .tmp) is left alone", len(runs_of(job_id)) == 1)
+
+    # 2. The memory of a handled file survives a restart AND the pruning of its run log.
+    with get_db_context() as db:
+        remembered = db.query(ProcessedFile).filter(ProcessedFile.job_id == job_id).count()
+        db.query(JobRun).filter(JobRun.job_id == job_id).delete(synchronize_session=False)   # retention removed the run
+    fresh = JobSchedulerEngine()                                                             # a restart
+    await fresh._check_file_triggers()
+    check("memory: handled files are recorded in their own table", remembered == 1)
+    check("memory: after a restart a handled file is not run again, even though its run log was pruned",
+          len(runs_of(job_id)) == 0, str(runs_of(job_id)))
+    target.write_text("a new delivery under the same name")
+    os.utime(target, (time.time() + 5, time.time() + 5))
+    await fresh._check_file_triggers()
+    check("memory: the same name with new content does start a run", len(runs_of(job_id)) == 1, str(runs_of(job_id)))
+    target.unlink()
+    fresh._watch_cleanup_at.clear()
+    await fresh._check_file_triggers()
+    with get_db_context() as db:
+        left = db.query(ProcessedFile).filter(ProcessedFile.job_id == job_id).count()
+    check("memory: a file that has left the folder is forgotten (the table does not grow for ever)", left == 0, str(left))
+
+    # 3. A large drop is worked through in batches instead of never triggering.
+    bulk = Path(_TMP_DIR) / "incoming_bulk"
+    bulk.mkdir()
+    bulk_job = make_job(name="bulk-watcher", schedule_type="file_watch", watch_folder=str(bulk), watch_pattern="*.csv")
+    for i in range(130):
+        (bulk / f"statement_{i:03d}.csv").write_text("x")
+    settings.FILE_WATCH_BATCH_SIZE = 50
+    t0 = time.monotonic()
+    await fresh._check_file_triggers()
+    first_pass = len(runs_of(bulk_job))
+    await fresh._check_file_triggers()
+    await fresh._check_file_triggers()
+    took = time.monotonic() - t0
+    check("bulk: 130 files arriving at once are triggered, a batch per pass", first_pass == 50 and len(runs_of(bulk_job)) == 130,
+          f"first pass {first_pass}, total {len(runs_of(bulk_job))}")
+    check("bulk: it does not take a quarter second per file any more", took < 20, f"{took:.1f}s")
+    settings.FILE_WATCH_BATCH_SIZE = 200
+
+    # 4. The scheduler will not watch (and so will never move or delete files in) its own folders.
+    from app.config import PROJECT_DIR
+    own = make_job(name="own-folder-watcher", schedule_type="file_watch", watch_folder=str(PROJECT_DIR), watch_pattern="*.*",
+                   watch_action="delete")
+    await fresh._check_file_triggers()
+    check("paths: the install folder is refused as a watch folder", len(runs_of(own)) == 0 and (PROJECT_DIR / "run.py").exists())
+    with get_db_context() as db:
+        refused = db.query(AuditLog).filter(AuditLog.action == "WATCH_FOLDER_REFUSED").count()
+    check("paths: the refusal is in the audit trail", refused >= 1)
+    with get_db_context() as db:
+        for jid in (job_id, bulk_job, own):
+            db.query(Job).filter(Job.id == jid).update({"is_enabled": False})
+
+
 async def test_folder_scans():
     watch = Path(_TMP_DIR) / "incoming"
     watch.mkdir()
     job_id = make_job(name="watcher", schedule_type="file_watch", watch_folder=str(watch), watch_pattern="*.csv")
     eng = JobSchedulerEngine()
+    settings.FILE_WATCH_SETTLE_SECONDS = 0   # the settle time has its own test (test_file_trigger_memory)
 
     (watch / "a.csv").write_text("1")
     (watch / "ignored.txt").write_text("1")
@@ -449,6 +532,7 @@ async def main_async():
     await test_crash_recovery()
     await test_shutdown_interrupt()
     await test_folder_scans()
+    await test_file_trigger_memory()
 
 
 def main():

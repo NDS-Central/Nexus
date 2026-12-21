@@ -1,0 +1,3 @@
+# Third-party files, kept byte for byte as published: index.html pins the stylesheet by its hash, so a
+# line-ending conversion on checkout would stop the browser from applying it.
+* -text

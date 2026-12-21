@@ -5,10 +5,42 @@
     Exports an existing trusted Windows Server certificate (if exportable in Cert:\LocalMachine\My)
     or generates a SAN TLS certificate covering the server's hostname, FQDN, and IP addresses,
     and configures SSL_CERTFILE and SSL_KEYFILE. Restart NexusOrchestrator afterwards to serve HTTPS.
+
+    A certificate issued by your corporate CA for this server's name is the better choice: request one into
+    Cert:\LocalMachine\My (certreq / AD CS auto-enrolment) with an exportable key and this script picks it up.
+    The self-signed fallback makes browsers warn until the certificate is trusted by Group Policy.
+.PARAMETER ServiceAccount
+    The account the NexusOrchestrator service or scheduled task runs as. It is given READ access to certs\
+    (the service must be able to read the private key). Default: the account the service / task is
+    registered with. Without that grant a dedicated service account cannot read the key and the server
+    quietly stays on localhost.
 #>
+param(
+    [string]$ServiceAccount = ""
+)
 $ErrorActionPreference = "Stop"
 $ProjectDir = $PSScriptRoot
 Set-Location $ProjectDir
+. (Join-Path $ProjectDir "scripts\NexusServerControl.ps1")
+
+if (-not (Test-NexusAdministrator)) { throw "Run this from an Administrator PowerShell: it changes folder permissions and .env." }
+$EnvFile = Join-Path $ProjectDir ".env"
+if (-not (Test-Path $EnvFile)) { throw ".env not found in $ProjectDir. Run install_windows_server.ps1 first." }
+
+# Who must be able to read the private key: the account the server really runs as.
+if (-not $ServiceAccount) { $ServiceAccount = (Get-NexusServerRegistration).Account }
+if (-not $ServiceAccount) {
+    $State = Read-NexusInstallState -ProjectDir $ProjectDir
+    if ($State) { $ServiceAccount = $State.service_account }
+}
+$ServiceSid = $null
+if ($ServiceAccount -and $ServiceAccount -notmatch '^(NT AUTHORITY\\)?SYSTEM$|^LocalSystem$') {
+    try {
+        $ServiceSid = (New-Object System.Security.Principal.NTAccount($ServiceAccount)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        throw "Service account '$ServiceAccount' was not found. Pass -ServiceAccount with the account the server runs as. Nothing was changed."
+    }
+}
 
 $CertDir = Join-Path $ProjectDir "certs"
 New-Item -ItemType Directory -Path $CertDir -Force | Out-Null
@@ -112,20 +144,48 @@ print('Generated self-signed SAN certificate for:', fqdn or host, '- valid for 3
 }
 Remove-Item Env:\_NEXUS_PFX_PASS -ErrorAction SilentlyContinue
 
-# The private key is stored unencrypted (uvicorn needs it that way), so lock the folder down:
-# only SYSTEM, Administrators and the account running this script (normally the service installer) can read it.
-$Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-& icacls $CertDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${Me}:(OI)(CI)F" | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Warning "Could not restrict permissions on $CertDir. Restrict access to server.key manually." }
-
-# 3. Ensure run.py supports SSL_CERTFILE / SSL_KEYFILE & configure .env
-$EnvFile = Join-Path $ProjectDir ".env"
-$EnvText = Get-Content $EnvFile -Raw
-if ($EnvText -notmatch "SSL_CERTFILE=") {
-    $EnvText += "`nSSL_CERTFILE=certs/server.crt`nSSL_KEYFILE=certs/server.key`n"
-    Set-Content -Path $EnvFile -Value $EnvText -Encoding UTF8
+# The private key is stored unencrypted (uvicorn needs it that way), so lock the folder down: SYSTEM and
+# Administrators have full control, the service account may READ it, and nobody else has any access.
+$CertGrants = @("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
+if ($ServiceSid) { $CertGrants += "*${ServiceSid}:(OI)(CI)RX" }
+& icacls $CertDir /inheritance:r /grant:r @CertGrants | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Could not restrict permissions on $CertDir. HTTPS was NOT switched on; fix the folder's permissions and run this script again." }
+& icacls (Join-Path $CertDir "*") /reset /T /C /Q | Out-Null
+if (-not $ServiceSid -and $ServiceAccount) {
+    Write-Host "The server runs as $ServiceAccount, which already has access to $CertDir." -ForegroundColor DarkGray
+} elseif (-not $ServiceAccount) {
+    Write-Warning "No service or scheduled task is registered yet, so no service account was given access to $CertDir. After registering it, run this script again with -ServiceAccount (or run scripts\lock_down_install_folder.ps1)."
 }
 
-Write-Host "HTTPS certificate ready in $CertDir!" -ForegroundColor Green
-Write-Host "Restart NexusOrchestrator to start serving HTTPS:  .\restart_nexus.ps1  (or restart its Windows service / scheduled task)." -ForegroundColor Yellow
+# 3. Switch HTTPS on in .env. Only an ACTIVE setting counts: the template ships these two lines commented
+#    out ("# SSL_CERTFILE=..."), and treating that comment as "already set" used to leave HTTPS off while
+#    this script reported success.
+function Set-EnvSetting([string]$Text, [string]$Name, [string]$Value) {
+    $Line = ("$Name=$Value").Replace('$', '$$')
+    $Active = "(?m)^[ \t]*" + [regex]::Escape($Name) + "[ \t]*=[^\r\n]*"
+    $Commented = "(?m)^[ \t]*#[ \t]*" + [regex]::Escape($Name) + "[ \t]*=[^\r\n]*"
+    if ([regex]::IsMatch($Text, $Active)) { return ([regex]$Active).Replace($Text, $Line, 1) }
+    if ([regex]::IsMatch($Text, $Commented)) { return ([regex]$Commented).Replace($Text, $Line, 1) }
+    return $Text.TrimEnd() + "`r`n$Name=$Value`r`n"
+}
+$EnvText = Get-Content $EnvFile -Raw
+$EnvText = Set-EnvSetting $EnvText "SSL_CERTFILE" "certs/server.crt"
+$EnvText = Set-EnvSetting $EnvText "SSL_KEYFILE" "certs/server.key"
+Set-Content -Path $EnvFile -Value $EnvText -Encoding UTF8
+
+# 4. Prove it: ask the application itself how it will listen with these settings. Anything but https means
+#    the next start would still answer on localhost only.
+$PlanCheck = "from app.transport import plan_listener; import sys; p = plan_listener(sys.argv[1]); print(p.scheme + '|' + str(p.host) + '|' + str(p.notice or ''))"
+$ErrorActionPreference = "Continue"
+$Plan = (& $VenvPython -c $PlanCheck $ProjectDir 2>$null | Select-Object -Last 1)
+$PlanExit = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($PlanExit -ne 0 -or -not $Plan -or -not "$Plan".StartsWith("https|")) {
+    Write-Host "HTTPS is NOT on: with the settings just written the server would still listen as '$Plan'." -ForegroundColor Red
+    Write-Host "Check that certs\server.crt and certs\server.key exist and that SSL_CERTFILE / SSL_KEYFILE in .env are not commented out." -ForegroundColor Yellow
+    exit 1
+}
+
+Write-Host "HTTPS certificate ready in $CertDir and switched on in .env." -ForegroundColor Green
+Write-Host "Restart NexusOrchestrator to start serving HTTPS:  .\restart_nexus.ps1" -ForegroundColor Yellow
 Write-Host "Users then browse to https://${Fqdn}:<port> instead of http://." -ForegroundColor Yellow

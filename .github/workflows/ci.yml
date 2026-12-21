@@ -1,0 +1,192 @@
+# Release gate. Every pull request and every push to main must pass all of these jobs before it can be merged
+# or deployed. Make them REQUIRED status checks in the branch protection of main (Settings > Branches), together
+# with at least one approving review from someone other than the author: this file cannot enforce that itself.
+#
+#   tests              the offline test suite on Windows (the platform the product runs jobs on)
+#   script-checks      shell syntax of the deploy scripts
+#   dependency-audit   known vulnerabilities in the pinned Python packages and the UI build tooling
+#   static-analysis    ruff (syntax errors, undefined names) and Bandit over the application code
+#   (the base image digest is enforced at release by gcp/cloudbuild.yaml; CODEOWNERS lists who must review)
+#   secret-scan        gitleaks over the full history of the change
+#   container-image    builds gcp/Dockerfile and scans the image for fixable critical / high vulnerabilities
+#   postgres-smoke     schema create + upgrade, a huge exit code and NUL output against a real PostgreSQL service
+#   mypy               type check of app/ (advisory: continue-on-error, not a required check)
+#
+# Not here, on purpose: (1) The offline tests are standalone scripts run by run_tests.py (which discovers
+# test_*.py), not pytest modules, so pytest collection is not needed and is not attempted. (2) The rest of that
+# suite sets its own temporary SQLite database, so only the smoke test runs on PostgreSQL. (3) battery_tests.py
+# drives a RUNNING server and signs in as an administrator, so it cannot run unauthenticated; see the deployment guide.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            constraints.txt
+            constraints-dev.txt
+      - name: Install the pinned packages
+        run: python -m pip install -r requirements-dev.txt -c constraints.txt -c constraints-dev.txt
+      - name: Offline test suite
+        # No server and no .env: each test script sets what it needs and uses a temporary database.
+        env:
+          APP_ENV: development
+          AUTH_REQUIRED: "true"
+        run: python run_tests.py
+
+  script-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax
+        run: |
+          set -euo pipefail
+          for f in gcp/*.sh scripts/*.sh; do bash -n "$f"; done
+      - name: PowerShell syntax
+        shell: pwsh
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch 'node_modules|\.venv' } | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { $bad++; Write-Host "::error file=$($_.FullName)::$($errors[0].Message)" }
+          }
+          if ($bad) { exit 1 }
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Python packages (the versions production installs)
+        run: |
+          python -m pip install pip-audit
+          pip-audit --requirement constraints.txt --strict
+          pip-audit --requirement licensing_service/src/requirements.txt --strict
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: UI build tooling
+        run: npm audit --package-lock-only --audit-level=high
+
+  static-analysis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: ruff (syntax errors, undefined names, broken comparisons)
+        run: |
+          python -m pip install ruff
+          ruff check --select E9,F63,F7,F82 .
+      - name: Byte-compile every Python file
+        run: python -m compileall -q app scripts licensing_service run.py run_tests.py
+      - name: Bandit
+        run: |
+          python -m pip install bandit
+          bandit -r app scripts licensing_service/src run.py --severity-level high --confidence-level high
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 detect --source /repo --redact --verbose --no-banner
+
+  container-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image exactly as a release does
+        run: docker build -f gcp/Dockerfile --build-arg BUILD_COMMIT=${{ github.sha }} -t nexus-ci:${{ github.sha }} .
+      - name: The image must not start as an open console
+        # Sign-in required and the production profile are baked in; without an HTTPS setting run.py listens on
+        # loopback inside the container only.
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint python nexus-ci:${{ github.sha }} -c "import os; assert os.environ['AUTH_REQUIRED'] == 'true' and os.environ['APP_ENV'] == 'production'"
+          test "$(docker inspect --format '{{json .Config.Cmd}}' nexus-ci:${{ github.sha }})" = '["python","run.py"]'
+          test "$(docker inspect --format '{{.Config.User}}' nexus-ci:${{ github.sha }})" = 'nexus'
+      - name: The image carries no package installer
+        # pip (and its vendored urllib3, msgpack and setuptools copies) is removed after the install; see gcp/Dockerfile.
+        run: |
+          set -euo pipefail
+          if docker run --rm --entrypoint python nexus-ci:${{ github.sha }} -c "import pip" 2>/dev/null; then
+            echo "pip is still installed in the image" >&2; exit 1
+          fi
+      - name: Vulnerability scan (fixable critical and high)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 image \
+            --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --no-progress nexus-ci:${{ github.sha }}
+
+  postgres-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nexus
+          POSTGRES_PASSWORD: nexus_ci_only
+          POSTGRES_DB: nexus_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexus -d nexus_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            constraints.txt
+            constraints-dev.txt
+      - name: Install the pinned packages
+        run: python -m pip install -r requirements-dev.txt -c constraints.txt -c constraints-dev.txt
+      - name: PostgreSQL smoke test
+        env:
+          NEXUS_TEST_POSTGRES_URL: postgresql+psycopg2://nexus:nexus_ci_only@localhost:5432/nexus_test
+        run: python test_remaining_postgres_smoke.py
+
+  mypy:
+    # Advisory: the code base is not fully annotated, so this reports and never blocks a merge. The step (not the
+    # job) continues on error, so the check shows green on the pull request while the findings stay in the log.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: mypy app/ (findings are advisory)
+        continue-on-error: true
+        run: |
+          python -m pip install mypy
+          mypy --config-file mypy.ini app

@@ -1,195 +1,64 @@
-# Google Cloud Deployment Guide for Job Scheduler
+# Google Cloud deployment files
 
-This guide explains how to deploy the **Cloud Job Scheduler** to **Google Cloud Platform (GCP)** using **PostgreSQL** as the database.
+This folder holds the scripts and build files for Google Cloud. **The procedure itself is in one place:
+[`CLOUD_DEPLOYMENT_GUIDE_GCP_AWS.md`](../CLOUD_DEPLOYMENT_GUIDE_GCP_AWS.md), section 2.** This page only says what each file is and gives the one command per path, so the two cannot drift apart.
 
----
+| File | What it is |
+| :--- | :--- |
+| `deploy-cloud-run.sh` / `deploy-cloud-run.ps1` | Option A: Cloud Run + Cloud SQL. Builds the image from the current **commit**, deploys it by digest behind Identity-Aware Proxy. |
+| `deploy-gce-windows.ps1` | Option B: a Windows Server VM + Cloud SQL, for `.bat`, Windows PowerShell 5.1 and Active Directory. |
+| `windows-bootstrap.ps1` | First-boot script of that VM (passed by the deploy script; not run by hand). Runs once. |
+| `Dockerfile` | The container image. Starts the server with `python run.py`, as an unprivileged user, with sign-in required. |
+| `cloudbuild.build.yaml` | Build-only Cloud Build config used by the deploy scripts. |
+| `cloudbuild.yaml` | Test, build and deploy pipeline for a Cloud Build trigger. |
+| `docker-compose.yml`, `.env.example` | The application and PostgreSQL on one Docker host (evaluation or a small single server). |
 
-## Architectural Choices on Google Cloud
+## Option A: Cloud Run
 
-Depending on the nature of your scripts, you have two optimal architectures:
-
+```bash
+# Linux / macOS / Cloud Shell
+GCP_PROJECT_ID=YOUR_PROJECT_ID GCP_REGION=us-central1 SCHEDULER_TIMEZONE=America/Chicago \
+IAP_ACCESS_MEMBERS="group:nexus-users@example.com" ./gcp/deploy-cloud-run.sh
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ OPTION A: Google Cloud Run (Containerized, Fully Managed)                   │
-│                                                                             │
-│  [User / Web UI] ──> [Google Cloud Run Container]                           │
-│                      - Python 3.13                                          │
-│                      - PowerShell Core (pwsh) for Linux                     │
-│                      - Cloud SQL Auth Proxy Socket                          │
-│                                  │                                          │
-│                                  ▼                                          │
-│                      [Google Cloud SQL (PostgreSQL)]                        │
-│                                                                             │
-│  Best for: PowerShell Core (.ps1) scripts, Python (.py) scripts,            │
-│            serverless auto-scaling, and lowest cost.                        │
-└─────────────────────────────────────────────────────────────────────────────┘
-
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ OPTION B: Google Compute Engine Windows VM (Native Windows)                 │
-│                                                                             │
-│  [User / Web UI] ──> [GCE Windows Server 2022 VM]                           │
-│                      - Native Windows CMD (cmd.exe)                         │
-│                      - Native Windows PowerShell (powershell.exe & pwsh)    │
-│                      - Python 3.13                                          │
-│                                  │                                          │
-│                                  ▼                                          │
-│                      [Google Cloud SQL (PostgreSQL)]                        │
-│                                                                             │
-│  Best for: Legacy Windows Batch (.bat) scripts that require cmd.exe and     │
-│            Windows-specific binaries/drives, plus PowerShell and Python.    │
-└─────────────────────────────────────────────────────────────────────────────┘
+```powershell
+# Windows
+.\gcp\deploy-cloud-run.ps1 -ProjectId YOUR_PROJECT_ID -Region us-central1 -SchedulerTimezone America/Chicago `
+    -IapAccessMembers "group:nexus-users@example.com"
 ```
 
----
+What you need to know before running it (details in the guide):
 
-## Option A: Deploying to Google Cloud Run + Cloud SQL PostgreSQL
+- **It deploys a commit.** The script refuses a working tree with uncommitted changes, tags the image with the commit, deploys it by digest and checks that the service really runs that image. A failed build can no longer redeploy an older image and call it success.
+- **Jobs do not run inside the container by default.** A container has one account, so a job running there could read the vault master key and the database URL. Local jobs are refused (`JOB_RUN_AS_REQUIRED=true`); point jobs at a remote worker (agent, SSH, WinRM). `ALLOW_LOCAL_JOBS=true` / `-AllowLocalJobs` accepts the risk explicitly.
+  - The application enforces this on Cloud Run itself: with `K_SERVICE` set, `JOB_RUN_AS_REQUIRED=false` alone is ignored and local jobs stay refused unless `LOCAL_JOBS_NO_ISOLATION_ACK=true` is also set (a second, separate acknowledgment; the isolation report then shows a critical finding).
+  - Worker identity path: run a Nexus agent (or an SSH / WinRM target) on a VM or a second Cloud Run service that has its own service account, no access to the scheduler's secrets (`ENCRYPTION_MASTER_KEY`, `DATABASE_URL`) and, preferably, a Run-As-style least-privilege account; give each worker its own secret in `AGENT_SECRETS` (the fleet-wide `AGENT_SHARED_SECRET` is off in production), list it in `AGENT_ALLOWED_HOSTS`, and set the job's execution mode to `remote_agent`, `remote_ssh` or `remote_winrm`.
+- **The database** is created at a production size with a regional standby, daily backups, point-in-time recovery and deletion protection. `DB_PILOT=true` / `-DbPilot` gives a small single-zone instance for an evaluation.
+- **Escrow the vault master key** (`scheduler-master-key`) outside the project when the first deploy finishes, and delete the first-admin password secret after signing in. The script prints both commands.
 
-### Prerequisites
-- Google Cloud SDK (`gcloud` CLI) installed and authenticated:
-  ```bash
-  gcloud auth login
-  gcloud config set project YOUR_PROJECT_ID
-  ```
+A manual, step-by-step equivalent of the script is in the guide, section 2.2.
 
-### 1-Click Automated Deployment
-Run the automated deployment script:
-- **From Windows PowerShell**:
-  ```powershell
-  .\gcp\deploy-cloud-run.ps1 -ProjectId "YOUR_PROJECT_ID" -Region "us-central1"
-  ```
-- **From Linux/macOS Bash**:
-  ```bash
-  chmod +x gcp/deploy-cloud-run.sh
-  ./gcp/deploy-cloud-run.sh
-  ```
+## Option B: Windows Server VM
 
-### Manual Step-by-Step Instructions
+```powershell
+.\gcp\deploy-gce-windows.ps1 -ProjectId YOUR_PROJECT_ID -Zone us-central1-a `
+    -AllowedSourceRanges "10.20.0.0/16" -SchedulerTimezone America/Chicago
+```
 
-These are the same steps the script performs. The four sensitive values go into Secret Manager, never into `--set-env-vars`, where anyone who can view the service could read them. For production sizing see `CLOUD_DEPLOYMENT_GUIDE_GCP_AWS.md`, section 2.2.
+`-AllowedSourceRanges` is required. The VM gets **no public IP address**; you administer it over RDP through Identity-Aware Proxy, and the script waits until the VM reports that the server is installed and healthy. See [`WINDOWS_VM_DEPLOYMENT_GUIDE.md`](WINDOWS_VM_DEPLOYMENT_GUIDE.md).
 
-1. **Set the project and enable the APIs**:
-   ```bash
-   PROJECT_ID="YOUR_PROJECT_ID"
-   REGION="us-central1"
-   gcloud config set project "$PROJECT_ID"
-   gcloud services enable run.googleapis.com sqladmin.googleapis.com cloudbuild.googleapis.com secretmanager.googleapis.com
-   ```
+Do not install on the VM by hand with `git clone` and `pip install`: the bootstrap installs the same verified, versioned package that `prepare_server_copy.ps1` builds, with the pinned package versions, under a dedicated non-administrator account.
 
-2. **Create the Cloud SQL for PostgreSQL instance, database and user** (pilot size; the password is generated, never typed):
-   ```bash
-   DB_PASSWORD=$(openssl rand -hex 24)
-   gcloud sql instances create scheduler-postgres \
-       --database-version=POSTGRES_15 \
-       --tier=db-f1-micro \
-       --region="$REGION"
-   gcloud sql databases create scheduler_db --instance=scheduler-postgres
-   gcloud sql users create scheduler_user --instance=scheduler-postgres --password="$DB_PASSWORD"
-   INSTANCE_CONN=$(gcloud sql instances describe scheduler-postgres --format="value(connectionName)")
-   ```
-
-3. **Store the four values in Secret Manager** (same secret names the script and `cloudbuild.yaml` use):
-   ```bash
-   printf '%s' "postgresql+psycopg2://scheduler_user:${DB_PASSWORD}@/scheduler_db?host=/cloudsql/${INSTANCE_CONN}" \
-       | gcloud secrets create scheduler-database-url --data-file=-
-   openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' | gcloud secrets create scheduler-master-key --data-file=-
-   openssl rand -hex 48 | tr -d '\n' | gcloud secrets create scheduler-auth-key --data-file=-
-   openssl rand -hex 16 | tr -d '\n' | gcloud secrets create scheduler-admin-password --data-file=-
-   ```
-   Back up `scheduler-master-key`: it encrypts every stored credential, and they cannot be recovered without it.
-
-4. **Create a dedicated service account for the service, and let it read the secrets and reach the database** (job scripts run with this identity, so do not use the default Compute Engine account):
-   ```bash
-   RUN_SA="nexus-scheduler@${PROJECT_ID}.iam.gserviceaccount.com"
-   gcloud iam service-accounts create nexus-scheduler --display-name="NexusOrchestrator Cloud Run runtime"
-   sleep 15   # a new service account takes a few seconds to become usable
-   for S in scheduler-database-url scheduler-master-key scheduler-auth-key scheduler-admin-password; do
-       gcloud secrets add-iam-policy-binding "$S" --member="serviceAccount:${RUN_SA}" --role="roles/secretmanager.secretAccessor"
-   done
-   gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:${RUN_SA}" --role="roles/cloudsql.client"
-   ```
-
-5. **Build and push the image with Cloud Build** (run from the repository root):
-   ```bash
-   IMAGE="gcr.io/${PROJECT_ID}/cloud-job-scheduler:latest"
-   gcloud builds submit --config gcp/cloudbuild.build.yaml --substitutions "_IMAGE=${IMAGE}" .
-   ```
-
-6. **Deploy to Cloud Run**: one always-on instance, behind Identity-Aware Proxy, secrets from Secret Manager:
-   ```bash
-   gcloud services enable iap.googleapis.com
-   gcloud run deploy cloud-job-scheduler \
-       --image "$IMAGE" \
-       --region "$REGION" \
-       --platform managed \
-       --no-allow-unauthenticated --iap \
-       --service-account "$RUN_SA" \
-       --add-cloudsql-instances "$INSTANCE_CONN" \
-       --set-env-vars "APP_ENV=production,AUTH_REQUIRED=true,TLS_TERMINATED_BY_PROXY=true" \
-       --set-secrets "DATABASE_URL=scheduler-database-url:latest,ENCRYPTION_MASTER_KEY=scheduler-master-key:latest,AUTH_SECRET_KEY=scheduler-auth-key:latest,DEFAULT_ADMIN_PASSWORD=scheduler-admin-password:latest" \
-       --min-instances 1 --max-instances 1 --no-cpu-throttling \
-       --memory 1Gi \
-       --cpu 1
-   ```
-
-7. **Let Identity-Aware Proxy call the service, then let your people through it** (nobody can open the console until a member is added):
-   ```bash
-   PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
-   gcloud run services add-iam-policy-binding cloud-job-scheduler --region "$REGION" \
-       --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com" --role="roles/run.invoker"
-   gcloud iap web add-iam-policy-binding --region="$REGION" --resource-type=cloud-run --service=cloud-job-scheduler \
-       --member="group:nexus-users@example.com" --role="roles/iap.httpsResourceAccessor"
-   ```
-
-8. **Sign in** as `admin` with the generated password, then change it:
-   ```bash
-   gcloud secrets versions access latest --secret=scheduler-admin-password
-   ```
-
-Notes:
-- The console sits behind Identity-Aware Proxy: people sign in with Google first, then with their NexusOrchestrator account. Programs that call the API with an API key must also present a Google identity that IAP allows. The deploy scripts take the members to allow (`IAP_ACCESS_MEMBERS`, `-IapAccessMembers`) and have an explicit opt-out for a public URL (`ALLOW_PUBLIC=true`, `-AllowPublic`), which is not for production.
-- Keep exactly one instance with `--no-cpu-throttling`. The scheduler runs inside the web process: two instances run every job twice, and a throttled CPU stops schedules firing between web requests.
-- The container's disk is temporary. Keep scripts inline in the job, which stores them in the database.
-
----
-
-## Option B: Deploying to Google Compute Engine (Windows Server VM)
-
-If your `.bat` scripts rely on native Windows `cmd.exe` commands, drive letters, or Windows-specific COM/ActiveDirectory objects, deploy on a Windows Server VM:
-
-1. **Run the provisioning script**:
-   ```powershell
-   .\gcp\deploy-gce-windows.ps1 -ProjectId "YOUR_PROJECT_ID" -Zone "us-central1-a"
-   ```
-
-2. **Connect via RDP or GCP Console**, and inside PowerShell:
-   ```powershell
-   git clone <YOUR_REPO_URL> C:\JobScheduler
-   cd C:\JobScheduler
-   python -m venv .venv
-   .\.venv\Scripts\pip install -r requirements.txt
-   
-   # Set your Cloud SQL or external PostgreSQL connection string in .env
-   Set-Content .env "DATABASE_URL=postgresql+psycopg2://scheduler_user:password@<CLOUDSQL_IP>:5432/scheduler_db"
-   
-   # Start as a background service or run directly:
-   .\.venv\Scripts\python.exe run.py
-   ```
-
----
-
-## Local Development with PostgreSQL (Docker Compose)
-
-To run both PostgreSQL and the Job Scheduler locally in Docker before cloud deployment:
+## Docker Compose (one host)
 
 ```bash
 cd gcp
-cp .env.example .env      # then fill in the four values; the file shows how to generate them
+cp .env.example .env      # fill in the four values; the file shows how to generate them
 docker compose up -d --build
 ```
 
 - Compose refuses to start until `gcp/.env` holds a database password, the vault master key, the session signing key and the first admin password. `gcp/.env` is ignored by git.
-- Open `http://localhost:8080` and sign in as `admin` with the `NEXUS_ADMIN_PASSWORD` you set.
-- The console is published on this machine only (`127.0.0.1`). Set `NEXUS_BIND=0.0.0.0` in `gcp/.env` to allow other machines, after putting HTTPS in front of it.
-- PostgreSQL is created and persisted in the `pgdata` volume. It is not published on the host; use `docker compose exec postgres psql -U scheduler_user scheduler_db` to inspect it.
-- Keep a copy of `NEXUS_MASTER_KEY`: stored credentials cannot be read without it.
+- Open `http://localhost:8080` and sign in as `admin` with `NEXUS_ADMIN_PASSWORD`; you are asked to choose a new password at once.
+- The application port is published on this machine only, always. For access from other machines start the HTTPS proxy as well (`docker compose --profile https up -d`) after setting `NEXUS_HOSTNAME`, `NEXUS_TLS_PROXY=true` and `NEXUS_ALLOW_INSECURE_HTTP=false` in `gcp/.env`.
+- Jobs inside the container are refused unless `NEXUS_JOB_RUN_AS_REQUIRED=false` (no isolation; evaluation only).
+- PostgreSQL is not published on the host. Back it up with the `pg_dump` command shown in `docker-compose.yml`, and keep a copy of `NEXUS_MASTER_KEY`: stored credentials cannot be read without it.
 - Run one `scheduler` container only.

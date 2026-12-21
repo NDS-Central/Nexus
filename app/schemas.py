@@ -134,6 +134,87 @@ def _normalize_hhmm(raw: Optional[str]) -> Optional[str]:
     return f"{hh:02d}:{mm:02d}"
 
 
+_DAY_LIST_WORDS = ("all", "*", "everyday", "daily", "m-f", "mon-fri", "weekdays", "weekends", "sat-sun")
+
+
+def normalize_day_list(raw: Optional[str], field: str, required: bool = False) -> Optional[str]:
+    """
+    A list of week days ('mon,tue,wed', 'weekdays', 'sat,sun') in which every word must be a day. A word that
+    was not recognised used to be dropped without a word, and a list with nothing recognisable in it then
+    meant "every day": 'mon-thu' made a job run seven days a week, 'sundy' made a Sunday blackout nightly.
+    """
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        if required:
+            raise ValueError(f"{field} must name at least one day, e.g. 'sat,sun'")
+        return None
+    if cleaned in _DAY_LIST_WORDS:
+        return cleaned
+    from app.scheduler import DAY_NAME_TO_WEEKDAY
+    parts = [p for p in re.split(r"[,\s;]+", cleaned) if p]
+    unknown = [p for p in parts if p not in DAY_NAME_TO_WEEKDAY]
+    if unknown or not parts:
+        raise ValueError(
+            f"{field}: '{', '.join(unknown) or cleaned}' is not a day. Use day names separated by commas "
+            "(mon, tue, wed, thu, fri, sat, sun) or one of: weekdays, weekends, all."
+        )
+    return ",".join(parts)
+
+
+def normalize_holiday_date(raw: Optional[str]) -> str:
+    """
+    A holiday as it is matched at run time: 'YYYY-MM-DD' for one date or '*-MM-DD' for every year, zero-padded,
+    and a real date. '12/25/2026' or '2026-12-5' used to be stored and shown in the calendar and never matched,
+    so the job ran on the holiday.
+    """
+    cleaned = (raw or "").strip()
+    m = re.fullmatch(r"(\d{4}|\*)-(\d{1,2})-(\d{1,2})", cleaned)
+    if not m:
+        raise ValueError(f"'{raw}' is not a date this calendar understands. Use YYYY-MM-DD (2026-12-25) or *-MM-DD for every year (*-12-25).")
+    year, month, day = m.group(1), int(m.group(2)), int(m.group(3))
+    try:
+        datetime(2024 if year == "*" else int(year), month, day)   # 2024: a leap year, so *-02-29 is allowed
+    except ValueError:
+        raise ValueError(f"'{raw}' is not a real date.")
+    return f"{year}-{month:02d}-{day:02d}"
+
+
+def normalize_parameters_schema(val: Any) -> Optional[str]:
+    """Run-time parameter definitions as stored: a JSON list of objects, each with a usable name."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        if not val.strip():
+            return None
+        try:
+            val = json.loads(val)
+        except ValueError:
+            raise ValueError("parameters_schema must be a JSON list of parameter definitions")
+    if not isinstance(val, list):
+        raise ValueError("parameters_schema must be a list of parameter definitions")
+    if len(val) > 50:
+        raise ValueError("parameters_schema: at most 50 parameters")
+    seen = set()
+    for item in val:
+        name = item.get("name") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name.strip()):
+            raise ValueError("parameters_schema: every parameter needs a name made of letters, digits and underscores")
+        if name.strip().lower() in seen:
+            raise ValueError(f"parameters_schema: parameter '{name}' is defined twice")
+        seen.add(name.strip().lower())
+    return json.dumps(val) if val else None
+
+
+def normalize_credential_id_list(val: Any) -> Optional[str]:
+    """Attached credentials as stored: a JSON list of credential ids. Any other text used to be stored as it came."""
+    try:
+        return _normalize_id_list_json(val)
+    except ValueError:
+        raise ValueError("credential_ids must be a list of credential ids, e.g. [3, 7]")
+
+
 # ==============================================================================
 # AUTHENTICATION, SSO, USERS, API KEYS & AUDIT SCHEMAS
 # ==============================================================================
@@ -159,7 +240,8 @@ class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=256)
     password: str = Field(..., max_length=1024)
     auth_provider: str = Field("local", description="'local' or 'active_directory'")
-    domain: Optional[str] = Field(None, description="Optional Active Directory domain (e.g. 'NELNET')")
+    domain: Optional[str] = Field(None, max_length=255, description="Optional Active Directory domain (e.g. 'NELNET')")
+    totp_code: Optional[str] = Field(None, max_length=16, description="One-time code, for a local account that has one-time codes switched on")
 
 
 class LoginResponse(BaseModel):
@@ -249,6 +331,8 @@ class UserResponse(BaseModel):
     directory_provisioned: bool = False
     must_change_password: bool = False
     created_at: datetime
+    last_login_at: Optional[datetime] = None
+    totp_enabled: bool = False
 
     class Config:
         from_attributes = True
@@ -345,6 +429,7 @@ class ApiKeyResponse(BaseModel):
     created_by: Optional[str] = None
     revoked_at: Optional[datetime] = None
     revoked_by: Optional[str] = None
+    owner_user_id: Optional[int] = None
 
     class Config:
         from_attributes = True
@@ -392,6 +477,12 @@ class RunLedgerResponse(BaseModel):
     definition_sha256: Optional[str] = None
     error_message: Optional[str] = None
     recorded_at: datetime
+    phase: Optional[str] = None
+    job_version: Optional[int] = None
+    script_sha256: Optional[str] = None
+    override_note: Optional[str] = None
+    chain_index: Optional[int] = None
+    row_hash: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -414,6 +505,12 @@ class CredentialCreate(BaseModel):
     port: Optional[int] = None
     secret: str = Field(..., description="Password, passphrase, or secret value (encrypted immediately with AES/Fernet)")
     extra: Optional[Dict[str, Any]] = Field(None, description="Optional SSH host key fingerprint, private key, or metadata")
+    allowed_customer_ids: Optional[Union[str, List[int]]] = Field(None, description="Client Folders whose jobs may use this credential (empty/None = any folder)")
+
+    @field_validator("allowed_customer_ids")
+    @classmethod
+    def validate_cred_scope(cls, v):
+        return _normalize_id_list_json(v)
 
     @field_validator("credential_type")
     @classmethod
@@ -434,6 +531,12 @@ class CredentialUpdate(BaseModel):
     port: Optional[int] = None
     secret: Optional[str] = None
     extra: Optional[Dict[str, Any]] = None
+    allowed_customer_ids: Optional[Union[str, List[int]]] = None
+
+    @field_validator("allowed_customer_ids")
+    @classmethod
+    def validate_cred_update_scope(cls, v):
+        return _normalize_id_list_json(v)
 
     @field_validator("credential_type")
     @classmethod
@@ -463,6 +566,8 @@ class CredentialResponse(BaseModel):
     has_secret: bool = True
     # Non-secret settings only (SMTP From address / TLS flags, SSH host-key fingerprint). Never keys or passwords.
     settings: Dict[str, Any] = {}
+    # JSON list of the Client Folders whose jobs may use this credential (None = any folder).
+    allowed_customer_ids: Optional[str] = None
     password_updated_at: datetime
     rotated_by: Optional[str] = None
     created_at: datetime
@@ -488,7 +593,7 @@ class BatchQueueCreate(BaseModel):
 
 
 class BatchQueueUpdate(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
     description: Optional[str] = None
     max_concurrency: Optional[int] = Field(None, ge=1, le=200)
     is_paused: Optional[bool] = None
@@ -500,6 +605,7 @@ class BatchQueueResponse(BaseModel):
     description: Optional[str] = None
     max_concurrency: int
     is_paused: bool
+    state_revert_at: Optional[datetime] = None   # when a pause ends by itself
     active_running_count: int = 0
     waiting_queued_count: int = 0
     created_at: datetime
@@ -509,8 +615,13 @@ class BatchQueueResponse(BaseModel):
 
 
 class HolidayDateCreate(BaseModel):
-    date_str: str = Field(..., description="YYYY-MM-DD (e.g. '2026-12-25') or recurring '*-MM-DD' (e.g. '*-12-25')")
+    date_str: str = Field(..., max_length=15, description="YYYY-MM-DD (e.g. '2026-12-25') or recurring '*-MM-DD' (e.g. '*-12-25')")
     name: str = Field(..., min_length=1, max_length=120)
+
+    @field_validator("date_str")
+    @classmethod
+    def validate_holiday_date(cls, v: str) -> str:
+        return normalize_holiday_date(v)
 
 
 class HolidayDateResponse(BaseModel):
@@ -575,6 +686,11 @@ class MaintenanceWindowCreate(BaseModel):
     def validate_mw_times(cls, v: Optional[str]) -> Optional[str]:
         return _normalize_hhmm(v)
 
+    @field_validator("days_of_week")
+    @classmethod
+    def validate_mw_days(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_day_list(v, "days_of_week")
+
 
 class MaintenanceWindowUpdate(BaseModel):
     name: Optional[str] = None
@@ -594,6 +710,11 @@ class MaintenanceWindowUpdate(BaseModel):
     @classmethod
     def validate_mw_upd_times(cls, v: Optional[str]) -> Optional[str]:
         return _normalize_hhmm(v)
+
+    @field_validator("days_of_week")
+    @classmethod
+    def validate_mw_upd_days(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_day_list(v, "days_of_week")
 
     @field_validator("window_type")
     @classmethod
@@ -632,6 +753,7 @@ class MaintenanceWindowResponse(BaseModel):
     target_server_pattern: Optional[str] = None
     behavior: str
     is_active: bool
+    state_revert_at: Optional[datetime] = None   # when a switch-off ends by itself
     is_currently_active: bool = False
     created_at: datetime
 
@@ -641,8 +763,16 @@ class MaintenanceWindowResponse(BaseModel):
 
 class GlobalVariableCreate(BaseModel):
     key: str = Field(..., min_length=1, max_length=100)
-    value: str
-    description: Optional[str] = None
+    value: str = Field(..., max_length=20000)
+    description: Optional[str] = Field(None, max_length=2000)
+
+    @field_validator("key")
+    @classmethod
+    def validate_variable_key(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned or any(ch in cleaned for ch in "{}\r\n\x00") or cleaned != cleaned.strip():
+            raise ValueError("A variable name cannot be empty or contain braces or line breaks")
+        return cleaned
 
 
 class GlobalVariableResponse(BaseModel):
@@ -694,10 +824,16 @@ class CustomerCreate(BaseModel):
     def validate_cust_sms(cls, v: Optional[str]) -> Optional[str]:
         return normalize_sms_list(v)
 
+    @field_validator("default_execution_mode")
+    @classmethod
+    def validate_cust_exec_mode(cls, v):
+        # A misspelt mode used to be accepted and its jobs then ran on the scheduler's own host.
+        return _one_of(v, JOB_EXECUTION_MODES, "default_execution_mode", blank="local")
+
 
 class CustomerUpdate(BaseModel):
-    name: Optional[str] = None
-    code: Optional[str] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=120)
+    code: Optional[str] = Field(None, min_length=1, max_length=50)
     description: Optional[str] = None
     is_paused: Optional[bool] = None
     default_script_folder: Optional[str] = None
@@ -732,6 +868,11 @@ class CustomerUpdate(BaseModel):
     def validate_cust_update_sms(cls, v: Optional[str]) -> Optional[str]:
         return normalize_sms_list(v)
 
+    @field_validator("default_execution_mode")
+    @classmethod
+    def validate_cust_update_exec_mode(cls, v):
+        return _one_of(v, JOB_EXECUTION_MODES, "default_execution_mode", blank="local")
+
 
 class CustomerResponse(BaseModel):
     id: int
@@ -740,6 +881,7 @@ class CustomerResponse(BaseModel):
     description: Optional[str] = None
     is_generic: bool
     is_paused: bool
+    state_revert_at: Optional[datetime] = None   # when a pause ends by itself
     default_script_folder: Optional[str] = None
     default_working_dir: Optional[str] = None
     default_watch_folder: Optional[str] = None
@@ -820,6 +962,39 @@ class _JobInputRules(BaseModel):
     def _rule_watch_action(cls, v):
         return _one_of(v, JOB_WATCH_ACTIONS, "watch_action", blank="none")
 
+    @field_validator("allowed_days", check_fields=False)
+    @classmethod
+    def _rule_allowed_days(cls, v):
+        return normalize_day_list(v, "allowed_days")
+
+    @field_validator("credential_ids", check_fields=False)
+    @classmethod
+    def _rule_credential_ids(cls, v):
+        return normalize_credential_id_list(v)
+
+    @field_validator("parameters_schema", check_fields=False)
+    @classmethod
+    def _rule_parameters_schema(cls, v):
+        return normalize_parameters_schema(v)
+
+    @field_validator("script_content", check_fields=False)
+    @classmethod
+    def _rule_script_content(cls, v):
+        if v is not None and len(v) > 2_000_000:
+            raise ValueError("script_content is longer than 2,000,000 characters; keep large scripts in a file and use script_path")
+        return v
+
+    @field_validator("description", "arguments", "environment_vars", "script_path", "working_dir", "target_server",
+                     "watch_folder", "archive_folder", "watch_pattern", check_fields=False)
+    @classmethod
+    def _rule_text_lengths(cls, v, info):
+        limits = {"description": 4000, "arguments": 8000, "environment_vars": 20000, "script_path": 500,
+                  "working_dir": 500, "target_server": 255, "watch_folder": 500, "archive_folder": 500, "watch_pattern": 100}
+        limit = limits.get(info.field_name, 8000)
+        if isinstance(v, str) and len(v) > limit:
+            raise ValueError(f"{info.field_name} is longer than {limit} characters")
+        return v
+
     @field_validator("environment_vars", check_fields=False)
     @classmethod
     def _rule_environment_vars(cls, v):
@@ -854,8 +1029,8 @@ class JobBase(BaseModel):
     parameters_schema: Optional[Union[str, List[Dict[str, Any]]]] = Field(None, description="Runtime prompt parameter definitions")
 
     schedule_type: str = Field("manual", description="'cron', 'interval', 'daily', 'file_watch', or 'manual'")
-    schedule_value: Optional[str] = Field(None, description="Cron expression, interval ('15m', '2h'), or daily HH:MM ('08:30')")
-    allowed_days: Optional[str] = Field(None, description="Allowed days of week, e.g. 'mon,tue,wed,thu,fri'")
+    schedule_value: Optional[str] = Field(None, max_length=100, description="Cron expression, interval ('15m', '2h'), or daily HH:MM ('08:30')")
+    allowed_days: Optional[str] = Field(None, max_length=50, description="Allowed days of week, e.g. 'mon,tue,wed,thu,fri'")
 
     holiday_calendar_id: Optional[int] = Field(None, description="Holiday Calendar ID (None = ignore holidays)")
     holiday_behavior: str = Field("skip", description="'ignore', 'skip', or 'next_business_day'")
@@ -1014,6 +1189,9 @@ class JobUpdate(_JobInputRules):
     on_failure_job_ids: Optional[Union[str, List[int]]] = None
     sla_max_duration_seconds: Optional[int] = Field(None, ge=1, le=604800)
     sla_deadline_time: Optional[str] = None
+    # The version the editor opened. When sent and the job has moved on since, the save is refused (409)
+    # instead of silently undoing someone else's change.
+    expected_version: Optional[int] = Field(None, ge=1)
 
     @field_validator("on_success_job_ids", "on_failure_job_ids")
     @classmethod
@@ -1056,7 +1234,12 @@ class ScriptSyntaxCheckRequest(BaseModel):
 
 
 class TriggerJobRequest(BaseModel):
-    runtime_params: Optional[Dict[str, Any]] = Field(None, description="Interactive parameter values entered at run time")
+    runtime_params: Optional[Dict[str, Any]] = Field(
+        None, max_length=50,
+        description="Values for the run-time parameters this job declares (other names are refused)",
+    )
+    override_blackout: bool = Field(False, description="Run even though a blackout window or folder pause covers the job")
+    override_reason: Optional[str] = Field(None, max_length=300, description="Why (required with override_blackout)")
 
 
 class JobRunResponse(BaseModel):
@@ -1092,6 +1275,7 @@ class JobResponse(JobBase):
     updated_at: datetime
     last_run_at: Optional[datetime] = None
     next_run_at: Optional[datetime] = None
+    state_revert_at: Optional[datetime] = None   # when a pause ends by itself
     last_status: Optional[str] = None
     latest_run: Optional[JobRunResponse] = None
     customer_name: Optional[str] = None
@@ -1122,7 +1306,9 @@ class RemoteAgentExecuteRequest(BaseModel):
     arguments: Optional[List[str]] = None
     working_dir: Optional[str] = None
     env_vars: Optional[Dict[str, str]] = None
-    timeout_seconds: int = 3600
+    timeout_seconds: int = 3600   # the agent keeps it within 1 second .. 24 hours
+    # The primary's own id for this run. The agent refuses to run the same id twice and uses it for cancel.
+    run_id: Optional[int] = None
 
 
 class SystemStatusResponse(BaseModel):
@@ -1135,6 +1321,17 @@ class SystemStatusResponse(BaseModel):
     app_env: str
     database_type: str
     scheduler_running: bool
+    # active (this process runs the schedules) / standby (another process does) / stopped
+    scheduler_role: Optional[str] = None
+    # The time zone schedules, holidays, blackout windows and SLA deadlines are read in.
+    scheduler_timezone: Optional[str] = None
+    build_commit: Optional[str] = None
+    health_status: Optional[str] = None
+    health_problems: List[str] = []
+    # The control settings in force (approval, Run-As enforcement, sign-in, ...) and, on a production
+    # server, the ones that are switched off.
+    controls: Dict[str, Any] = {}
+    control_warnings: List[str] = []
     active_jobs_count: int
     paused_jobs_count: int = 0
     total_jobs_count: int

@@ -112,7 +112,7 @@ Generate a least-privilege `credential_rotator` API Key in **Vault & Access Cont
 
 ## [security] How do I create authorized users, and what can each role do?
 
-An **admin** creates users in **Vault & Access Control** (Scheduler Access Control & API Keys): enter a username, password (6+ characters; use a long passphrase), a role, and optionally limit the user to one **Client Folder**. Via API: `POST /api/auth/users` with `{"username": "jsmith", "password": "...", "role": "operator", "allowed_customer_ids": [3]}`.
+An **admin** creates users in **Vault & Access Control** (Scheduler Access Control & API Keys): enter a username, password (at least 12 characters; use a long passphrase), a role, and optionally limit the user to one **Client Folder**. Via API: `POST /api/auth/users` with `{"username": "jsmith", "password": "...", "role": "operator", "allowed_customer_ids": [3]}`.
 
 • **admin:** everything, including users, credentials (reveal/manage) and the audit log.
 
@@ -126,16 +126,18 @@ An **admin** creates users in **Vault & Access Control** (Scheduler Access Contr
 
 • **job_author:** creates and edits jobs, queues, customers, holidays and variables, but cannot run jobs.
 
-• **job_runner:** runs, pauses and stops existing jobs, but cannot change them.
+• **job_runner:** runs, pauses and stops existing jobs, but cannot change them. Running a job through an active blackout window or a paused Client Folder is refused unless the role also has the `override_blackout` permission (admin and operator), and then a reason is asked for and recorded.
 
-• **job_approver:** reviews and approves or rejects other people's job changes; cannot write or run jobs.
+• **job_approver:** reviews and approves or rejects other people's changes; cannot write or run jobs.
+
+The console shows each person only the buttons their role can use; the server checks every request again whatever the page shows.
 
 The last three split what **operator** combines, so writing, approving and running a job can be given to different people (see “How do I see who changed a job, and require a second person to approve changes?”).
 
 **Domain users:** choose provider `active_directory` with no password; they sign in as `DOMAIN\\user`. You can also map AD groups to roles under SSO mappings. **Automation:** create an API key on the same screen and send it as an `X-API-Key` header.
 
 
-**Is sign-in on?** Yes by default on a production install: the Windows installer and the cloud deploy scripts set `AUTH_REQUIRED=true`, and it is also the default whenever `APP_ENV=production`. If `.env` says `AUTH_REQUIRED=false`, anyone who can reach the server is treated as an administrator, and the server logs a warning at startup. Only admins can open the audit log.
+**Is sign-in on?** Yes, unless `.env` says `AUTH_REQUIRED=false` in so many words. With sign-in off anyone who can reach the server is treated as an administrator, so the server then listens on this machine only and logs a warning at startup. Admins and auditors can open the audit log.
 
 ## [security] Can a job read the server's own passwords and keys, and how do I stop it?
 
@@ -155,12 +157,28 @@ A job is code written by whoever may edit jobs. If it runs under the scheduler's
 
 All four settings are off by default so that an upgrade changes nothing until you choose to. **Limits:** running a job as another account exists only on Windows; on Linux or in a container, local jobs share the server's account, so run them on a separate worker (remote agent, SSH or WinRM). A job can always use the credentials attached to it, so attach only what it needs.
 
+## [operations] Why was a run refused with "The run was not started"?
+
+The scheduler stops a run rather than quietly doing something other than what the job says. The run fails at once, the script is not started, and the reason is in the run's error message:
+
+
+**No target server:** the job runs remotely (WinRM, SSH or remote agent) but neither it nor its Client Folder names a server. It used to run on the scheduler's own host instead. Enter the server, or set the job to run locally.
+
+**Unknown execution mode:** a misspelt mode. Choose local, remote_winrm, remote_ssh or remote_agent.
+
+**Working directory not found:** the folder on the job or its Client Folder does not exist or cannot be reached (for example a network share that is down). The script used to run in another folder, where its relative paths pointed at the wrong files.
+
+**Run-As account cannot be applied:** the job has a Run-As account but this host cannot start a program as another account (Linux, containers, Cloud Run), or the credential is a simulated test one on a production server. Run the job on a remote server, remove the Run-As account, or set `JOB_RUN_AS_ALLOW_FALLBACK=true` to let it run as the server's own account.
+
+
+**"Ran as" in the run record** is the account that really ran the job, not the one that was asked for. **Missed runs** (a schedule that passed while the server was down and was not caught up) send the same alert as a failure; turn that off with `ALERT_ON_MISSED_RUNS=false`. If a job fails or is missed and nobody is set to be told, the audit trail records `JOB_ERROR_ALERT_NO_RECIPIENT`. `/health` answers 503 when the database cannot be reached or the scheduler has stopped checking schedules.
+
 ## [security] How do passwords, sign-out, sessions and API keys behave?
 
 **Passwords (local accounts):** at least 12 characters (`PASSWORD_MIN_LENGTH`), the same rule when an account is created, reset or changed. When an administrator sets or resets a password, the person must choose their own at the next sign-in; until then nothing else works. Anyone signed in with a local account can change their password from the user button in the top bar (**Change my password**). Directory (AD / OIDC) accounts change theirs in the directory.
 
 
-**Sessions:** a sign-in lasts 12 hours (`SESSION_LIFETIME_HOURS`). **Sign Out** ends the session on the server, not just in the browser, and ends that account's sessions in other browsers too. Changing an account's password, role, Client Folder restriction or active status also ends its sessions at once.
+**Sessions:** a sign-in lasts 12 hours (`SESSION_LIFETIME_HOURS`). **Sign Out** ends the session on the server, not just in the browser, and ends that account's sessions in other browsers too. Changing an account's password, role, Client Folder restriction or active status also ends its sessions at once. A session that is not used is ended after the idle time the server sets (shown in the sign-in dialog); the page's own background refresh does not count as use. The page keeps the session only for the browser tab it was opened in, and when a session ends (sign-out, expiry, inactivity) everything the previous user had on screen is cleared.
 
 
 **The last administrator:** the last active administrator who can see every Client Folder cannot be deleted, disabled, demoted or restricted, so the console can always be managed. The built-in `admin` account can be disabled or removed once another full administrator exists.
@@ -195,13 +213,13 @@ The console carries passwords, session tokens and revealed vault secrets, so it 
 **Version history (always on).** Every create, edit, restore and delete of a job is kept as a numbered version with the complete definition, who made the change, when, and a SHA-256 fingerprint of the script. On the **Jobs** tab click the **history** button (clock icon) on a job to list its versions, view exactly what changed (scripts are shown line by line) and **Restore** an earlier version. A restore is itself a new version; nothing is ever removed, and the history of a deleted job is kept. Every run records the version it used. Via API: `GET /api/job-changes/jobs/{id}/versions`.
 
 
-**Approval by a second person (optional).** Set `JOB_CHANGE_APPROVAL_REQUIRED=true` in `.env` and restart. From then on creating, editing, restoring or deleting a job does **not** take effect: it is saved as a **change request**, and a banner on the Jobs tab shows how many are waiting. A different person with the `approve_jobs` permission (roles **admin** and **job_approver**) opens **Review changes**, sees the before and after, and clicks **Approve and apply** or **Reject**. Nobody can approve their own request, administrators included, and the attempt is audited. The person who made a request can withdraw it. If the job changes while a request is waiting, the request is set aside and must be submitted again. The version history then shows both the author and the approver.
+**Approval by a second person.** On by default when `APP_ENV=production`; set `JOB_CHANGE_APPROVAL_REQUIRED=true` or `false` in `.env` to choose, and restart. While it is on, creating, editing, restoring or deleting a job does **not** take effect: it is saved as a **change request**, and a banner on the Jobs tab shows how many are waiting. The **Change requests** button on the Jobs tab opens the list at any time, including requests already approved, rejected or withdrawn, and the history of deleted jobs. A different person with the `approve_jobs` permission (roles **admin** and **job_approver**) opens a request, sees the before and after (credentials, folders, queues and downstream jobs are shown by name), and clicks **Approve and apply** or **Reject**. If a script comparison is too long to show in full, the dialog says so and the approver must read the complete before and after text and tick a box before approving. The approval is tied to what was shown: if the request or the job changed since it was opened, it is refused and shown again. Nobody can approve their own request, administrators included, and the attempt is audited. The person who made a request can withdraw it. If the job changes while a request is waiting, the request is set aside and must be submitted again. The version history then shows both the author and the approver.
 
 
 **Separating duties.** Give authors the **job_author** role (change, not run), operators-on-shift the **job_runner** role (run, not change) and reviewers **job_approver**. The existing **operator** role still does both writing and running; it cannot approve.
 
 
-**Limits to know.** The setting is in `.env` on purpose so it cannot be switched off from the console. Approval covers the job definition; pausing and resuming a job, and changes to Client Folders, variables, queues and script files on disk, are not held for approval (they are audited). You need at least two people who can sign in, one of them able to approve; with sign-in switched off everyone is the same user and nothing can be approved.
+**Limits to know.** The setting is in `.env` on purpose so it cannot be switched off from the console. Changes to Client Folders, variables, queues, blackout windows and holiday calendars can be held for approval in the same way; when one is, the console says “sent for approval” and the request appears in the same list. Script files on disk are not held for approval. You need at least two people who can sign in, one of them able to approve; with sign-in switched off everyone is the same user and nothing can be approved.
 
 ## [security] What is the first-run admin password, and what happens after repeated failed sign-ins?
 

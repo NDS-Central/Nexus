@@ -31,6 +31,10 @@ os.environ["SMTP_ENABLED"] = "false"
 os.environ["SMS_ENABLED"] = "false"
 os.environ["LICENSE_ENFORCEMENT"] = "false"
 os.environ["AUTH_REQUIRED"] = "true"
+os.environ["JOB_CHANGE_APPROVAL_REQUIRED"] = "false"
+# The outside copy of the audit trail goes to the test's own folder, not the project's logs folder.
+os.environ["AUDIT_LOG_DIR"] = str(Path(_TMP_DIR) / "audit")
+os.environ["AUDIT_EVENT_LOG"] = "false"
 # A fixed admin password for the throwaway DB: otherwise init_db() generates one and overwrites the real
 # .initial_admin_password.txt in the project folder.
 ADMIN_PW = "Throwaway-Test-Admin-Pw-1"
@@ -69,11 +73,26 @@ def audit_rows(action=None):
 
 
 def ledger_rows(**filters):
+    """A run's closing rows (a run that was claimed also has a 'started' row; those are left out here)."""
     with get_db_context() as db:
-        q = db.query(RunLedger)
+        q = db.query(RunLedger).filter((RunLedger.phase.is_(None)) | (RunLedger.phase != "started"))
         for k, v in filters.items():
             q = q.filter(getattr(RunLedger, k) == v)
-        return [{c.name: getattr(r, c.name) for c in RunLedger.__table__.columns} for r in q.order_by(RunLedger.run_id).all()]
+        return [{c.name: getattr(r, c.name) for c in RunLedger.__table__.columns} for r in q.order_by(RunLedger.id).all()]
+
+
+def csv_export(text):
+    """(data rows, manifest) of a CSV export: the last line is the manifest, not data."""
+    rows = list(csv.DictReader(io.StringIO(text)))
+    manifest = None
+    if rows and rows[-1].get("id") == "#manifest":
+        manifest = json.loads(list(rows[-1].values())[1])
+        rows = rows[:-1]
+    return rows, manifest
+
+
+def verify(client, headers, **params):
+    return client.post("/api/auth/audit-logs/verify", params=params or None, headers=headers)
 
 
 def wait_for_run(client, headers, run_id, timeout=40):
@@ -159,10 +178,12 @@ def test_jobs_and_ledger(client, admin, operator):
     check("ledger: a reused run id does not overwrite the earlier record",
           [x["triggered_by"] for x in ledger_rows(job_id=jid)] == ["oper", "admin"], str([(x["run_id"], x["triggered_by"]) for x in ledger_rows(job_id=jid)]))
     r = client.delete(f"/api/jobs/{jid}", headers=operator)
+    check("job: someone who may not purge run history cannot delete a job that has run logs", r.status_code == 403 and "run log" in r.text, r.text[:200])
+    r = client.delete(f"/api/jobs/{jid}", headers=admin)
     check("job: deleted", r.status_code == 204, str(r.status_code))
     deleted = audit_rows("JOB_DELETED")
     check("audit: JOB_DELETED records the run logs removed and the old definition",
-          len(deleted) == 1 and "1 run log" in (deleted[0][4] or "") and "changes=" in (deleted[0][4] or ""), str(deleted)[:300])
+          len(deleted) == 1 and "1 finished run log" in (deleted[0][4] or "") and "changes=" in (deleted[0][4] or ""), str(deleted)[:300])
     led = ledger_rows(job_id=jid)
     check("ledger: both runs survive deletion of the job, with its name", len(led) == 2 and all(x["job_name"] == "ledger-job" for x in led), str([(x["run_id"], x["job_name"]) for x in led]))
 
@@ -173,10 +194,17 @@ def test_jobs_and_ledger(client, admin, operator):
     r = client.get("/api/runs/ledger?limit=1&offset=1", headers=admin)
     check("ledger API: pages with limit and offset", r.status_code == 200 and r.json()["total"] == 2 and len(r.json()["items"]) == 1, r.text[:200])
     r = client.get("/api/runs/ledger?format=csv", headers=admin)
-    parsed = list(csv.DictReader(io.StringIO(r.text))) if r.status_code == 200 else []
-    check("ledger API: CSV export has every row", r.status_code == 200 and "text/csv" in r.headers.get("content-type", "") and len(parsed) == 2
-          and parsed[0]["job_name"] == "ledger-job" and {p["triggered_by"] for p in parsed} == {"oper", "admin"}, r.text[:200])
+    parsed, manifest = csv_export(r.text) if r.status_code == 200 else ([], None)
+    finals = [p for p in parsed if p["phase"] != "started"]
+    check("ledger API: CSV export has every row", r.status_code == 200 and "text/csv" in r.headers.get("content-type", "") and len(finals) == 2
+          and finals[0]["job_name"] == "ledger-job" and {p["triggered_by"] for p in finals} == {"oper", "admin"}, r.text[:200])
+    check("ledger API: the export carries the ledger's own row id and ends with a manifest",
+          all(p["id"].isdigit() for p in parsed) and manifest is not None and manifest["rows"] == len(parsed)
+          and len(manifest["body_sha256"]) == 64 and manifest["generated_by"] == "admin", str(manifest))
     check("ledger API: an export is itself audited", len(audit_rows("RUN_LEDGER_EXPORTED")) == 1)
+    done = audit_rows("RUN_LEDGER_EXPORT_COMPLETED")
+    check("ledger API: the end of the export records the rows really sent and the file's digest",
+          len(done) == 1 and f'"rows_written": {len(parsed)}' in (done[0][4] or "") and manifest["body_sha256"] in (done[0][4] or ""), str(done)[:300])
 
     with get_db_context() as db:
         other = Customer(name="Other", code="OTHER")
@@ -213,11 +241,25 @@ def test_ledger_catch_up():
     with get_db_context() as db:
         removed = audit.prune_run_ledger(db, 0)
     check("retention: 0 days keeps the ledger for ever", removed == 0)
-    with engine.begin() as conn:
-        conn.exec_driver_sql("UPDATE run_ledger SET recorded_at = '2001-01-01 00:00:00.000000' WHERE job_name = 'old-job'")
+    audit.seal_ledger_chain()
     with get_db_context() as db:
-        removed = audit.prune_run_ledger(db, 800)
-    check("retention: rows older than the ledger retention are removed", removed == 1 and len(ledger_rows(job_name="old-job")) == 0, str(removed))
+        total = db.query(RunLedger).count()
+        kept_id = db.query(RunLedger.id).order_by(RunLedger.chain_index.desc()).first()[0]
+    # Make everything except the newest row old, the way rows really age: from the start of the chain.
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"UPDATE run_ledger SET recorded_at = '2001-01-01 00:00:00.000000' WHERE id <> {kept_id}")
+    with get_db_context() as db:
+        removed = audit.prune_run_ledger(db, 5)
+    check("retention: a retention below the minimum is raised to it, not applied as typed", removed == total - 1, f"{removed} of {total}")
+    check("retention: rows older than the ledger retention are removed", len(ledger_rows(job_name="old-job")) <= 1, str(removed))
+    pruned = audit_rows("RUN_LEDGER_PRUNED")
+    detail = json.loads(pruned[-1][4]) if pruned else {}
+    check("retention: the audit record says exactly what was removed",
+          detail.get("rows") == total - 1 and detail.get("retention_days") == 400 and detail.get("configured_days") == 5
+          and len(detail.get("sha256_of_removed_rows") or "") == 64 and detail.get("first_ledger_id") is not None, str(detail))
+    result = audit.verify_audit_chain()
+    check("retention: after a recorded prune the ledger chain still verifies (it starts where the prune left it)",
+          not [p for p in result["problems"] if p["chain"] == "ledger"], str(result["problems"])[:300])
 
 
 def test_other_events(client, admin):
@@ -285,9 +327,12 @@ def test_audit_api(client, admin, operator):
     check("audit API: date filter includes everything up to it", r.status_code == 200 and len(r.json()) == 1)
 
     r = client.get("/api/auth/audit-logs?action=JOB_*&format=csv", headers=auditor)
-    parsed = list(csv.DictReader(io.StringIO(r.text))) if r.status_code == 200 else []
+    parsed, manifest = csv_export(r.text) if r.status_code == 200 else ([], None)
     check("audit API: CSV export returns the filtered rows with hashes",
           r.status_code == 200 and len(parsed) >= 3 and all(p["action"].startswith("JOB_") for p in parsed) and all(len(p["row_hash"]) == 64 for p in parsed), r.text[:200])
+    check("audit API: the export ends with a manifest naming the filters, the row count and the last hash",
+          manifest is not None and manifest["rows"] == len(parsed) and manifest["filters"]["action"] == "JOB_*"
+          and len(manifest.get("last_row_hash") or "") == 64, str(manifest))
     exported = audit_rows("AUDIT_LOG_EXPORTED")
     check("audit API: an export is itself audited, by the auditor", len(exported) == 1 and exported[0][1] == "aud", str(exported))
     check("audit API: unknown format is refused", client.get("/api/auth/audit-logs?format=xml", headers=auditor).status_code == 400)
@@ -295,37 +340,83 @@ def test_audit_api(client, admin, operator):
     return auditor
 
 
-def test_chain(client, auditor):
+def test_chain(client, auditor, admin=None):
     rows = audit_rows()
     idx = [r[6] for r in rows]
     check("chain: every committed audit row is sealed", all(i is not None for i in idx), str([r[0] for r in rows if r[6] is None]))
     check("chain: positions are consecutive from 1", sorted(idx) == list(range(1, len(idx) + 1)), f"{min(idx)}..{max(idx)} of {len(idx)}")
-    r = client.get("/api/auth/audit-logs/verify", headers=auditor)
+    check("chain: verification is a POST (it seals rows and records itself)", client.get("/api/auth/audit-logs/verify", headers=auditor).status_code in (404, 405, 422))
+    r = verify(client, auditor)
     body = r.json() if r.status_code == 200 else {}
     check("chain: verification passes on an untouched trail", body.get("status") == "ok" and body.get("rows_checked") == len(rows) and body.get("unsealed_rows") == 0, r.text[:300])
+    verified = audit_rows("AUDIT_CHAIN_VERIFIED")   # the scheduler's own periodic check may have left one too
+    check("chain: a passing check leaves a record of what it covered", len(verified) >= 1
+          and f'"rows_checked": {len(rows)}' in (verified[-1][4] or "") and verified[-1][1] == "aud", str(verified[-1:])[:300])
 
     victim = rows[len(rows) // 2]
     with engine.begin() as conn:
         original = conn.exec_driver_sql(f"SELECT actor FROM audit_logs WHERE id = {victim[0]}").scalar()
         conn.exec_driver_sql(f"UPDATE audit_logs SET actor = 'someone-else' WHERE id = {victim[0]}")
-    body = client.get("/api/auth/audit-logs/verify", headers=auditor).json()
+    body = verify(client, auditor).json()
     check("chain: an edited row is detected and named", body.get("status") == "broken" and body["problem"]["audit_id"] == victim[0] and "edited" in body["problem"]["reason"], str(body)[:300])
     check("chain: finding a problem is itself recorded", len(audit_rows("AUDIT_CHAIN_BROKEN")) == 1)
+    body = verify(client, auditor).json()
+    check("chain: checking again does not record the same break a second time",
+          body.get("status") == "broken" and len(audit_rows("AUDIT_CHAIN_BROKEN")) == 1, str(len(audit_rows("AUDIT_CHAIN_BROKEN"))))
     with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE audit_logs SET actor = ? WHERE id = ?", (original, victim[0]))
-    body = client.get("/api/auth/audit-logs/verify", headers=auditor).json()
+    body = verify(client, auditor).json()
     check("chain: restoring the row makes it verify again", body.get("status") == "ok", str(body)[:300])
 
+    # Two breaks at once: the check must report both, not stop at the first.
+    later = rows[len(rows) // 2 + 3]
     with engine.begin() as conn:
         conn.exec_driver_sql(f"DELETE FROM audit_logs WHERE id = {victim[0]}")
-    body = client.get("/api/auth/audit-logs/verify", headers=auditor).json()
+        conn.exec_driver_sql(f"UPDATE audit_logs SET details = 'tampered' WHERE id = {later[0]}")
+    body = verify(client, auditor).json()
+    reasons = " | ".join(p["reason"] for p in body.get("problems", []))
     check("chain: a removed row is detected", body.get("status") == "broken" and "removed" in body["problem"]["reason"], str(body)[:300])
+    check("chain: a second break after the first is reported too", len(body.get("problems", [])) >= 2 and "edited" in reasons, reasons[:300])
 
-    # Removing the OLDEST rows (a retention policy) must not be reported as tampering.
+    # Removing the OLDEST rows is tampering like any other: nothing prunes the audit trail, so the chain must
+    # begin at position 1.
     with engine.begin() as conn:
         conn.exec_driver_sql(f"DELETE FROM audit_logs WHERE id <= {victim[0]}")
-    body = client.get("/api/auth/audit-logs/verify", headers=auditor).json()
-    check("chain: trimming the oldest rows still verifies", body.get("status") == "ok" and body.get("rows_checked", 0) > 0, str(body)[:300])
+    body = verify(client, auditor).json()
+    start = [p for p in body.get("problems", []) if "oldest" in p["reason"]]
+    check("chain: removing the oldest rows is detected", body.get("status") == "broken" and len(start) == 1, str(body.get("problems"))[:300])
+
+    # Removing the NEWEST rows: the chain is shorter than it was last known to be.
+    with engine.begin() as conn:
+        newest = conn.exec_driver_sql("SELECT MAX(id) FROM audit_logs WHERE chain_index IS NOT NULL").scalar()
+        conn.exec_driver_sql(f"DELETE FROM audit_logs WHERE id = {newest}")
+    body = verify(client, auditor).json()
+    tail = [p for p in body.get("problems", []) if p["kind"] == "tail"]
+    check("chain: removing the newest rows is detected", body.get("status") == "broken" and len(tail) == 1, str(body.get("problems"))[:300])
+
+    # An administrator records that the breaks are known; later checks then judge the rest of the trail.
+    r = client.post("/api/auth/audit-logs/acknowledge-break", json={"key": tail[0]["key"], "reason": "test: rows removed on purpose"}, headers=auditor)
+    check("chain: an auditor cannot acknowledge a break (administrators only)", r.status_code == 403, str(r.status_code))
+    with get_db_context() as db:
+        from app.security import log_audit_event
+        log_audit_event(db, None, "TEST_AFTER_TAIL_REMOVAL", "test", None, None, commit=False)
+    after = audit_rows("TEST_AFTER_TAIL_REMOVAL")
+    check("chain: a row added after the newest rows were removed does not take a removed row's position",
+          bool(after) and after[0][6] is not None and after[0][6] > tail[0]["chain_index"], f"{after[0][6] if after else None} vs {tail[0]['chain_index']}")
+    if admin is not None:
+        body = verify(client, auditor).json()
+        for item in body.get("problems", []):
+            r = client.post("/api/auth/audit-logs/acknowledge-break", json={"key": item["key"], "reason": "test: rows removed on purpose"}, headers=admin)
+            check(f"chain: an administrator can acknowledge the break at {item['key']}", r.status_code == 200, r.text[:200])
+        body = verify(client, auditor).json()
+        check("chain: acknowledged breaks stay listed but no longer fail the check",
+              body.get("status") == "ok" and len(body.get("acknowledged", [])) >= 2 and not body.get("problems"), str(body)[:400])
+        check("chain: the acknowledgement is itself an audit row", len(audit_rows("AUDIT_CHAIN_BREAK_ACKNOWLEDGED")) >= 2)
+        with engine.begin() as conn:
+            fresh = conn.exec_driver_sql("SELECT MAX(id) FROM audit_logs WHERE action = 'AUDIT_CHAIN_VERIFIED'").scalar()
+            conn.exec_driver_sql(f"UPDATE audit_logs SET details = 'changed later' WHERE id = {fresh}")
+        body = verify(client, auditor).json()
+        check("chain: a new break after acknowledged ones is still found", body.get("status") == "broken" and body["problem"]["audit_id"] == fresh, str(body)[:300])
 
 
 def test_json_log_line():
@@ -362,9 +453,16 @@ def test_json_log_line():
     check("same transaction: a failed change leaves no audit row", len(audit_rows("TEST_ROLLED_BACK")) == before == 0)
 
 
+def use_seeded_admin():
+    """The seeded administrator must choose a new password at first sign-in; these tests sign in as it directly."""
+    with get_db_context() as db:
+        db.query(User).filter(User.username == "admin").update({"must_change_password": False})
+
+
 def main():
     Base.metadata.create_all(engine)
     init_db()
+    use_seeded_admin()
     with get_db_context() as db:
         db.add(User(username="oper", password_hash=hash_password("Operator-Pw-12345"), role="operator", auth_provider="local"))
     with TestClient(app) as client:
@@ -374,7 +472,7 @@ def main():
         test_other_events(client, admin)
         auditor = test_audit_api(client, admin, operator)
         test_json_log_line()
-        test_chain(client, auditor)
+        test_chain(client, auditor, admin)
     test_ledger_catch_up()
     print()
     if FAILS:

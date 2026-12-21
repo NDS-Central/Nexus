@@ -5,9 +5,13 @@
     Run this ON THE SERVER after copying the update over the install folder
     (create the package with prepare_server_copy.ps1 -> dist\NexusOrchestrator_Update).
 
-    Steps: verify new code -> back up .env + SQLite DB -> stop the service/task -> run
+    Steps: verify new code -> stop the service/task (running jobs are recorded, their processes ended) ->
+    back up .env, key files and the database OUTSIDE the install folder (Administrators only) -> run
     scripts\harden_existing_install.py (.env secrets, agent mode, default-password accounts) ->
-    list jobs with invalid schedules -> restart -> health check.
+    list jobs with invalid schedules -> restart -> health check (/health must report ok and an active scheduler).
+
+    To install a new release use upgrade_nexus.ps1 from the release package; this script only hardens the
+    settings and accounts of an install that is already on the new code.
 
     Re-runnable: nothing is changed when everything is already hardened.
 .PARAMETER ProjectDir
@@ -22,6 +26,8 @@
     Do not stop/start the server (stop it yourself first).
 .PARAMETER PythonExe
     Interpreter to use (default: <ProjectDir>\.venv\Scripts\python.exe).
+.PARAMETER BackupRoot
+    Where the backup is written (default: %ProgramData%\NexusOrchestratorBackups, Administrators only).
 .EXAMPLE
     .\scripts\upgrade_server_security.ps1 -DryRun
     .\scripts\upgrade_server_security.ps1
@@ -33,7 +39,8 @@ param(
     [switch]$DisableOperatorViewer,
     [switch]$DryRun,
     [switch]$NoRestart,
-    [string]$PythonExe = ""
+    [string]$PythonExe = "",
+    [string]$BackupRoot = ""
 )
 
 # Native tools (python) may write warnings to stderr; under Windows PowerShell 5.1 + Stop that becomes a
@@ -55,51 +62,55 @@ if (-not (Select-String -Path $SecurityPy -Pattern "LoginThrottle" -Quiet)) {
 $Helper = Join-Path $ProjectDir "scripts\harden_existing_install.py"
 if (-not (Test-Path $Helper)) { Fail "scripts\harden_existing_install.py is missing from the update." }
 
-# ---- Detect how the server runs
-$Svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-$Task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
-if ($Svc) { Write-Host "Server runs as Windows service '$ServiceName' ($($Svc.Status))." }
-elseif ($Task) { Write-Host "Server runs as Scheduled Task '$ServiceName' ($($Task.State))." }
-else { Write-Host "No service/task named '$ServiceName' found: restart steps will be skipped." -ForegroundColor Yellow; $NoRestart = $true }
-
-function Stop-Server {
-    if ($Svc -and $Svc.Status -eq "Running") { Stop-Service -Name $ServiceName -Force; Start-Sleep -Seconds 2 }
-    elseif ($Task) { Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
+# ---- Detect how the server runs (Windows service or scheduled task); stop / start / health are shared code
+. (Join-Path $PSScriptRoot "NexusServerControl.ps1")
+$Registration = Get-NexusServerRegistration -Name $ServiceName
+if ($Registration.Kind -eq "none") {
+    Write-Host "No service/task named '$ServiceName' found: restart steps will be skipped." -ForegroundColor Yellow
+    $NoRestart = $true
+} else {
+    Write-Host "Server runs as a $($Registration.Kind) named '$ServiceName' under '$($Registration.Account)'."
 }
-function Start-Server {
-    if ($Svc) { Start-Service -Name $ServiceName }
-    elseif ($Task) { Start-ScheduledTask -TaskName $ServiceName }
-}
+if (-not $DryRun -and -not (Test-NexusAdministrator)) { Fail "Run this from an Administrator PowerShell." }
 
-# ---- Backup
-if (-not $DryRun) {
-    Step "Backing up .env and database"
-    $Backup = Join-Path $ProjectDir ("backups\pre-hardening-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
-    New-Item -ItemType Directory -Path $Backup -Force | Out-Null
-    foreach ($f in @(".env", ".master.key", "scheduler.db", "scheduler.db-wal", "scheduler.db-shm")) {
-        $p = Join-Path $ProjectDir $f
-        if (Test-Path $p) { Copy-Item $p $Backup -Force; Write-Host "  saved $f" }
-    }
-    Write-Host "Backup folder: $Backup"
-    Write-Host "(PostgreSQL deployments: take a database backup yourself before continuing.)" -ForegroundColor Yellow
-}
-
-# ---- Stop
+# ---- Stop first, so the helper edits the database with nothing else writing to it, and the backup is
+#      taken of a database at rest.
+$Backup = "(no backup: dry run)"
 if (-not $DryRun -and -not $NoRestart) {
     Step "Stopping server"
-    Stop-Server
+    if (-not (Stop-NexusServer -ProjectDir $ProjectDir -Name $ServiceName)) {
+        Fail "The server could not be stopped (python processes from $ProjectDir are still running). Nothing was changed."
+    }
+}
+
+# ---- Backup: outside the install folder, readable by Administrators only. The database is copied with
+#      SQLite's own backup routine (or pg_dump), not file by file.
+if (-not $DryRun) {
+    Step "Backing up .env, key files and the database"
+    $ErrorActionPreference = "Stop"
+    try {
+        $Backup = Backup-NexusInstall -ProjectDir $ProjectDir -Label "pre-hardening" -BackupRoot $BackupRoot -SkipCode
+    } catch {
+        Write-Host "Backup failed: $($_.Exception.Message)" -ForegroundColor Red
+        if (-not $NoRestart) { Write-Host "Nothing was changed. Starting the server again..."; Start-NexusServer -ProjectDir $ProjectDir -Name $ServiceName }
+        exit 1
+    } finally {
+        $ErrorActionPreference = "Continue"
+    }
 }
 
 # ---- Harden
 Step "Hardening .env and default accounts"
 $HArgs = @($Helper, "--project-dir", $ProjectDir)
 if ($DryRun) { $HArgs += "--dry-run" }
+# New passwords go into the Administrators-only backup folder, never into the install folder or the console.
+else { $HArgs += @("--passwords-file", (Join-Path $Backup "rotated-passwords.txt")) }
 if ($DisableOperatorViewer) { $HArgs += "--disable-operator-viewer" }
 & $PythonExe @HArgs
 $HelperExit = $LASTEXITCODE
 if ($HelperExit -ne 0) {
     Write-Host "Hardening helper failed (exit $HelperExit). Your backup is in $Backup." -ForegroundColor Red
-    if (-not $DryRun -and -not $NoRestart) { Write-Host "Restarting the server on its previous configuration..."; Start-Server }
+    if (-not $DryRun -and -not $NoRestart) { Write-Host "Restarting the server on its previous configuration..."; Start-NexusServer -ProjectDir $ProjectDir -Name $ServiceName }
     exit 1
 }
 
@@ -116,30 +127,22 @@ if (Test-Path $DbFile) {
 # ---- Restart + health check
 if (-not $DryRun -and -not $NoRestart) {
     Step "Starting server"
-    Start-Server
-    $Port = 8080
-    $EnvFile = Join-Path $ProjectDir ".env"
-    if (Test-Path $EnvFile) {
-        $m = Select-String -Path $EnvFile -Pattern '^\s*PORT\s*=\s*(\d+)' | Select-Object -First 1
-        if ($m) { $Port = [int]$m.Matches[0].Groups[1].Value }
-    }
-    $ok = $false
-    foreach ($i in 1..20) {
-        Start-Sleep -Seconds 2
-        try {
-            $r = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 3 -ErrorAction Stop
-            Write-Host "Health: $($r.status)  version $($r.version)" -ForegroundColor Green
-            $ok = $true; break
-        } catch { }
-    }
-    if (-not $ok) {
-        Write-Host "No HTTP answer on port $Port (if you enabled HTTPS, check https://<server>:$Port/health in a browser). Log: $ProjectDir\logs\nexus_server.log" -ForegroundColor Yellow
+    $Started = Get-Date
+    Start-NexusServer -ProjectDir $ProjectDir -Name $ServiceName
+    $Check = Wait-NexusHealthy -ProjectDir $ProjectDir -StartedAfter $Started
+    if ($Check.Ok) {
+        Write-Host "Health: $($Check.Detail)" -ForegroundColor Green
+    } else {
+        Write-Host "The server did NOT pass its health check: $($Check.Detail). Log: $ProjectDir\logs\nexus_server.log" -ForegroundColor Red
+        Write-Host "Backup taken before the change: $Backup" -ForegroundColor Yellow
+        exit 1
     }
 }
 
 Step "Done"
 if ($DryRun) { Write-Host "Dry run only: nothing was changed. Re-run without -DryRun to apply." -ForegroundColor Yellow }
 else {
-    Write-Host "Anything printed above under NEW PASSWORDS is shown once: store it, then delete .rotated_passwords.txt." -ForegroundColor Yellow
+    Write-Host "Backup (Administrators only): $Backup" -ForegroundColor Cyan
+    Write-Host "New passwords, if any were set, are in the Administrators-only file named above under NEW PASSWORDS: store them, then delete that file. Each account must choose its own password at the next sign-in." -ForegroundColor Yellow
     Write-Host "If the report above says AUTH_SECRET_KEY was replaced, everyone must sign in again."
 }

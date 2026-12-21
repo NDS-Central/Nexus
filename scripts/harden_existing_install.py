@@ -14,20 +14,31 @@ fixes what the upgrade cannot:
 
   Database (users)
     * 'admin' / 'operator' / 'viewer' still using their publicly-known default password
-        -> password rotated to a random one (printed once, saved to .rotated_passwords.txt),
-           or with --disable-operator-viewer the operator/viewer accounts are deactivated instead.
+        -> password rotated to a random one, or with --disable-operator-viewer the operator/viewer accounts
+           are deactivated instead. Either way, in the same transaction:
+             - every session of that account ends (sessions opened with the published password stop working),
+             - a rotated account must choose its own password at the next sign-in,
+             - an audit row records the change and the Windows account that ran this script.
+           The new passwords are shown once on the console, or, with --passwords-file, written to that file
+           and NOT shown (point it at an Administrators-only folder outside the install folder).
+    * API keys and other accounts that were created by one of those default-password accounts are listed,
+      because whoever knew the published password could have created them. Review and revoke as needed.
 
 Usage:
     python scripts/harden_existing_install.py [--project-dir DIR] [--dry-run] [--disable-operator-viewer]
+                                              [--passwords-file PATH]
 
 Run it with the project's own interpreter (.venv) and with the server STOPPED. Back up .env and the
 database first (scripts/upgrade_server_security.ps1 does this for you). Exit code 0 = ok, 1 = error.
 """
 import argparse
+import getpass
 import os
 import re
 import secrets
+import socket
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 KNOWN_DEFAULTS = {"admin": "Admin123!", "operator": "Operator123!", "viewer": "Viewer123!"}
@@ -66,6 +77,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="Report what would change; modify nothing")
     ap.add_argument("--disable-operator-viewer", action="store_true",
                     help="Deactivate default-password operator/viewer accounts instead of rotating them")
+    ap.add_argument("--passwords-file", default="",
+                    help="Write new passwords to this file instead of showing them (use an Administrators-only folder)")
     args = ap.parse_args()
 
     project = Path(args.project_dir).resolve()
@@ -123,10 +136,20 @@ def main() -> int:
 
     # -------------------------------------------------------------- database
     rotated = []
+    affected = []
+    ran_by = f"upgrade script run by {getpass.getuser()} on {socket.gethostname()}"
     try:
         from app.database import get_db_context
-        from app.models import User
-        from app.security import verify_password, hash_password
+        from app.models import ApiKey, User
+        from app.security import verify_password, hash_password, log_audit_event
+
+        def audit(db, action, username, details):
+            # Same transaction as the change: either both are saved or neither is.
+            try:
+                log_audit_event(db, None, action, "user", username, details, commit=False, actor_name="upgrade-script")
+            except TypeError:   # an older log_audit_event without actor_name
+                log_audit_event(db, None, action, "user", username, details, commit=False)
+
         with get_db_context() as db:
             users = db.query(User).filter(User.username.in_(list(KNOWN_DEFAULTS))).all()
             for u in users:
@@ -134,29 +157,60 @@ def main() -> int:
                     continue
                 if not verify_password(KNOWN_DEFAULTS[u.username], u.password_hash):
                     continue
+                affected.append(u.username)
                 if args.disable_operator_viewer and u.username in ("operator", "viewer"):
+                    if not u.is_active:
+                        continue   # already deactivated by an earlier run: nothing more to do
                     changes.append(f"account '{u.username}' still had its default password -> {'would be ' if args.dry_run else ''}deactivated")
                     if not args.dry_run:
                         u.is_active = False
+                        # Ends every session of the account: a token carries the version it was issued with.
+                        u.token_version = int(u.token_version or 0) + 1
+                        audit(db, "USER_DISABLED_BY_UPGRADE", u.username,
+                              f"The account still used its publicly-known default password and was deactivated ({ran_by}).")
                 else:
                     new_pw = secrets.token_urlsafe(18)
-                    changes.append(f"account '{u.username}' still had its default password -> {'would be ' if args.dry_run else ''}rotated")
+                    changes.append(f"account '{u.username}' still had its default password -> {'would be ' if args.dry_run else ''}rotated; "
+                                   "its sessions end and it must choose a new password at next sign-in")
                     if not args.dry_run:
                         u.password_hash = hash_password(new_pw)
+                        u.token_version = int(u.token_version or 0) + 1
+                        u.must_change_password = True
+                        u.password_changed_at = datetime.now(timezone.utc)
+                        audit(db, "USER_PASSWORD_RESET_BY_UPGRADE", u.username,
+                              "The account still used its publicly-known default password. The password was replaced, "
+                              f"its sessions were ended and a change is required at next sign-in ({ran_by}).")
                         rotated.append((u.username, new_pw))
+
+            # Whoever knew a published password could have created other ways in. List them for review.
+            if affected:
+                for key in db.query(ApiKey).filter(ApiKey.created_by.in_(affected), ApiKey.is_active == True).all():  # noqa: E712
+                    warnings.append(f"API key '{key.name}' (role {key.role}) was created by '{key.created_by}', an account that "
+                                    "still had its default password: confirm it is yours, or revoke it.")
+                if "admin" in affected:
+                    others = db.query(User).filter(User.username.notin_(list(KNOWN_DEFAULTS)), User.is_active == True).count()  # noqa: E712
+                    if others:
+                        warnings.append(f"{others} other active account(s) exist. 'admin' still had its published password, so "
+                                        "review the user list and the audit trail for accounts or role changes you do not recognise.")
             if args.dry_run:
                 db.rollback()
     except Exception as exc:
         print(f"ERROR: could not read/update users: {exc}", file=sys.stderr)
         return 1
 
-    if rotated:
-        out = project / ".rotated_passwords.txt"
-        out.write_text(
-            "\n".join(f"username: {u}\npassword: {p}\n" for u, p in rotated)
-            + "(Store these somewhere safe, then DELETE this file. Change them after signing in.)\n",
-            encoding="utf-8",
-        )
+    passwords_file = None
+    if rotated and args.passwords_file:
+        passwords_file = Path(args.passwords_file)
+        try:
+            passwords_file.parent.mkdir(parents=True, exist_ok=True)
+            passwords_file.write_text(
+                "\n".join(f"username: {u}\npassword: {p}\n" for u, p in rotated)
+                + "(Give each person their password, then DELETE this file. Each account must choose a new one at sign-in.)\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(f"WARNING: could not write {passwords_file}: {exc}. The passwords are shown below instead.", file=sys.stderr)
+            passwords_file = None
 
     # ---------------------------------------------------------------- report
     print(f"{tag}Hardening report for {project}")
@@ -165,11 +219,14 @@ def main() -> int:
         print(f"  * {c}")
     for w in warnings:
         print(f"  ! {w}")
-    if rotated:
-        print("\nNEW PASSWORDS (shown once; also saved to .rotated_passwords.txt):")
+    if rotated and passwords_file:
+        print(f"\nNEW PASSWORDS for {', '.join(u for u, _ in rotated)} were written to: {passwords_file}")
+        print("  -> Hand them over, then delete that file. They are not shown here and not stored anywhere else.")
+    elif rotated:
+        print("\nNEW PASSWORDS (shown once; they are not stored anywhere):")
         for u, p in rotated:
             print(f"    {u}: {p}")
-        print("  -> Delete .rotated_passwords.txt after you have stored them.")
+        print("  -> Each account must choose its own password at the next sign-in.")
     return 0
 
 

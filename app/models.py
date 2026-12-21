@@ -4,8 +4,10 @@ import shlex
 from sqlalchemy import (
     Column, Integer, String, Text, Boolean, DateTime, Float, ForeignKey
 )
+from sqlalchemy import schema as sa_schema
 from sqlalchemy.orm import relationship
 from app.database import Base
+from app.output_crypto import EncryptedRunText
 
 
 def utcnow():
@@ -62,6 +64,20 @@ class User(Base):
     # Set when an administrator sets or resets the password: the person must choose their own at next sign-in.
     must_change_password = Column(Boolean, default=False, nullable=False)
     password_changed_at = Column(DateTime(timezone=True), nullable=True)
+    # The directory's own, unchanging identifier for an AD / OIDC account (the Windows SID, or "issuer|subject").
+    # Names can be respelt, renamed and reused; this cannot. Empty until the account next signs in.
+    directory_id = Column(String(255), nullable=True, index=True)
+    last_login_at = Column(DateTime(timezone=True), nullable=True)
+    # A removed account is kept (inactive) so audit and version records still say who it was, and its id and
+    # name are never handed to someone else.
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_by = Column(String(120), nullable=True)
+    # JSON list of the hashes of the last few passwords, so an old one cannot be chosen again.
+    password_history = Column(Text, nullable=True)
+    # One-time codes (TOTP) for local accounts: the secret is stored encrypted like a vault secret.
+    totp_secret = Column(Text, nullable=True)
+    totp_enabled = Column(Boolean, default=False, nullable=False)
+    totp_last_step = Column(Integer, nullable=True)
 
     def get_allowed_customer_ids_list(self) -> list[int]:
         if not self.allowed_customer_ids:
@@ -94,6 +110,47 @@ class ApiKey(Base):
     # A revoked key is kept (is_active=False) so the record of who held it and when it ended is not lost.
     revoked_at = Column(DateTime(timezone=True), nullable=True)
     revoked_by = Column(String(120), nullable=True)
+    # The user who created (or last rotated) the key. A key counts as that person for "a different person must
+    # approve", and stops working when that account is disabled or removed.
+    owner_user_id = Column(Integer, nullable=True, index=True)
+
+
+class UserSession(Base):
+    """
+    One row per signed-in session. A session token names its row; a token with no live row is refused, so a
+    token cannot be forged from the signing key alone, one session can be ended without ending the others,
+    and a session left idle expires. No foreign key: the row is evidence and outlives the account.
+    """
+    __tablename__ = "user_sessions"
+
+    id = Column(String(40), primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    last_seen_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    ended_at = Column(DateTime(timezone=True), nullable=True)
+    ended_reason = Column(String(40), nullable=True)
+    ip_address = Column(String(64), nullable=True)
+
+
+class LoginThrottleState(Base):
+    """Failed sign-in counters, kept in the database so a lockout survives a restart and is shared by every
+    process. key is "pair:<address>|<account>", "addr:<address>" or "acct:<account>"."""
+    __tablename__ = "login_throttle"
+
+    key = Column(String(200), primary_key=True)
+    failures = Column(Integer, default=0, nullable=False)
+    last_failure_at = Column(DateTime(timezone=True), nullable=True)
+    reported_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class AgentNonce(Base):
+    """One-time values of signed agent requests already accepted, so a captured request cannot be replayed,
+    including after the agent restarts."""
+    __tablename__ = "agent_nonces"
+
+    nonce = Column(String(80), primary_key=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
 
 
 class AuditLog(Base):
@@ -112,15 +169,24 @@ class AuditLog(Base):
     actor_id = Column(Integer, nullable=True)
     # auth_method: "bearer", "api_key", "dev_default" (None for events with no signed-in principal)
     auth_method = Column(String(30), nullable=True)
+    # actor_id is a users.id and only that. An API key's own id goes here, so the two are never confused.
+    actor_key_id = Column(Integer, nullable=True)
     # Tamper evidence (see app/audit.py): position in the hash chain, the previous row's hash, this row's hash.
     chain_index = Column(Integer, nullable=True, unique=True, index=True)
     prev_hash = Column(String(64), nullable=True)
     row_hash = Column(String(64), nullable=True)
+    # True when row_hash is an HMAC under the audit chain key (rows sealed before the key existed are plain
+    # SHA-256 and still verify as such).
+    chain_keyed = Column(Boolean, nullable=True)
+    # When this sealed row was written to the outside copy (the nexus.audit log); empty = not yet delivered.
+    exported_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class Credential(Base):
     """Encrypted Credential Vault for Domain Accounts, FTP/SFTP Sites, File Encryption Keys, and Secrets."""
     __tablename__ = "credentials"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), unique=True, nullable=False, index=True)
@@ -136,6 +202,8 @@ class Credential(Base):
     # Encrypted at rest using Fernet (AES-128-CBC + HMAC-SHA256)
     encrypted_secret = Column(Text, nullable=True)   # Encrypted password / passphrase / secret
     encrypted_extra = Column(Text, nullable=True)    # Encrypted JSON (e.g. ssh_host_key_fingerprint, private_key)
+    # JSON list of the Client Folders whose jobs may use this credential (None = any folder).
+    allowed_customer_ids = Column(Text, nullable=True)
 
     password_updated_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
     rotated_by = Column(String(120), nullable=True)
@@ -152,6 +220,8 @@ class Credential(Base):
 class BatchQueue(Base):
     """Named execution queues supporting single-threaded (serial FIFO) and multi-threaded concurrency."""
     __tablename__ = "batch_queues"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), unique=True, nullable=False, index=True)
@@ -159,12 +229,16 @@ class BatchQueue(Base):
     # 1 = strict single-threaded FIFO queue; >1 = multi-threaded concurrent limit
     max_concurrency = Column(Integer, nullable=False, default=1)
     is_paused = Column(Boolean, default=False, nullable=False)
+    # When set while paused, the queue resumes by itself at this time (see job_versions.release_expired_holds).
+    state_revert_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class HolidayCalendar(Base):
     """Named holiday calendars (e.g. US Federal & Business Holidays) that jobs can optionally observe."""
     __tablename__ = "holiday_calendars"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), unique=True, nullable=False, index=True)
@@ -209,6 +283,8 @@ class MaintenanceWindow(Base):
     # behavior: "hold" (defer queued/due runs cleanly until window ends) or "skip" (log blackout_skipped)
     behavior = Column(String(20), nullable=False, default="hold")
     is_active = Column(Boolean, default=True, nullable=False)
+    # When set while the window is switched off, it switches itself back on at this time.
+    state_revert_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -253,6 +329,8 @@ class GlobalVariable(Base):
 class Customer(Base):
     """Customer Job Folders (plus built-in 'Generic / Internal Support' folder) with inheritable defaults."""
     __tablename__ = "customers"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(120), unique=True, nullable=False, index=True)
@@ -260,6 +338,8 @@ class Customer(Base):
     description = Column(Text, nullable=True)
     is_generic = Column(Boolean, default=False, nullable=False)
     is_paused = Column(Boolean, default=False, nullable=False)
+    # When set while paused, the folder resumes by itself at this time (see job_versions.release_expired_holds).
+    state_revert_at = Column(DateTime(timezone=True), nullable=True)
 
     # Customer-level defaults inherited by jobs unless overridden on the job
     default_script_folder = Column(String(500), nullable=True)
@@ -294,6 +374,8 @@ class Customer(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     # Counts definition changes; each value has a row in job_revisions.
@@ -353,6 +435,8 @@ class Job(Base):
     # Execution controls & Pause support (is_enabled=False pauses the job)
     timeout_seconds = Column(Integer, default=3600, nullable=False)
     is_enabled = Column(Boolean, default=True, nullable=False)
+    # When set while paused, the job resumes by itself at this time (see job_versions.release_expired_holds).
+    state_revert_at = Column(DateTime(timezone=True), nullable=True)
     max_retries = Column(Integer, default=0, nullable=False)
     retry_delay_seconds = Column(Integer, default=10, nullable=False)
     alert_email = Column(String(500), nullable=True)  # Job-level error email(s); falls back to Customer.alert_email if blank
@@ -373,7 +457,8 @@ class Job(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
     last_run_at = Column(DateTime(timezone=True), nullable=True)
-    next_run_at = Column(DateTime(timezone=True), nullable=True)
+    # Indexed: the schedule check asks the database for the jobs that are due instead of loading every job.
+    next_run_at = Column(DateTime(timezone=True), nullable=True, index=True)
     last_status = Column(String(20), nullable=True)
 
     # Relationships
@@ -455,6 +540,11 @@ class JobRevision(Base):
     and who approved it. No foreign key to jobs on purpose, so the history of a deleted job is kept.
     """
     __tablename__ = "job_revisions"
+    # One row per (job, version). A duplicate from a concurrent save or approval is refused by the database.
+    __table_args__ = (
+        sa_schema.Index("ux_job_revisions_job_version", "job_id", "version", unique=True),
+        {"sqlite_autoincrement": True},
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     job_id = Column(Integer, nullable=False, index=True)
@@ -469,6 +559,63 @@ class JobRevision(Base):
     author_id = Column(Integer, nullable=True)
     auth_method = Column(String(30), nullable=True)
     approved_by = Column(String(120), nullable=True)
+    approved_by_id = Column(Integer, nullable=True)
+    approver_auth_method = Column(String(30), nullable=True)
+    change_request_id = Column(Integer, nullable=True)
+    note = Column(String(500), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    # Set when an administrator has removed the text of possibly secret fields from this version (hashes stay).
+    redacted_at = Column(DateTime(timezone=True), nullable=True)
+    redacted_by = Column(String(120), nullable=True)
+    # Tamper evidence, the same scheme as the audit trail and run ledger (see app/audit.py REVISION_CHAIN). The
+    # snapshot text is not hashed (an administrator may redact it); the definition hash, author, approver and
+    # position are.
+    chain_index = Column(Integer, nullable=True, index=True)
+    prev_hash = Column(String(64), nullable=True)
+    row_hash = Column(String(64), nullable=True)
+    chain_keyed = Column(Boolean, nullable=True)
+
+
+class ScriptFilePin(Base):
+    """
+    The hash of a job's script FILE that goes with one version of the job (JOB_SCRIPT_FILE_PIN). Written when a
+    version with a script_path is approved (or, with approval off, by the version's first run); a run whose file
+    differs is refused. One row per job.
+    """
+    __tablename__ = "script_file_pins"
+
+    id = Column(Integer, primary_key=True)
+    job_id = Column(Integer, nullable=False, unique=True, index=True)
+    job_version = Column(Integer, nullable=False)
+    script_path = Column(String(1000), nullable=True)   # the file's resolved path when the hash was taken
+    sha256 = Column(String(64), nullable=True)          # None: the file could not be read when it was approved
+    source = Column(String(20), nullable=False, default="approved")   # approved / first_run
+    approved_by = Column(String(120), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ConfigRevision(Base):
+    """
+    Version history for the records, other than the job itself, that decide what a job does or when it runs:
+    Client Folder defaults, global variables, queues, blackout windows and holiday calendars. One immutable row
+    per change, holding the record as it stood afterwards. No foreign keys, so history outlives the record.
+    """
+    __tablename__ = "config_revisions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    object_type = Column(String(30), nullable=False, index=True)   # customer / variable / queue / maintenance_window / holiday_calendar
+    object_id = Column(Integer, nullable=True, index=True)
+    object_name = Column(String(200), nullable=True, index=True)
+    version = Column(Integer, nullable=False)
+    action = Column(String(20), nullable=False)          # created / updated / deleted / paused / resumed
+    snapshot = Column(Text, nullable=False)              # JSON: the record after the change ({} once deleted)
+    changed_fields = Column(Text, nullable=True)         # JSON list
+    author = Column(String(120), nullable=False)
+    author_id = Column(Integer, nullable=True)
+    auth_method = Column(String(30), nullable=True)
+    approved_by = Column(String(120), nullable=True)
+    approved_by_id = Column(Integer, nullable=True)
+    approver_auth_method = Column(String(30), nullable=True)
     change_request_id = Column(Integer, nullable=True)
     note = Column(String(500), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
@@ -495,6 +642,27 @@ class JobChangeRequest(Base):
     decided_at = Column(DateTime(timezone=True), nullable=True)
     decision_note = Column(String(500), nullable=True)
     result_version = Column(Integer, nullable=True)
+    # What the request is about. "job" (the default) uses job_id; the other kinds (customer, variable, queue,
+    # maintenance_window, holiday_calendar) use object_id / object_name.
+    object_type = Column(String(30), default="job", nullable=False, index=True)
+    object_id = Column(Integer, nullable=True, index=True)
+    object_name = Column(String(200), nullable=True)
+    # The person behind the requester (a user's own id; for an API key, the user who created it) and behind
+    # the decision, so one person cannot ask with one identity and approve with another.
+    requested_owner_user_id = Column(Integer, nullable=True)
+    decided_by_id = Column(Integer, nullable=True)
+    decided_auth_method = Column(String(30), nullable=True)
+    # Evidence of what was asked for and against what: the values the change would replace (as they stood when
+    # the request was made), fingerprints of that base and of the payload, and the names the ids in the
+    # payload referred to. A decided request is shown from these, never from today's record.
+    base_values = Column(Text, nullable=True)
+    base_definition_sha256 = Column(String(64), nullable=True)
+    payload_sha256 = Column(String(64), nullable=True)
+    review_refs = Column(Text, nullable=True)
+    # The review token the approver sent back: proof of which content the approval was given for.
+    approved_review_token = Column(String(64), nullable=True)
+    redacted_at = Column(DateTime(timezone=True), nullable=True)
+    redacted_by = Column(String(120), nullable=True)
 
 
 class RunLedger(Base):
@@ -528,9 +696,33 @@ class RunLedger(Base):
     definition_sha256 = Column(String(64), nullable=True)
     error_message = Column(String(500), nullable=True)
     recorded_at = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    # Rows are written once and never changed. "started" is written when a run is claimed, "final" when it
+    # ends, so a run that was started always has evidence even if its end is never recorded. run_key names
+    # the run without relying on run_id alone (an id can be reused); (run_key, status) is unique, which makes
+    # the write safe to repeat.
+    phase = Column(String(10), nullable=True, index=True)
+    run_key = Column(String(80), nullable=True, index=True)
+    job_version = Column(Integer, nullable=True)
+    script_sha256 = Column(String(64), nullable=True)
+    override_note = Column(String(500), nullable=True)
+    # Tamper evidence, the same scheme as the audit trail (see app/audit.py).
+    chain_index = Column(Integer, nullable=True, index=True)
+    prev_hash = Column(String(64), nullable=True)
+    row_hash = Column(String(64), nullable=True)
+    chain_keyed = Column(Boolean, nullable=True)
+    exported_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        # One row per run and status: repeating a ledger write (two sessions ending the same run, the catch-up
+        # running twice) cannot add a second row. Rows from before run_key existed have none and are exempt.
+        sa_schema.Index("ux_run_ledger_run_key_status", "run_key", "status", unique=True),
+    )
+
 
 class JobRun(Base):
     __tablename__ = "job_runs"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     job_id = Column(Integer, ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -544,7 +736,7 @@ class JobRun(Base):
     queue_name = Column(String(100), nullable=True)
     executed_on_server = Column(String(255), nullable=True)
     executed_as_user = Column(String(200), nullable=True)
-    runtime_params = Column(Text, nullable=True)  # JSON object of resolved prompt parameters
+    runtime_params = Column(EncryptedRunText("runtime_params"), nullable=True)  # JSON object of resolved prompt parameters
 
     queued_at = Column(DateTime(timezone=True), nullable=True)
     started_at = Column(DateTime(timezone=True), nullable=True)
@@ -552,8 +744,9 @@ class JobRun(Base):
     duration_seconds = Column(Float, nullable=True)
 
     exit_code = Column(Integer, nullable=True)
-    stdout = Column(Text, nullable=True)
-    stderr = Column(Text, nullable=True)
+    # Encrypted at rest when RUN_OUTPUT_ENCRYPTION is on (app/output_crypto.py); plain text to every caller.
+    stdout = Column(EncryptedRunText("stdout"), nullable=True)
+    stderr = Column(EncryptedRunText("stderr"), nullable=True)
     error_message = Column(Text, nullable=True)
     sla_alert_sent = Column(Boolean, default=False, nullable=False)
     parent_run_id = Column(Integer, nullable=True, index=True)
@@ -572,5 +765,42 @@ class JobRun(Base):
     # Set when a run was cut short by a server shutdown: the alert / retry / on-failure chain for it has not
     # been carried out yet and is applied at the next start.
     recovery_pending = Column(Boolean, default=False, nullable=True)
+    # Why a manual run was allowed to start inside a blackout window or a paused Client Folder.
+    override_note = Column(String(500), nullable=True)
+
+    # Which scheduler instance claimed this run (app/leader.py instance id). Every later write by that instance
+    # is conditional on it, so a scheduler that has been replaced cannot overwrite the record of a run the new
+    # one has taken over, and the new one knows which 'running' rows are not its own.
+    owner_instance = Column(String(120), nullable=True)
+    # A stop asked for on an instance that is not running this run (a standby serving the console). The
+    # instance that owns the run acts on it; nothing is marked cancelled until the process has really ended.
+    cancel_requested_at = Column(DateTime(timezone=True), nullable=True)
+    cancel_requested_by = Column(String(120), nullable=True)
+    # SHA-256 of the script text that actually ran: the file's content for a script on disk, the text after
+    # variables were filled in for an inline script. The job's definition hash only covers the path.
+    script_sha256 = Column(String(64), nullable=True)
+    # The queue by id as well as by name, so renaming a queue does not take its waiting runs out of its limit.
+    queue_id = Column(Integer, nullable=True)
+    # Names of the vault credentials handed to this run (comma-separated).
+    credentials_used = Column(String(1000), nullable=True)
 
     job = relationship("Job", back_populates="runs")
+
+
+class ProcessedFile(Base):
+    """
+    One row per file a file-trigger job has already dealt with (started a run for, or skipped in a blackout
+    window). Kept apart from job_runs on purpose: run logs are pruned by retention, and when the memory of a
+    handled file lived only there, a routine restart re-processed every file older than the retention.
+    A row is removed when its file is no longer in the watched folder.
+    """
+    __tablename__ = "processed_files"
+
+    id = Column(Integer, primary_key=True)
+    job_id = Column(Integer, nullable=False, index=True)
+    file_path = Column(String(1000), nullable=False, index=True)
+    file_mtime = Column(Float, nullable=False)
+    file_size = Column(Float, nullable=True)   # bytes; a float so files over 2 GB fit on every database
+    outcome = Column(String(20), nullable=False, default="triggered")   # triggered / skipped
+    run_id = Column(Integer, nullable=True)
+    recorded_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)

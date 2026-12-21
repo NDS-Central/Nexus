@@ -60,7 +60,8 @@ def main():
     r = c.put("/api/license", json={"key": good})
     check("apply genuine key -> 200 valid", r.status_code == 200 and r.json()["state"] == "valid" and r.json()["licensee"] == "ACME", r.text)
     row = db.query(LicenseKey).first()
-    check("stored encrypted (key text not in DB column)", good not in row.encrypted_key and vault_crypto.decrypt_secret(row.encrypted_key).startswith("NXO1-ACME-"))
+    check("stored as it is (a signed, public value: reading it must not depend on the vault key)",
+          row.encrypted_key.startswith("nxo-plain:NXO1-ACME-") and svc.license_from_row(row).licensee == "ACME")
     check("audit entry written", db.query(AuditLog).filter(AuditLog.action == "LICENSE_APPLIED").count() == 1)
 
     parts = good.split("-")
@@ -75,13 +76,30 @@ def main():
 
     expiring = L.make_key(priv, "ACME", today + timedelta(days=10), "STD")
     r = c.put("/api/license", json={"key": expiring})
-    check("renewal replaces old key; state expiring", r.json()["state"] == "expiring" and r.json()["edition"] == "Standard", r.text)
+    check("a key that expires sooner than the one in force needs a deliberate confirmation", r.status_code == 409 and "confirm_shorter" in r.text
+          and c.get("/api/license").json()["state"] == "valid", r.text)
+    r = c.put("/api/license", json={"key": expiring, "confirm_shorter": True})
+    check("confirmed: it replaces the old key; state expiring", r.json()["state"] == "expiring" and r.json()["edition"] == "Standard", r.text)
     check("history kept, one active", db.query(LicenseKey).count() == 2 and db.query(LicenseKey).filter(LicenseKey.is_active == True).count() == 1)
+    applied = db.query(AuditLog).filter(AuditLog.action == "LICENSE_APPLIED").order_by(AuditLog.id.desc()).first()
+    check("the audit row says which licence was replaced", "replaced: ACME / ENT" in (applied.details or ""), applied.details)
 
-    expired = L.make_key(priv, "ACME", today - timedelta(days=L.GRACE_DAYS + 5), "STD")
-    c.put("/api/license", json={"key": expired})
-    r = c.get("/api/license").json()
-    check("long-expired key accepted but state expired", r["state"] == "expired", r)
+    for label, days in (("long-expired", L.GRACE_DAYS + 5), ("just-expired (in its grace period)", 2)):
+        expired = L.make_key(priv, "ACME", today - timedelta(days=days), "STD")
+        r = c.put("/api/license", json={"key": expired, "confirm_shorter": True})
+        check(f"a genuine but {label} key is refused and the working key stays", r.status_code == 400 and "expired" in r.text
+              and c.get("/api/license").json()["state"] == "expiring", r.text)
+    check("that refusal is audited too", db.query(AuditLog).filter(AuditLog.action == "LICENSE_REJECTED").count() == 4)
+
+    r = c.post("/api/license/reactivate-previous")
+    check("the previous key can be made active again", r.status_code == 200 and r.json()["state"] == "valid" and r.json()["edition"] == "Enterprise", r.text)
+    check("... and that is audited", db.query(AuditLog).filter(AuditLog.action == "LICENSE_REACTIVATED").count() == 1)
+    check("with no earlier valid key there is nothing to go back to", c.post("/api/license/reactivate-previous").status_code == 404
+          and c.get("/api/license").json()["edition"] == "Enterprise")
+
+    who["p"] = Principal(id=9, username="scoped-adm", role="admin", auth_method="bearer", allowed_customer_ids={1})
+    check("an administrator limited to some Client Folders cannot replace the server's licence",
+          c.put("/api/license", json={"key": good}).status_code == 403 and c.post("/api/license/reactivate-previous").status_code == 403)
 
     who["p"] = Principal(id=2, username="op", role="operator", auth_method="bearer")
     check("operator cannot apply a key", c.put("/api/license", json={"key": good}).status_code == 403)
@@ -95,6 +113,17 @@ def main():
     db.commit()
     svc.invalidate_cache()
     check("forged key placed in the database is ignored", svc.current_license(db) is None)
+    db.query(LicenseKey).update({"is_active": False})
+    db.add(LicenseKey(encrypted_key="nxo-plain:" + forged, licensee="ACME", edition="ENT", expires_on="2099-01-01", is_active=True))
+    db.commit()
+    svc.invalidate_cache()
+    check("... also when it is pasted in the unencrypted form", svc.current_license(db) is None)
+    db.query(LicenseKey).update({"is_active": False})
+    db.add(LicenseKey(encrypted_key=vault_crypto.encrypt_secret("".join(good.split()).upper()), licensee="ACME", edition="ENT",
+                      expires_on="2099-01-01", is_active=True))
+    db.commit()
+    svc.invalidate_cache()
+    check("a key stored encrypted by an earlier release still reads", svc.current_license(db) is not None and svc.current_license(db).licensee == "ACME")
 
     # enforcement gate
     from app.scheduler import scheduler_engine

@@ -8,7 +8,7 @@ from app.config import settings
 from app.api.runs import _assert_run_scope
 from app.database import get_db
 from app.models import Job, JobRun
-from app.security import Principal, log_audit_event, require_permission
+from app.security import Principal, credential_context, log_audit_event, require_permission
 
 router = APIRouter(prefix="/api/assistant", tags=["Help Assistant"])
 
@@ -26,6 +26,37 @@ class ChatResponse(BaseModel):
 
 def _user_key(principal: Principal) -> str:
     return f"{principal.auth_method}:{principal.username}"
+
+
+def _vault_values_for(db: Session, job) -> list:
+    """
+    The vault values a job's runs are given (its Run-As password, its attached credentials and their extra
+    settings). Used only to remove them, exactly, from run output before it is sent to the model provider:
+    the pattern-based masking cannot recognise a secret that does not look like one.
+    """
+    if job is None:
+        return []
+    values = []
+    try:
+        from app.models import Credential, Customer
+        from app.scheduler import _secret_extra_values
+        from app.security import vault_crypto
+        ids = set(job.get_credential_ids_list())
+        cust = db.query(Customer).filter(Customer.id == job.customer_id).first() if job.customer_id else None
+        for cid in (job.run_as_credential_id, cust.default_run_as_credential_id if cust else None):
+            if cid:
+                ids.add(cid)
+        for cred in db.query(Credential).filter(Credential.id.in_(ids)).all() if ids else []:
+            try:
+                secret = vault_crypto.decrypt_secret(cred.encrypted_secret, credential_context(cred.id, "secret")) or ""
+                if secret:
+                    values.append(secret)
+                values.extend(_secret_extra_values(vault_crypto.decrypt_json(cred.encrypted_extra, credential_context(cred.id, "extra")) or {}))
+            except Exception:
+                continue
+    except Exception:
+        return values
+    return values
 
 
 @router.get("/status")
@@ -75,7 +106,7 @@ async def assistant_explain_run(
         raise HTTPException(status_code=409, detail="This run has not finished yet.")
     job = db.query(Job).filter(Job.id == run.job_id).first()
     try:
-        result = await assistant_service.explain_run(_user_key(principal), build_run_prompt(run, job))
+        result = await assistant_service.explain_run(_user_key(principal), build_run_prompt(run, job, _vault_values_for(db, job)))
     except RateLimitExceeded as exc:
         raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": str(exc.retry_after)})
     log_audit_event(db, principal, "ASSISTANT_RUN_EXPLAINED", "job_run", str(run_id), f"status={run.status} answered={result['answered']}", None)

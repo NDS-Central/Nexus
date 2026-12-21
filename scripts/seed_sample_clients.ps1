@@ -1,75 +1,48 @@
 <#
 .SYNOPSIS
     Seeds (or cleans up) sample Client / Customer folders and sample jobs on a NexusOrchestrator instance
-    so you can preview how the UI wraps and scales with 10+ clients.
+    so you can preview how the UI wraps and scales with 10+ clients. FOR A TEST SERVER ONLY.
+.DESCRIPTION
+    -BaseUrl is required: the script never probes a list of hosts for "whichever answers" (the administrator
+    password would be sent to it). The server's certificate is verified like any other; for a test server with
+    an untrusted certificate, trust that certificate on this machine instead of switching the check off.
+    The password is asked for without echo (or taken from a credential object); it is never a plain parameter.
 .EXAMPLE
-    # Seed 8 sample clients + sample jobs onto helmsdev02:
-    .\scripts\seed_sample_clients.ps1 -BaseUrl "https://helmsdev02:8443"
+    # Seed 8 sample clients + sample jobs:
+    .\scripts\seed_sample_clients.ps1 -BaseUrl "https://nexus-test.corp.local:8443"
 
     # Remove only the seeded sample clients & sample jobs when finished testing:
-    .\scripts\seed_sample_clients.ps1 -BaseUrl "https://helmsdev02:8443" -Cleanup
+    .\scripts\seed_sample_clients.ps1 -BaseUrl "https://nexus-test.corp.local:8443" -Cleanup
 #>
 param(
-    [string]$BaseUrl = "",
+    [Parameter(Mandatory = $true)]
+    [string]$BaseUrl,
     [string]$Username = "admin",
-    [string]$Password = $env:NEXUS_ADMIN_PASSWORD,
+    [System.Management.Automation.PSCredential]$Credential,
     [switch]$Cleanup
 )
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-# Allow corporate / self-signed certs in Windows PowerShell 5.1 if needed
-if (-not ("TrustAllCertsPolicy" -as [type])) {
-    Add-Type @"
-    using System.Net;
-    using System.Security.Cryptography.X509Certificates;
-    public class TrustAllCertsPolicy : ICertificatePolicy {
-        public bool CheckValidationResult(ServicePoint srvPoint, X509Certificate certificate, WebRequest request, int certificateProblem) {
-            return true;
-        }
-    }
-"@
+$Target = [System.Uri]$BaseUrl
+if ($Target.Scheme -ne "https" -and -not ($Target.Scheme -eq "http" -and $Target.IsLoopback)) {
+    throw "Refusing to sign in to $BaseUrl : use https:// (plain http is accepted only for localhost)."
 }
-[System.Net.ServicePointManager]::CertificatePolicy = New-Object TrustAllCertsPolicy
-
-# Auto-detect live endpoint if -BaseUrl was not explicitly specified
-if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-    $Candidates = @(
-        "https://helmsdev02:8443",
-        "http://helmsdev02:8090",
-        "https://helmsdev02:8090",
-        "http://127.0.0.1:8090",
-        "http://127.0.0.1:8080"
-    )
-    foreach ($Candidate in $Candidates) {
-        try {
-            $Health = Invoke-RestMethod -Uri "$Candidate/health" -Method Get -TimeoutSec 4 -ErrorAction Stop
-            if ($Health.status -eq "ok" -or $Health.status -eq "healthy") {
-                $BaseUrl = $Candidate
-                Write-Host "Connected to NexusOrchestrator at $BaseUrl" -ForegroundColor Green
-                break
-            }
-        } catch {}
-    }
-    if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-        throw "Could not reach NexusOrchestrator automatically. Pass -BaseUrl explicitly, e.g. -BaseUrl 'https://helmsdev02:8443'"
-    }
+if (-not $Credential) {
+    $Credential = Get-Credential -UserName $Username -Message "NexusOrchestrator administrator on $BaseUrl"
 }
+if (-not $Credential) { throw "No credential was given." }
 
 $Url = $BaseUrl.TrimEnd("/")
 
-# Optional login token (works whether AUTH_REQUIRED is true or false)
+# Sign in. A failed sign-in stops the script: it does not carry on unauthenticated.
 $Headers = @{ "Content-Type" = "application/json" }
-try {
-    $LoginBody = @{ username = $Username; password = $Password } | ConvertTo-Json
-    $AuthResp = Invoke-RestMethod -Uri "$Url/api/auth/login" -Method Post -Headers $Headers -Body $LoginBody -ErrorAction Stop
-    if ($AuthResp.access_token) {
-        $Headers["Authorization"] = "Bearer $($AuthResp.access_token)"
-    }
-} catch {
-    Write-Host "Proceeding without Bearer token (unauthenticated dev mode or custom admin password)..." -ForegroundColor Yellow
-}
+$LoginBody = @{ username = $Credential.UserName; password = $Credential.GetNetworkCredential().Password } | ConvertTo-Json
+$AuthResp = Invoke-RestMethod -Uri "$Url/api/auth/login" -Method Post -Headers $Headers -Body $LoginBody -ErrorAction Stop
+$LoginBody = $null
+if (-not $AuthResp.access_token) { throw "Sign-in to $Url did not return a session." }
+$Headers["Authorization"] = "Bearer $($AuthResp.access_token)"
 
 $SampleClients = @(
     @{ name = "Acme Financial Services";   code = "SMP_ACME";    server = "batch-acme01.corp.local";    mode = "local" },

@@ -1,0 +1,6 @@
+# OPTIONAL: only for directory sign-in over LDAP on a host that is not Windows (AD_LDAP_URL). A Windows server
+# signs AD users in through Windows itself and needs nothing from this file.
+#     pip install -r requirements-ldap.txt -c constraints.txt
+# ldap3 and pyasn1 are not in constraints.txt (they are not part of the tested server set); pin the versions
+# you install in your own deployment record.
+ldap3>=2.9.1,<3

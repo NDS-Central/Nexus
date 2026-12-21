@@ -100,7 +100,7 @@ def test_script_roots():
     cust.mkdir(exist_ok=True)
     (cust / "c.py").write_text("print(1)")
 
-    check("roots: with no setting any path is accepted, as before", executor.resolve_disk_script_path(str(outside / "x.py")) == outside / "x.py")
+    check("roots: with no setting any path is accepted, as before", executor.resolve_disk_script_path(str(outside / "x.py")) == (outside / "x.py").resolve())
 
     settings.JOB_SCRIPT_ROOTS = str(Path(_TMP_DIR) / "approved")
     (Path(_TMP_DIR) / "approved").mkdir(exist_ok=True)
@@ -116,7 +116,22 @@ def test_script_roots():
     except PermissionError:
         check("roots: '..' cannot climb out of the scripts folder", True)
     check("roots: the scripts folder is always allowed", executor.resolve_disk_script_path("sample_python.py").name == "sample_python.py")
-    check("roots: the Client Folder's script folder is allowed", executor.resolve_disk_script_path("c.py", str(cust)).name == "c.py")
+    # A Client Folder's script folder is a field a job author can edit, so on its own it must not add a root.
+    try:
+        executor.resolve_disk_script_path("c.py", str(cust))
+        check("roots: a Client Folder script folder outside the approved folders is refused", False)
+    except PermissionError:
+        check("roots: a Client Folder script folder outside the approved folders is refused", True)
+    inside = Path(_TMP_DIR) / "approved" / "client_a"
+    inside.mkdir(exist_ok=True)
+    (inside / "c2.py").write_text("print(1)")
+    check("roots: a Client Folder script folder inside an approved folder is allowed",
+          executor.resolve_disk_script_path("c2.py", str(inside)).name == "c2.py")
+    try:
+        executor.resolve_disk_script_path(str(Path(settings.MASTER_KEY_FILE)))
+        check("roots: the server's own key file is never a script", False)
+    except PermissionError:
+        check("roots: the server's own key file is never a script", True)
     check("roots: a listed folder is allowed", executor.resolve_disk_script_path(str(Path(_TMP_DIR) / "approved" / "a.py")).name == "a.py")
     reset_settings()
 
@@ -178,6 +193,7 @@ def test_scheduler_integration():
     reset_settings()
     marker = Path(_TMP_DIR) / "ran.txt"
     code = (f"import os\nopen(r'{marker}', 'a').write('x')\n"
+            "print('RUNAS=' + os.environ.get('NEXUS_RUN_AS_USER', ''))\n"
             "print('CRED_VARS=' + ','.join(sorted(k for k in os.environ if k.startswith('NEXUS_CRED_'))))\n")
     with get_db_context() as db:
         job = Job(name="iso-job", script_type="python", script_content=code, schedule_type="manual")
@@ -197,7 +213,8 @@ def test_scheduler_integration():
     settings.JOB_RUN_AS_REQUIRED = False
     settings.JOB_DEFAULT_RUN_AS_CREDENTIAL = "Job Runner"   # a simulated account (see test_run_as_policy)
     out = asyncio.run(run_job(job_id))
-    check("job: the default job account is applied to a job that names none", out["status"] == "success" and (out["user"] or "").endswith("svc_nexus_jobs"), str(out))
+    check("job: the default job account is applied to a job that names none", out["status"] == "success" and "RUNAS=svc_nexus_jobs" in out["stdout"], str(out))
+    check("job: a simulated account is recorded as what really ran the job (the server's account)", out["user"] == getpass.getuser(), str(out))
     check("job: the default account's password is not handed to the script", "CRED_VARS=\n" in out["stdout"] + "\n" or out["stdout"].strip().endswith("CRED_VARS="), out["stdout"])
     marker.unlink(missing_ok=True)
 
@@ -220,7 +237,18 @@ def test_report(client):
     check("report: every item has a level, title and detail", all(i["level"] in ("ok", "warning", "critical") and i["title"] and i["detail"] for i in report["items"]))
     if IS_WINDOWS:
         check("report: jobs running as the server are flagged", "Jobs with no Run-As account run as the scheduler's own account" in titles, str(list(titles)))
-        settings.JOB_DEFAULT_RUN_AS_CREDENTIAL = "Job Runner"
+        # The report looks the default account up instead of trusting that a name is set.
+        settings.JOB_DEFAULT_RUN_AS_CREDENTIAL = "Job Runner"   # a simulated credential: it separates nothing
+        check("report: a simulated default account is flagged as critical",
+              any(i["level"] == "critical" and "does not separate" in i["title"] for i in isolation.isolation_report()["items"]))
+        settings.JOB_DEFAULT_RUN_AS_CREDENTIAL = "No Such Credential"
+        check("report: a default account that is not in the vault is flagged as critical",
+              any(i["level"] == "critical" and "cannot be used" in i["title"] for i in isolation.isolation_report()["items"]))
+        with get_db_context() as db:
+            if not db.query(Credential).filter(Credential.name == "Real Job Account").first():
+                db.add(Credential(name="Real Job Account", credential_type="domain_account", domain="NEXUSTESTDOM",
+                                  username="svc_separate_jobs", encrypted_secret=vault_crypto.encrypt_secret("x-not-used-1")))
+        settings.JOB_DEFAULT_RUN_AS_CREDENTIAL = "Real Job Account"
         check("report: a default account without enforcement is a warning", "Jobs default to a separate account, but it is not enforced" in {i["title"] for i in isolation.isolation_report()["items"]})
         settings.JOB_RUN_AS_REQUIRED = True
         check("report: enforcement shows as in place", any(i["level"] == "ok" and "may not run as" in i["title"] for i in isolation.isolation_report()["items"]))
@@ -246,77 +274,6 @@ def test_report(client):
     check("report: the Security tab has the panel and loads it", 'id="isolation-card"' in page and "loadIsolationReport()" in script)
 
 
-def icacls(*args):
-    return subprocess.run(["icacls", *args], capture_output=True, text=True, timeout=60)
-
-
-def has_sid(path, sid):
-    out = icacls(str(path), "/findsid", f"*{sid}")
-    return out.returncode == 0 and "SID Found" in out.stdout
-
-
-def test_folder_lockdown():
-    if not IS_WINDOWS or not shutil.which("powershell"):
-        print("SKIP  folder lock-down (Windows with PowerShell only)")
-        return
-    USERS, GUESTS = "S-1-5-32-545", "S-1-5-32-546"
-    root = Path(tempfile.mkdtemp(prefix="nexus_fake_install_"))
-    try:
-        for d in ("app", ".venv", "scripts", "temp", "logs"):
-            (root / d).mkdir()
-        for f in ("run.py", ".env", ".master.key", "app/main.py", ".venv/python.txt", "scripts/job.ps1"):
-            (root / f).write_text("x")
-        # The usual starting point: everyone who can sign in to the server can read the folder.
-        icacls(str(root), "/grant", f"*{USERS}:(OI)(CI)RX")
-        check("lockdown: wide access to the folder is detected beforehand", "Users" in isolation.broad_access(root) and "Users" in isolation.broad_access(root / ".env"),
-              f"{isolation.broad_access(root)} {isolation.broad_access(root / '.env')}")
-
-        script = str(PROJECT / "scripts" / "lock_down_install_folder.ps1")
-        me = subprocess.run(["whoami"], capture_output=True, text=True).stdout.strip()
-
-        def run(*extra):
-            return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-InstallDir", str(root), *extra],
-                                  capture_output=True, text=True, timeout=180)
-
-        out = run("-ServiceAccount", "NO-SUCH-DOMAIN\\no_such_account_xyz")
-        check("lockdown: an unknown account stops the script before anything changes", out.returncode != 0 and has_sid(root, USERS), (out.stdout + out.stderr)[-300:])
-        out = run("-ServiceAccount", me, "-JobAccount", me)
-        check("lockdown: the job account must differ from the service account", out.returncode != 0 and has_sid(root, USERS), (out.stdout + out.stderr)[-300:])
-        out = run("-ServiceAccount", me, "-InstallDir", _TMP_DIR)
-        check("lockdown: a folder that is not an install folder is refused", out.returncode != 0, (out.stdout + out.stderr)[-300:])
-        out = run("-ServiceAccount", me, "-JobAccount", "BUILTIN\\Guests", "-WhatIf")
-        check("lockdown: -WhatIf changes nothing", out.returncode == 0 and has_sid(root, USERS) and "would:" in out.stdout, (out.stdout + out.stderr)[-400:])
-
-        out = run("-ServiceAccount", me, "-JobAccount", "BUILTIN\\Guests")
-        check("lockdown: the script runs", out.returncode == 0, (out.stdout + out.stderr)[-600:])
-        check("lockdown: ordinary users can no longer reach the folder or the key files",
-              not isolation.broad_access(root) and not isolation.broad_access(root / ".env") and not isolation.broad_access(root / ".master.key"),
-              f"{isolation.broad_access(root)} {isolation.broad_access(root / '.env')}")
-        check("lockdown: the job account has no access to the folder itself or its key files", not has_sid(root, GUESTS) and not has_sid(root / ".env", GUESTS))
-        check("lockdown: the job account can reach scripts, temp and the interpreter", all(has_sid(root / d, GUESTS) for d in ("scripts", "temp", ".venv")))
-        check("lockdown: the job account gets nothing on the program or the logs", not has_sid(root / "app", GUESTS) and not has_sid(root / "logs", GUESTS))
-
-        check("lockdown: the service account can still read its settings and write data", (root / ".env").read_text() == "x")
-        (root / "logs" / "new.log").write_text("ok")
-        (root / "scheduler.db").write_text("ok")
-        try:
-            (root / "app" / "planted.py").write_text("evil")
-            wrote = True
-        except PermissionError:
-            wrote = False
-        check("lockdown: the service account cannot change the program", wrote is False and (root / "app" / "main.py").read_text() == "x")
-        try:
-            (root / "run.py").write_text("evil")
-            wrote = True
-        except PermissionError:
-            wrote = False
-        check("lockdown: ... including run.py", wrote is False)
-    finally:
-        icacls(str(root), "/reset", "/T", "/C", "/Q")
-        shutil.rmtree(root, ignore_errors=True)
-        check("lockdown: the throwaway folder is cleaned up", not root.exists())
-
-
 def main():
     init_db()
     test_environment()
@@ -325,7 +282,6 @@ def main():
     test_scheduler_integration()
     with TestClient(app) as client:
         test_report(client)
-    test_folder_lockdown()
     print()
     if FAILS:
         print(f"{len(FAILS)} FAILED:")

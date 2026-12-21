@@ -1,145 +1,104 @@
 # Option B: Google Compute Engine Windows VM + Cloud SQL PostgreSQL
 
-This guide explains how to deploy and operate the **Cloud Job Scheduler** on a **Google Compute Engine (GCE) Windows Server 2022 VM** connected to **Google Cloud SQL for PostgreSQL**.
+How to deploy and operate NexusOrchestrator on a **Windows Server 2022 VM** on Google Compute Engine, connected to **Cloud SQL for PostgreSQL**. Use this option when jobs need native `cmd.exe` / `.bat`, Windows PowerShell 5.1, Active Directory accounts or Windows shares. For everything that is the same on any Windows Server (HTTPS, job isolation, backups, upgrades) this page points to [`WINDOWS_SERVER_INSTALLATION_GUIDE.md`](../WINDOWS_SERVER_INSTALLATION_GUIDE.md).
 
 ---
 
-## Why Option B?
-
-Option B is the ideal architecture when you need:
-1. **100% Native Windows Batch Execution**: Your `.bat` or `.cmd` scripts invoke native Windows tools (`cmd.exe`, `robocopy`, `net use`, mapped network shares, active directory commands).
-2. **Windows PowerShell (`powershell.exe`) & PowerShell Core (`pwsh`)**: Access to Windows-specific PowerShell cmdlets (WMI, CIM, COM, Registry, Windows Event Logs).
-3. **Persistent Python 3.13 Runtime**: Fast, unbuffered Python script execution.
-4. **Reliable Cloud SQL Connectivity**: High-speed, encrypted tunneling to Cloud SQL PostgreSQL via the Google Cloud SQL Auth Proxy.
-
----
-
-## Architecture Diagram
+## What gets built
 
 ```
-┌───────────────────────────────────────────────────────────────────────────┐
-│ Google Cloud Platform (GCP)                                               │
-│                                                                           │
-│  [User / Web Browser]                                                     │
-│            │  (HTTP / Port 8080)                                          │
-│            ▼                                                              │
-│  ┌─────────────────────────────────────────────────────────────────────┐  │
-│  │ Compute Engine Windows Server 2022 VM                               │  │
-│  │                                                                     │  │
-│  │  ┌───────────────────────────────────────────────────────────────┐  │  │
-│  │  │ CloudJobScheduler (Windows Scheduled Task / Port 8080)        │  │  │
-│  │  │  - FastAPI Web Dashboard & REST API                           │  │  │
-│  │  │  - Multi-Script Engine:                                       │  │  │
-│  │  │     * powershell.exe / pwsh (PowerShell scripts)              │  │  │
-│  │  │     * cmd.exe (Batch .bat scripts)                            │  │  │
-│  │  │     * python.exe (Python scripts)                             │  │  │
-│  │  └───────────────────────────┬───────────────────────────────────┘  │  │
-│  │                              │ localhost:5432                       │  │
-│  │  ┌───────────────────────────▼───────────────────────────────────┐  │  │
-│  │  │ Google Cloud SQL Auth Proxy (Windows Background Task)         │  │  │
-│  │  │  - Secure, encrypted mTLS tunnel using VM's IAM identity     │  │  │
-│  │  └───────────────────────────┬───────────────────────────────────┘  │  │
-│  └──────────────────────────────┼──────────────────────────────────────┘  │
-│                                 │ Encrypted Cloud SQL Protocol            │
-│                                 ▼                                         │
-│  ┌─────────────────────────────────────────────────────────────────────┐  │
-│  │ Google Cloud SQL (PostgreSQL 15 / 16)                               │  │
-│  │  - Database: scheduler_db                                           │  │
-│  │  - Tables: jobs, job_runs                                           │  │
-│  │  - Automated backups, high availability                             │  │
-│  └─────────────────────────────────────────────────────────────────────┘  │
-└───────────────────────────────────────────────────────────────────────────┘
+  [Your network / VPN]                         [You, administering]
+          | HTTPS :8080 (after step 3)                 | RDP through Identity-Aware Proxy
+          v                                            v
+  +------------------------------------------------------------------+
+  | Windows Server 2022 VM  (no public IP address, tag nexus-scheduler)|
+  |                                                                    |
+  |  Scheduled task "NexusOrchestrator"  runs as  <VM>\nexus_svc       |
+  |    (a local account that is NOT an administrator)                  |
+  |  Scheduled task "CloudSQLProxy"      runs as  LOCAL SERVICE        |
+  |    listens on 127.0.0.1:5432                                       |
+  +----------------------------------+---------------------------------+
+                                     | encrypted, VM service account
+                                     v
+                  Cloud SQL for PostgreSQL (regional standby, daily backups,
+                  point-in-time recovery, deletion protection)
 ```
+
+The VM runs as its own service account (`nexus-scheduler-vm`), which may connect to Cloud SQL, read the database password secret and the deploy bucket, and write logs. It is never the default Compute Engine account.
 
 ---
 
-## 1-Click Automated Deployment
+## Deploy
 
-From your local machine or Google Cloud SDK shell:
+From a checkout of the commit (or tag) you want to deploy:
 
 ```powershell
-cd C:\neldevsrc\AntiGravity\JobScheduler
-.\gcp\deploy-gce-windows.ps1 -ProjectId "YOUR_GCP_PROJECT_ID" -Zone "us-central1-a"
+.\gcp\deploy-gce-windows.ps1 `
+    -ProjectId "YOUR_GCP_PROJECT_ID" -Zone "us-central1-a" `
+    -AllowedSourceRanges "10.20.0.0/16" `
+    -SchedulerTimezone "America/Chicago" `
+    -SqlProxySha256 "<sha256 of cloud-sql-proxy.x64.exe for the version, from Google's release page>"
 ```
 
-### What the Script Automatically Does:
-1. **Enables APIs**: `compute.googleapis.com`, `sqladmin.googleapis.com`, and `storage.googleapis.com`.
-2. **Provisions Cloud SQL**: Checks for or creates a managed PostgreSQL instance (`scheduler-postgres`), database (`scheduler_db`), and credentials.
-3. **Packages Code**: Bundles `app/`, `scripts/`, `requirements.txt`, and `run.py` into a deployment package.
-4. **Provisions Windows VM**: Launches a Windows Server 2022 Datacenter VM with Cloud SQL IAM scopes.
-5. **Auto-Bootstraps VM via GCP Metadata**:
-   - Downloads and silently installs **Python 3.13**.
-   - Downloads and starts the official **Google Cloud SQL Auth Proxy**.
-   - Creates the Python virtual environment and installs dependencies.
-   - Configures `.env` with PostgreSQL connection settings.
-   - Registers and starts **CloudJobScheduler** as a resilient `SYSTEM`-level Windows Scheduled Task (starts on boot, restarts if failed).
-   - Opens port `8080` in both the Windows Defender Firewall and the GCP VPC network.
+| Parameter | Meaning |
+| :--- | :--- |
+| `-AllowedSourceRanges` | **Required.** Networks allowed to reach the console port (your VPN or office range, an internal load balancer's range). Add `35.235.240.0/20` to reach the console through an IAP tunnel. |
+| `-SchedulerTimezone` | IANA time zone schedules are read in. GCE images run in UTC, so set it. |
+| `-SqlProxySha256`, `-PythonInstallerSha256` | Checksums the VM verifies before it runs those downloads. The Python installer must in any case carry a valid Python Software Foundation signature; the proxy must match the checksum or carry a valid Google signature. |
+| `-DbPilot` | A small single-zone database for an evaluation. Default is a production size with a standby. |
+| `-ExternalIp` | Give the VM a public address. Not recommended. |
+| `-AllowDirty` | Package although the working tree has uncommitted changes (they are not included). |
 
----
+What the script does, stopping at the first step that fails:
 
-## Monitoring & Verifying the Deployment
+1. Creates Cloud SQL (if missing) with backups, point-in-time recovery, encrypted connections only and deletion protection; generates the database password and stores it in Secret Manager. Nobody types a password.
+2. Builds the release package **from the current commit** with `prepare_server_copy.ps1` and uploads it to a private bucket in this project (checked to belong to the project; objects are deleted after a day). The package's SHA-256 is passed to the VM.
+3. Creates or **updates** two firewall rules on the dedicated tag `nexus-scheduler`: the console port from your ranges, and RDP from Identity-Aware Proxy only. A re-run with a narrower range narrows the rule.
+4. Creates a Cloud NAT (the VM has no public address but must download Python and the packages once) and the VM.
+5. **Waits for the VM to report the result.** The first boot verifies each download, creates the local account `nexus_svc`, and runs the product's own `install_windows_server.ps1` (pinned packages, `.env` with the production controls on, the vault master key and its escrow copy, the scheduled task under `nexus_svc`, the install-folder lock-down, a health check). If any of that fails, the deploy script says so and exits with an error; it no longer prints success for a VM that did not install.
 
-### 1. View Bootstrap Logs on VM
-To inspect the bootstrap process while the VM is starting:
+The first boot runs **once**. A reboot does not reinstall anything, change package versions, roll the application back or re-register the task.
+
+Watch it yourself if you like:
 ```powershell
-gcloud compute instances get-serial-port-output jobscheduler-win-server --port=1 --zone="us-central1-a"
-```
-
-### 2. Access the Web Dashboard
-Once the VM completes setup (typically 2-3 minutes after creation), open:
-```
-http://<VM_EXTERNAL_IP>:8080
-```
-- Real-time job dashboard with dark aesthetic.
-- Displays database connection: `PostgreSQL`.
-- Status: `Engine Active`.
-- Interactive OpenAPI Docs at: `http://<VM_EXTERNAL_IP>:8080/docs`.
-
----
-
-## Managing the Service on the VM (RDP or Remote PowerShell)
-
-If you ever need to connect directly to the Windows VM:
-
-### Connect via RDP:
-```powershell
-# Set Windows password
-gcloud compute reset-windows-password jobscheduler-win-server --zone="us-central1-a"
-```
-Connect using Microsoft Remote Desktop to the VM's External IP.
-
-### Inspecting Running Tasks in PowerShell:
-Inside the Windows VM PowerShell:
-
-```powershell
-# Check status of the Scheduler and Proxy tasks
-Get-ScheduledTask -TaskName "CloudJobScheduler", "CloudSQLProxy"
-
-# View live bootstrap transcript log
-Get-Content C:\bootstrap.log -Tail 50
-
-# Restart the Job Scheduler task
-Restart-ScheduledTask -TaskName "CloudJobScheduler"
-
-# Stop or Start manually
-Stop-ScheduledTask -TaskName "CloudJobScheduler"
-Start-ScheduledTask -TaskName "CloudJobScheduler"
+gcloud compute instances get-serial-port-output jobscheduler-win-server --zone="us-central1-a"
 ```
 
 ---
 
-## Adding New Scripts to the VM
+## After the deploy (four steps)
 
-To add custom `.ps1`, `.bat`, or `.py` scripts to the running VM:
-
-1. **Via Web Dashboard (Inline Mode)**:
-   - Click **"+ New Job"** on the Web UI.
-   - Select **Inline Code**.
-   - Paste your PowerShell, Batch, or Python code directly into the editor and save!
-   - Stored in PostgreSQL and executed on schedule or demand.
-
-2. **Via GCP Cloud Copy (`gcloud compute scp`)**:
+1. **Connect by RDP through IAP** (the VM has no public address):
    ```powershell
-   gcloud compute scp my_new_task.ps1 jobscheduler-win-server:C:/JobScheduler/scripts/ --zone="us-central1-a"
+   gcloud compute reset-windows-password jobscheduler-win-server --zone="us-central1-a"
+   gcloud compute start-iap-tunnel jobscheduler-win-server 3389 --local-host-port=localhost:13389 --zone="us-central1-a"
    ```
-   Then in the Web UI, specify `my_new_task.ps1` as the Script Path!
+   then point Remote Desktop at `localhost:13389`. Your Google account needs `roles/iap.tunnelResourceAccessor`.
+2. **Escrow the vault master key and sign in.** Move the file in `C:\ProgramData\NexusOrchestratorBackups\MASTER-KEY-ESCROW-*.txt` to your password vault and delete it. On the VM open `http://localhost:8080`, sign in as `admin` with the password in `C:\JobScheduler\.initial_admin_password.txt`, choose a new password, delete the file.
+3. **Switch HTTPS on.** Until then the console answers on the VM itself only (jobs still run):
+   ```powershell
+   cd C:\JobScheduler
+   .\enable_https_windows.ps1
+   .\restart_nexus.ps1
+   ```
+   Then browse to `https://<VM internal IP>:8080` from one of your allowed networks. Do not set `ALLOW_INSECURE_HTTP=true` to skip this step. If you put a Google HTTPS load balancer in front instead, set `HOST` to the VM's internal address, `TLS_TERMINATED_BY_PROXY=true` and `TRUSTED_PROXY_IPS` to the load balancer's ranges (`130.211.0.0/22,35.191.0.0/16`), and narrow `-AllowedSourceRanges` to those ranges: with that setting the app serves plain HTTP and believes only the named proxies.
+4. **Give jobs their own account.** Local jobs are refused until you do (`JOB_RUN_AS_REQUIRED=true`): follow section 4a of the Windows guide.
+
+---
+
+## Operating the VM
+
+In an Administrator PowerShell on the VM, in `C:\JobScheduler`:
+
+```powershell
+Get-ScheduledTask -TaskName "NexusOrchestrator", "CloudSQLProxy"    # state of the two tasks
+.\restart_nexus.ps1                                                  # clean restart, verified through /health
+Get-Content .\logs\nexus_server.log -Tail 50                         # the server's rotating log
+Get-Content C:\bootstrap.log -Tail 50                                # the first-boot transcript
+```
+
+- **Upgrades:** build a package with `prepare_server_copy.ps1`, copy it to the VM (for example with `gcloud compute scp` through IAP) and run its `upgrade_nexus.ps1 -InstallDir C:\JobScheduler`. See the Windows guide, section 5.
+- **Backups:** Cloud SQL takes daily backups with point-in-time recovery. The vault master key is **not** in the database: without the escrowed key a restored database cannot decrypt its credentials.
+- **Scripts:** keep job scripts inline (stored in the database), or copy files to a folder outside `C:\JobScheduler\app` and name it in `JOB_SCRIPT_ROOTS`.
+- **What a job can reach on this VM:** any process on a Compute Engine VM can ask the metadata server for the VM service account's token, so a job can read the database password secret. Keep that account's roles as narrow as the script sets them, and attach to jobs only the credentials they need.
+- Run exactly one VM against the database.

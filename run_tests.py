@@ -4,6 +4,9 @@ Runs every test script and reports one overall result.
     python run_tests.py              offline tests (no server needed; safe to run anywhere, e.g. in CI)
     python run_tests.py --live       also the tests that call a running server on http://localhost:8080
     python run_tests.py vault scope  only scripts whose file name contains one of these words
+    python run_tests.py --list       show which scripts would run, without running them
+
+Test scripts are discovered (test_*.py, *_tests.py); none has to be registered. Online ones go in LIVE below.
 
 Each test is its own script that prints PASS/FAIL lines and exits non-zero on failure; this
 runs them one after another in separate processes and exits 1 if any failed.
@@ -18,33 +21,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
-OFFLINE = [
-    "test_vault.py",
-    "test_license.py",
-    "test_license_api.py",
-    "test_licensing_service.py",
-    "test_assistant.py",
-    "test_scope.py",
-    "test_scheduler.py",
-    "test_winrm_batch.py",
-    "test_security_fixes.py",
-    "test_functional_fixes.py",
-    "test_performance_fixes.py",
-    "test_script_check.py",
-    "test_findings_quick_fixes.py",
-    "test_audit_trail.py",
-    "test_scheduler_reliability.py",
-    "test_segregation_of_duties.py",
-    "test_transport_security.py",
-    "test_job_isolation.py",
-    "test_access_and_sign_in.py",
-]
+# Scripts that need a running server (or a browser) on http://localhost:8080. Everything else named test_*.py or
+# *_tests.py in this folder is discovered automatically and runs offline, so a new test file cannot be forgotten.
+# To keep a new online script out of the default run, add its file name here.
 LIVE = [
     "battery_tests.py",
     "test_new_features.py",
     "test_enterprise_features.py",
     "test_accessibility.py",
 ]
+
+
+# Helper modules and this runner match the file patterns but are not tests.
+NOT_TESTS = ["run_tests.py", "test_cleanup.py"]
+
+
+def discover_offline() -> list:
+    found = sorted(p.name for pattern in ("test_*.py", "*_tests.py") for p in ROOT.glob(pattern))
+    return [name for name in dict.fromkeys(found) if name not in LIVE and name not in NOT_TESTS]
+
+
+OFFLINE = discover_offline()
 PER_SCRIPT_TIMEOUT_SECONDS = 900
 
 
@@ -56,6 +53,9 @@ def main() -> int:
     if not scripts:
         print("No test script matches.")
         return 1
+    if "--list" in sys.argv:
+        print("\n".join(scripts))
+        return 0
 
     results = []
     for name in scripts:

@@ -118,11 +118,11 @@ async def test_all():
 
     print(f"  -> Created DB Jobs: PS ID={ps_id}, BAT ID={bat_id}, PY ID={py_id}")
 
-    # execute_job() only ENQUEUES a run; the queue dispatcher (started with the engine) executes it.
+    # enqueue_job() only ENQUEUES a run; the queue dispatcher (started with the engine) executes it.
     scheduler_engine.start()
     try:
         for jid in (ps_id, bat_id, py_id):
-            run_id = await scheduler_engine.execute_job(jid, trigger_type="manual")
+            run_id = await scheduler_engine.enqueue_job(jid, trigger_type="manual")
             assert run_id, f"Job {jid} was not enqueued"
 
         # Wait (up to 90s) for all three of OUR runs to reach a terminal state
