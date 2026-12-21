@@ -314,6 +314,7 @@ def test_windows_scripts():
     control = read("scripts/NexusServerControl.ps1")
     https = read("enable_https_windows.ps1")
     pack = read("prepare_server_copy.ps1")
+    check("package: the zip is built from the package folder, not its contents", "Compress-Archive -Path $OutDir " in pack and 'Join-Path $OutDir "*"' not in pack)
 
     all_ps = {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8-sig") for p in ps_scripts()}
     plain = [n for n, t in all_ps.items() if re.search(r"\[string\]\s*\$\w*(Password|Secret)\b", t)]
@@ -673,7 +674,7 @@ def test_packaging():
     (ROOT / "dist").mkdir(exist_ok=True)
     out_root = Path(tempfile.mkdtemp(prefix="_pkgtest_", dir=str(ROOT / "dist")))
     try:
-        rc, out = ps_file(ROOT / "prepare_server_copy.ps1", "-AllowDirty", "-NoZip", "-OutputRoot", str(out_root), timeout=600)
+        rc, out = ps_file(ROOT / "prepare_server_copy.ps1", "-AllowDirty", "-OutputRoot", str(out_root), timeout=600)
         check("package: the packaging script runs", rc == 0, out[-800:])
         if rc != 0:
             return
@@ -698,6 +699,17 @@ def test_packaging():
                     or n.endswith((".key", ".db", ".pem")) or n == ".env" or "CODE_REVIEW" in n.upper()]
         check("package: no tests, vendor tooling, review notes, secrets or databases", not unwanted, str(unwanted))
         check("package: vendor-only and build-only folders are left out", not any((pkg / d).exists() for d in ("licensing_service", "gcp", ".github", "tailwind", "node_modules")))
+        # The zip: one top-level folder named after the package, so extracting it anywhere cannot spill loose files.
+        import zipfile
+        zips = list(out_root.glob("*.zip"))
+        check("package: a zip is written next to the folder, with its SHA-256", len(zips) == 1 and (out_root / (zips[0].name + ".sha256")).exists(), str([z.name for z in zips]))
+        if zips:
+            with zipfile.ZipFile(zips[0]) as zf:
+                zip_names = [n for n in zf.namelist() if not n.endswith("/")]
+            tops = {n.replace("\\", "/").split("/")[0] for n in zip_names}
+            check("package: the zip has exactly one top-level folder, named after the package", tops == {pkg.name}, str(sorted(tops)[:5]))
+            check("package: upgrade_nexus.ps1 and the manifest are inside that folder",
+                  f"{pkg.name}/upgrade_nexus.ps1" in {n.replace("\\", "/") for n in zip_names} and f"{pkg.name}/MANIFEST.sha256" in {n.replace("\\", "/") for n in zip_names})
         check("package: the server code is there", (pkg / "run.py").exists() and (pkg / "app" / "main.py").exists() and (pkg / "requirements.txt").exists() and (pkg / "constraints.txt").exists())
     finally:
         shutil.rmtree(out_root, ignore_errors=True)
