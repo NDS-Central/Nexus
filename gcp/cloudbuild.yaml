@@ -124,7 +124,10 @@ substitutions:
   _RUN_SERVICE_ACCOUNT: 'nexus-scheduler@${PROJECT_ID}.iam.gserviceaccount.com'
   # REQUIRED: the base image pinned by digest, python:3.13-slim-bookworm@sha256:<digest from the registry>.
   # The pin-check step fails the build while this is a plain tag.
-  _PYTHON_IMAGE: 'python:3.13-slim-bookworm'
+  # The digest below is the multi-architecture index of python:3.13-slim-bookworm as looked up on 2026-12-21. A digest does
+  # not move, so it also does not receive security updates: refresh it on a schedule (look it up again, run the tests,
+  # change this line). A trigger that sets _PYTHON_IMAGE itself overrides this default.
+  _PYTHON_IMAGE: 'python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7'
   # Test scripts run before the build (words matched against file names by run_tests.py).
   _TEST_FILTER: 'vault license licensing scope security_fixes findings audit segregation transport access deploy'
 
