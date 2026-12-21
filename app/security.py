@@ -18,7 +18,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, overload
 
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
@@ -474,6 +474,12 @@ def _cross_origin_block_message(headers) -> str:
     )
 
 
+@overload
+def _as_utc(value: datetime) -> datetime: ...
+@overload
+def _as_utc(value: None) -> None: ...
+@overload
+def _as_utc(value: Optional[datetime]) -> Optional[datetime]: ...
 def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
     """SQLite hands timestamps back without a time zone; they are stored in UTC."""
     if value is not None and value.tzinfo is None:
@@ -486,7 +492,7 @@ _PASSWORD_CHANGE_PATHS = ("/api/auth/me", "/api/auth/change-password", "/api/aut
 BACKGROUND_HEADER = "X-Nexus-Background"
 
 
-_directory_recheck_cache: Dict[int, Tuple[float, object]] = {}
+_directory_recheck_cache: Dict[int, Tuple[float, Tuple[Any, ...]]] = {}
 _directory_recheck_lock = threading.Lock()
 _UNREACHABLE_RETRY_SECONDS = 60
 
@@ -876,7 +882,7 @@ def log_audit_event(
         actor_role=_clip(principal.role if principal else "system", 40),
         # A users.id only for a signed-in user. An API key's id is a different number space and goes in its
         # own column, so a join on actor_id can never name the wrong person.
-        actor_id=principal.id if is_user else None,
+        actor_id=principal.id if (is_user and principal is not None) else None,
         actor_key_id=getattr(principal, "api_key_id", None) if principal else None,
         auth_method=principal.auth_method if principal else None,
         action=_clip(action, 80),

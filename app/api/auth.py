@@ -632,7 +632,7 @@ def totp_enable(body: TotpCode, principal: Principal = Depends(get_current_princ
     if not user.totp_secret:
         raise HTTPException(status_code=400, detail="Start with /api/auth/totp/setup.")
     secret = vault_crypto.decrypt_secret(user.totp_secret, f"user:{user.id}:totp")
-    step = sign_in.totp_verify(secret, body.code)
+    step = sign_in.totp_verify(secret or "", body.code)
     if step is None:
         raise HTTPException(status_code=400, detail="That code is not correct. Check the time on your phone and try the next code.")
     user.totp_enabled = True
@@ -762,7 +762,7 @@ def create_user(
             validate_new_password(u_in.password, uname)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"Local users need a password. {exc}")
-        pw_hash = hash_password(u_in.password)
+        pw_hash = hash_password(u_in.password or "")    # validate_new_password above already refused an empty one
     else:
         pw_hash = f"external_{provider}${secrets.token_hex(16)}"
 

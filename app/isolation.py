@@ -541,7 +541,7 @@ def broad_access(path: Path) -> List[str]:
     rows, problem = read_windows_access([path])
     if rows is None:
         raise RuntimeError(problem or "folder permissions could not be read")
-    return sorted({r.get("name") or r.get("sid") for r in _untrusted_entries(rows, _READ_BITS)})
+    return sorted({str(who) for r in _untrusted_entries(rows, _READ_BITS) if (who := r.get("name") or r.get("sid"))})
 
 
 def _untrusted_entries(rows: List[Dict[str, Any]], bits: int) -> List[Dict[str, Any]]:

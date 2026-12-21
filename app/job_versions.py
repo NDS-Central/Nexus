@@ -694,7 +694,7 @@ def governed_change(db, principal, object_type: str, kind: str, record, payload:
     )
     if needs_approval:
         db.rollback()  # the change above was only a validation run
-        if kind == "update" and not fields:
+        if kind == "update" and not fields and object_id is not None:
             return spec.load(db, object_id)
         if kind == "create":
             request_payload = {k: v for k, v in after.items() if v is not None}

@@ -198,7 +198,7 @@ def _sid_to_string(sid_ptr) -> str:
     if not _advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(out)):
         raise OSError(f"ConvertSidToStringSid failed (error={ctypes.get_last_error()})")
     try:
-        return out.value
+        return out.value or ""
     finally:
         _kernel32.LocalFree(ctypes.cast(out, ctypes.c_void_p))
 

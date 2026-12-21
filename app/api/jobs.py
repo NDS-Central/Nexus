@@ -78,7 +78,7 @@ def _assert_credentials_usable(
     try:
         from app.api.credentials import assert_may_attach_credentials
     except ImportError:
-        assert_may_attach_credentials = None
+        assert_may_attach_credentials = None  # type: ignore[assignment]
     if assert_may_attach_credentials is not None:
         assert_may_attach_credentials(db, principal, sorted(wanted), customer_id)
         return
@@ -823,7 +823,7 @@ async def trigger_job(
     log_audit_event(
         db, principal, "JOB_TRIGGERED", "job", job_name,
         f"Triggered manual run #{run_id}"
-        + (f" with params {sorted(runtime_params)} (sha256 of values {values_hash[:16]})" if runtime_params else "")
+        + (f" with params {sorted(runtime_params)} (sha256 of values {(values_hash or "")[:16]})" if runtime_params else "")
         + (f"; override: {override_note}" if override_note else ""),
         commit=False,
     )

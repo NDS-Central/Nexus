@@ -397,7 +397,7 @@ class ApiKeyCreate(BaseModel):
     @field_validator("role")
     @classmethod
     def validate_ak_role(cls, v: str) -> str:
-        return _check_role(v)
+        return _check_role(v) or v
 
     @field_validator("allowed_customer_ids")
     @classmethod

@@ -24,7 +24,7 @@ import secrets
 import struct
 import time
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, overload
 from urllib.parse import quote
 
 from fastapi import HTTPException, status
@@ -41,6 +41,12 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+@overload
+def _aware(value: datetime) -> datetime: ...
+@overload
+def _aware(value: None) -> None: ...
+@overload
+def _aware(value: Optional[datetime]) -> Optional[datetime]: ...
 def _aware(value: Optional[datetime]) -> Optional[datetime]:
     """SQLite hands timestamps back without a time zone; they are stored in UTC."""
     if value is not None and value.tzinfo is None:

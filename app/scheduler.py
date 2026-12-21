@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone, tzinfo
 import logging
 from pathlib import Path
-from typing import Optional, Set, Dict, Tuple, List, Any
+from typing import Optional, Set, Dict, Tuple, List, Any, overload
 from urllib.parse import urlsplit
 from croniter import croniter
 from sqlalchemy import func, or_
@@ -85,6 +85,12 @@ def files_ready(paths: List[str]) -> List[str]:
     return [p for p in paths if is_file_ready(Path(p))]
 
 
+@overload
+def ensure_utc(dt: datetime) -> datetime: ...
+@overload
+def ensure_utc(dt: None) -> None: ...
+@overload
+def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]: ...
 def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
     if dt is None:
         return None
@@ -1583,7 +1589,11 @@ class JobSchedulerEngine:
         """
         self._scans_in_flight.add(scan_key)
         task = asyncio.ensure_future(asyncio.to_thread(func, *args))
-        task.add_done_callback(lambda t, k=scan_key: (self._scans_in_flight.discard(k), t.exception() if not t.cancelled() else None))
+        def _scan_finished(t, k=scan_key):
+            self._scans_in_flight.discard(k)
+            if not t.cancelled():
+                t.exception()    # retrieved so asyncio does not warn about an unobserved failure
+        task.add_done_callback(_scan_finished)
         done, _ = await asyncio.wait({task}, timeout=FOLDER_SCAN_TIMEOUT_SECONDS)
         if not done:
             logger.warning(
