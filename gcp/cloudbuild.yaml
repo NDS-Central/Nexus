@@ -1,22 +1,57 @@
+# Test -> build -> deploy pipeline for a Cloud Build trigger on the release branch.
+# Nothing is built or deployed unless the test step passes, and the image that is deployed is the one
+# built from this exact commit (tagged with the commit, deployed by that tag; there is no ":latest").
+#
+# One-time setup: run gcp/deploy-cloud-run.sh / .ps1 once (it creates the database, the secrets, the runtime
+# service account, the Artifact Registry repository and the IAP bindings). For a production trigger, turn on
+# "Require approval before build executes" on the trigger, so a named person releases each deploy.
 steps:
-  # 1. Build Docker image using the Dockerfile
+  # 1. Tests. The offline test scripts need no server and use temporary databases. The filter keeps to the
+  #    scripts that do not start Windows-only programs (the full suite runs on Windows in .github/workflows/ci.yml).
+  - name: '$_PYTHON_IMAGE'
+    id: 'test'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        pip install --no-cache-dir -r requirements-dev.txt -c constraints.txt -c constraints-dev.txt
+        python run_tests.py $_TEST_FILTER
+
+  # 2. Known-vulnerability check of the pinned runtime packages. Fails the build on a finding.
+  - name: '$_PYTHON_IMAGE'
+    id: 'dependency-audit'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        pip install --no-cache-dir pip-audit
+        pip-audit --requirement constraints.txt --strict
+
+  # 3. Build the image from this commit
   - name: 'gcr.io/cloud-builders/docker'
+    id: 'build'
     args:
       - 'build'
       - '-t'
       - '$_IMAGE_NAME:$COMMIT_SHA'
-      - '-t'
-      - '$_IMAGE_NAME:latest'
+      - '--build-arg'
+      - 'BUILD_COMMIT=$COMMIT_SHA'
+      - '--build-arg'
+      - 'PYTHON_IMAGE=$_PYTHON_IMAGE'
       - '-f'
       - 'gcp/Dockerfile'
       - '.'
 
-  # 2. Push image to Google Artifact Registry
+  # 4. Push it (Artifact Registry scans pushed images when Container Scanning is enabled on the project)
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['push', '--all-tags', '$_IMAGE_NAME']
+    id: 'push'
+    args: ['push', '$_IMAGE_NAME:$COMMIT_SHA']
 
-  # 3. Deploy container image to Google Cloud Run
+  # 5. Deploy exactly that image to Cloud Run
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'deploy'
     entrypoint: gcloud
     args:
       - 'run'
@@ -38,25 +73,31 @@ steps:
       # Never the default Compute Engine account, which job scripts would inherit.
       - '--service-account'
       - '$_RUN_SERVICE_ACCOUNT'
-      - '--set-env-vars'
-      - 'APP_ENV=production,AUTH_REQUIRED=true,TLS_TERMINATED_BY_PROXY=true'
-      # These four secrets are created by gcp/deploy-cloud-run.sh / .ps1 (run one of them once first).
-      # Without a fixed master key every restart makes stored credentials unreadable; without DATABASE_URL
-      # the service falls back to a SQLite file that is lost on restart.
-      - '--set-secrets'
-      - 'DATABASE_URL=scheduler-database-url:latest,ENCRYPTION_MASTER_KEY=scheduler-master-key:latest,AUTH_SECRET_KEY=scheduler-auth-key:latest,DEFAULT_ADMIN_PASSWORD=scheduler-admin-password:latest'
+      # --update-env-vars / --update-secrets change only what is named here: settings made by the deploy script
+      # (JOB_RUN_AS_REQUIRED, SCHEDULER_TIMEZONE, pinned secret versions...) are kept from one build to the next.
+      # TRUSTED_PROXY_IPS=*: the only thing that can reach a Cloud Run container is Google's front end, so its
+      # X-Forwarded-For is believed (true client addresses in the audit trail and the sign-in lockout).
+      - '--update-env-vars'
+      - 'APP_ENV=production,AUTH_REQUIRED=true,TLS_TERMINATED_BY_PROXY=true,TRUSTED_PROXY_IPS=*,NEXUS_BUILD_COMMIT=$COMMIT_SHA'
       # The scheduler runs inside the web process: exactly one always-on instance with CPU always allocated.
       - '--min-instances=1'
       - '--max-instances=1'
       - '--no-cpu-throttling'
 
 substitutions:
-  _IMAGE_NAME: 'gcr.io/$PROJECT_ID/cloud-job-scheduler'
+  # Artifact Registry (Container Registry / gcr.io is retired). The repository is created by the deploy script.
+  _IMAGE_NAME: '${_REGION}-docker.pkg.dev/${PROJECT_ID}/nexus/cloud-job-scheduler'
   _SERVICE_NAME: 'cloud-job-scheduler'
   _REGION: 'us-central1'
   _CLOUD_SQL_INSTANCE: '' # e.g. project:region:instance-name
-  _RUN_SERVICE_ACCOUNT: 'nexus-scheduler@$PROJECT_ID.iam.gserviceaccount.com'
+  _RUN_SERVICE_ACCOUNT: 'nexus-scheduler@${PROJECT_ID}.iam.gserviceaccount.com'
+  # For a release, pin the base by digest: python:3.13-slim-bookworm@sha256:<digest>
+  _PYTHON_IMAGE: 'python:3.13-slim-bookworm'
+  # Test scripts run before the build (words matched against file names by run_tests.py).
+  _TEST_FILTER: 'vault license licensing scope security_fixes findings audit segregation transport access deploy'
+
+options:
+  dynamicSubstitutions: true
 
 images:
   - '$_IMAGE_NAME:$COMMIT_SHA'
-  - '$_IMAGE_NAME:latest'

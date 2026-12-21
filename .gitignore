@@ -11,12 +11,25 @@ ENV/
 
 # Local Environment Variables & Secrets
 .env
+.env.*
 !.env.example
 .master.key
 *.key
+*.pem
 *.crt
 *.pfx
+*.p12
 certs/
+# Written by scripts/harden_existing_install.py (new passwords, shown once) and by the upgrade scripts
+.rotated_passwords.txt
+backups/
+# Asks a running server to stop cleanly (restart_nexus.ps1); never part of the source
+.shutdown_request
+# Written by the packaging step (prepare_server_copy.ps1 / the Docker build)
+app/build_info.json
+# Review reports list weaknesses that may not be fixed yet: keep them out of the repository
+*CODE_REVIEW*
+*Code_Review_Findings*
 
 # Local SQLite databases
 *.db

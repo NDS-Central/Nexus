@@ -38,6 +38,14 @@ OFFLINE = [
     "test_transport_security.py",
     "test_job_isolation.py",
     "test_access_and_sign_in.py",
+    "test_run_integrity.py",
+    "test_execution_hardening.py",
+    "test_upgrade_and_platform.py",
+    "test_auth_hardening.py",
+    "test_change_control.py",
+    "test_audit_integrity.py",
+    "test_frontend_static.py",
+    "test_deploy_scripts.py",
 ]
 LIVE = [
     "battery_tests.py",

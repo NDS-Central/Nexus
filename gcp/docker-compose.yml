@@ -12,6 +12,12 @@
 #
 # Sign in at http://localhost:8080 as "admin" with NEXUS_ADMIN_PASSWORD.
 # Run exactly one scheduler container: a second one would run every job twice.
+#
+# Reaching the console from OTHER machines: start the HTTPS proxy as well
+#   docker compose --profile https up -d --build
+# after setting NEXUS_HOSTNAME, NEXUS_TLS_PROXY=true and NEXUS_ALLOW_INSECURE_HTTP=false
+# in gcp/.env (see gcp/.env.example). The application port itself is never published
+# to the network, because it speaks plain HTTP.
 # ==============================================================================
 
 services:
@@ -28,8 +34,11 @@ services:
       POSTGRES_DB: scheduler_db
     # No "ports:" on purpose: the database is not published on the host. To inspect it:
     #   docker compose exec postgres psql -U scheduler_user scheduler_db
+    # To back it up (do this on a schedule, and keep the file somewhere else):
+    #   docker compose exec -T postgres pg_dump -U scheduler_user -Fc scheduler_db > nexus-$(date +%F).dump
     volumes:
       - pgdata:/var/lib/postgresql/data
+    networks: [nexus]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U scheduler_user -d scheduler_db"]
       interval: 5s
@@ -43,8 +52,12 @@ services:
     build:
       context: ..
       dockerfile: gcp/Dockerfile
+      args:
+        BUILD_COMMIT: ${NEXUS_BUILD_COMMIT:-local}
     container_name: jobscheduler-app
     restart: always
+    # Time for running jobs to be recorded when the container is stopped (matches SHUTDOWN_GRACE_SECONDS).
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
@@ -54,6 +67,22 @@ services:
       AUTH_REQUIRED: "true"
       PORT: "8080"
       SCHEDULER_CHECK_INTERVAL_SECONDS: "5"
+      SHUTDOWN_GRACE_SECONDS: "25"
+      # Transport. The server speaks plain HTTP inside the container, and the port below is published on this
+      # machine's loopback address only, so the default is the explicit "plain HTTP allowed" switch: nothing but
+      # this host can reach it. With the https profile the proxy is the only way in from the network: set
+      # NEXUS_TLS_PROXY=true and NEXUS_ALLOW_INSECURE_HTTP=false in gcp/.env so the app knows browsers arrive
+      # over HTTPS (secure cookies, HSTS) and believes the proxy about the client's address.
+      ALLOW_INSECURE_HTTP: ${NEXUS_ALLOW_INSECURE_HTTP:-true}
+      TLS_TERMINATED_BY_PROXY: ${NEXUS_TLS_PROXY:-false}
+      TRUSTED_PROXY_IPS: 172.28.0.0/24
+      ALLOWED_HOSTS: ${NEXUS_HOSTNAME:-}
+      # Schedules, holidays and blackout windows are read in this zone (an IANA name such as America/Chicago).
+      SCHEDULER_TIMEZONE: ${NEXUS_TIMEZONE:-UTC}
+      # A job that runs inside this container runs as the server's own account and can read its keys: Linux
+      # has no "run as another account". So local jobs are refused unless you accept that risk in so many
+      # words (NEXUS_JOB_RUN_AS_REQUIRED=false in gcp/.env). Remote jobs (agent, SSH, WinRM) are unaffected.
+      JOB_RUN_AS_REQUIRED: ${NEXUS_JOB_RUN_AS_REQUIRED:-true}
       # POSTGRES_PASSWORD goes into a URL, so use letters and digits only (the example generates hex).
       DATABASE_URL: postgresql+psycopg2://scheduler_user:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in gcp/.env}@postgres:5432/scheduler_db
       # Encrypts every stored credential. It must stay the same for the life of the database:
@@ -61,16 +90,52 @@ services:
       ENCRYPTION_MASTER_KEY: ${NEXUS_MASTER_KEY:?Set NEXUS_MASTER_KEY in gcp/.env (see gcp/.env.example)}
       # Signs session tokens. Without a fixed value everyone is signed out whenever the container is recreated.
       AUTH_SECRET_KEY: ${NEXUS_AUTH_KEY:?Set NEXUS_AUTH_KEY in gcp/.env (see gcp/.env.example)}
-      # Password of the first "admin" account. Used only while the database has no users.
-      DEFAULT_ADMIN_PASSWORD: ${NEXUS_ADMIN_PASSWORD:?Set NEXUS_ADMIN_PASSWORD in gcp/.env (10+ characters)}
+      # Password of the first "admin" account. Used only while the database has no users; the server makes
+      # that account choose a new password at first sign-in. Remove the value from gcp/.env afterwards.
+      DEFAULT_ADMIN_PASSWORD: ${NEXUS_ADMIN_PASSWORD:?Set NEXUS_ADMIN_PASSWORD in gcp/.env (12+ characters)}
     ports:
-      # Published on this machine only by default, because the console is plain HTTP and can run
-      # scripts. To reach it from other machines set NEXUS_BIND=0.0.0.0 in gcp/.env, and put HTTPS
-      # (a reverse proxy) in front of it first.
-      - "${NEXUS_BIND:-127.0.0.1}:8080:8080"
+      # This machine only, always. The console is plain HTTP on this port and can run scripts; other machines
+      # go through the https profile below.
+      - "127.0.0.1:8080:8080"
     volumes:
-      - ../scripts:/app/scripts
+      # Read-only: a job inside the container must not be able to change script files on the host.
+      - ../scripts:/app/scripts:ro
+    networks: [nexus]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request,sys; sys.exit(0 if json.load(urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)).get('status') == 'ok' else 1)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 90s
+
+  # ============================================================================
+  # Optional HTTPS front door (docker compose --profile https up -d)
+  # Terminates TLS on port 443 for NEXUS_HOSTNAME with a certificate from Caddy's own
+  # internal CA (import its root into your browsers, or mount a corporate certificate
+  # and a Caddyfile instead) and forwards to the scheduler over the private network.
+  # ============================================================================
+  https-proxy:
+    profiles: ["https"]
+    image: caddy:2
+    container_name: jobscheduler-https
+    restart: always
+    depends_on: [scheduler]
+    command: ["caddy", "reverse-proxy", "--from", "${NEXUS_HOSTNAME:-localhost}", "--to", "scheduler:8080", "--internal-certs"]
+    ports:
+      - "443:443"
+    volumes:
+      - caddydata:/data
+    networks: [nexus]
+
+networks:
+  nexus:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   pgdata:
+    driver: local
+  caddydata:
     driver: local

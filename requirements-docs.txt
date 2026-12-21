@@ -1,0 +1,7 @@
+# Build-time tooling for the shipped documents (app/docs_assets): the user-guide PDF, the sell sheet and the
+# overview video. The server only serves the finished files, so none of this is installed on a server or
+# in the container image.
+#     pip install -r requirements-docs.txt -c constraints.txt -c constraints-dev.txt
+reportlab>=4.2.0
+pillow>=10.4.0
+imageio-ffmpeg>=0.5.1

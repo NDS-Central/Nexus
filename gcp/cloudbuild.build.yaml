@@ -3,15 +3,31 @@
 # "gcloud builds submit --tag" only works with a Dockerfile in the source root
 # and has no option to point at gcp/Dockerfile.
 #
-#   gcloud builds submit --config gcp/cloudbuild.build.yaml --substitutions _IMAGE=IMAGE_URL .
+#   gcloud builds submit --config gcp/cloudbuild.build.yaml \
+#       --substitutions _IMAGE=IMAGE_URL:COMMIT,_BUILD_COMMIT=COMMIT .
 #
-# (gcp/cloudbuild.yaml is the separate build-and-deploy pipeline for triggers.)
+# _IMAGE must carry a tag that names the build (the commit), never ":latest": a tag that moves lets a failed
+# build redeploy an older image, and nobody can tell which code is running.
+# (gcp/cloudbuild.yaml is the separate test-build-deploy pipeline for triggers.)
 steps:
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['build', '-t', '$_IMAGE', '-f', 'gcp/Dockerfile', '.']
+    args:
+      - 'build'
+      - '-t'
+      - '$_IMAGE'
+      - '--build-arg'
+      - 'BUILD_COMMIT=$_BUILD_COMMIT'
+      - '--build-arg'
+      - 'PYTHON_IMAGE=$_PYTHON_IMAGE'
+      - '-f'
+      - 'gcp/Dockerfile'
+      - '.'
 
 substitutions:
-  _IMAGE: '' # full image URL including the tag
+  _IMAGE: '' # full image URL including the tag (the commit)
+  _BUILD_COMMIT: 'unknown'
+  # For a release, pin the base by digest: python:3.13-slim-bookworm@sha256:<digest>
+  _PYTHON_IMAGE: 'python:3.13-slim-bookworm'
 
 images:
   - '$_IMAGE'

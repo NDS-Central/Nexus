@@ -54,7 +54,7 @@ NexusOrchestrator (`v2.4.0`) is a zero-lock-in enterprise automation engine buil
 
 ## Accessibility
 
-The web console is being brought to WCAG 2.2 AA. See [`ACCESSIBILITY.md`](ACCESSIBILITY.md) for the current status and known gaps. Run `pip install -r requirements-dev.txt` then `python test_accessibility.py` to check every tab and dialog with axe-core and keyboard tests.
+The web console is being brought to WCAG 2.2 AA. See [`ACCESSIBILITY.md`](ACCESSIBILITY.md) for the current status and known gaps. Run `pip install -r requirements-dev.txt -c constraints.txt -c constraints-dev.txt` then `python test_accessibility.py` to check every tab and dialog with axe-core and keyboard tests.
 
 ---
 
@@ -62,13 +62,15 @@ The web console is being brought to WCAG 2.2 AA. See [`ACCESSIBILITY.md`](ACCESS
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\pip.exe install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -c constraints.txt
 .\.venv\Scripts\python.exe run.py
 ```
+
+`constraints.txt` pins every package to the versions the tests pass with; always install with it. Sign-in is required by default: the first start writes the `admin` password to `.initial_admin_password.txt`. Developers and the CI job install `requirements-dev.txt` (adds the document tooling and test extras) and run `python run_tests.py`; the same checks run on every pull request (`.github/workflows/ci.yml`).
 
 - **Web Dashboard:** `http://localhost:8080`
 - **In-App Help & Voice-Narrated Videos:** `http://localhost:8080/help`
 - **Downloadable PDF Manual:** `http://localhost:8080/api/docs/pdf`
-- **Interactive OpenAPI / Swagger Docs:** `http://localhost:8080/docs`
+- **Interactive OpenAPI / Swagger Docs:** `http://localhost:8080/docs` (development only; switched off when `APP_ENV=production` unless `API_DOCS_ENABLED=true`)
 - **Multi-Cloud GCP & AWS Deployment Guide:** [`CLOUD_DEPLOYMENT_GUIDE_GCP_AWS.md`](CLOUD_DEPLOYMENT_GUIDE_GCP_AWS.md)
 - **Windows Server Installation Guide (2016/2019/2022/2025):** [`WINDOWS_SERVER_INSTALLATION_GUIDE.md`](WINDOWS_SERVER_INSTALLATION_GUIDE.md)

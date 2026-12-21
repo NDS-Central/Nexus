@@ -1,0 +1,6 @@
+# Pinned versions of the document / video tooling in requirements-docs.txt (never installed on a server).
+# Use together with constraints.txt:  pip install -r requirements-dev.txt -c constraints.txt -c constraints-dev.txt
+charset-normalizer==3.5.3
+imageio-ffmpeg==0.8.2
+pillow==13.0.0
+reportlab==5.1.3
