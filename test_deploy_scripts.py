@@ -353,6 +353,9 @@ def test_windows_scripts():
     check("upgrade: app\\ is mirrored so files a release dropped are removed", '"/MIR"' in upgrade)
     check("upgrade: a failure puts the previous release back, and a rollback exists", "Restore-Code $Backup" in upgrade and "[switch]$Rollback" in upgrade and "-RestoreDatabase" in upgrade)
     check("upgrade: the lock-down is re-applied and the service account is not touched", "Invoke-NexusLockDown" in upgrade and "Register-ScheduledTask" not in upgrade and "nssm" not in upgrade.lower())
+    check("upgrade: -AllowSystem reaches the lock-down on every path, and a refused lock-down is explained, not a bare stack trace",
+          "[switch]$AllowSystem" in upgrade and upgrade.count("Invoke-NexusLockDown -ProjectDir $InstallDir -AllowSystem:$AllowSystem") == 3
+          and '$lockArgs["AllowSystem"]' in control and "the lock-down failed" in upgrade)
     check("backup: written outside the install folder, Administrators only, with a real database backup",
           "NexusOrchestratorBackups" in control and "S-1-5-32-544:(OI)(CI)F" in control and "backup_database.py" in control)
 

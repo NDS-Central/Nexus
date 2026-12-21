@@ -513,6 +513,8 @@ Servers are upgraded from a release package. Do **not** pull from git on a serve
 7. re-applies the folder lock-down with the recorded accounts. **The service account is not changed**;
 8. starts the server and proves it through `/health` (status `ok`, the new version and commit, an active scheduler).
 
+If the server runs as `LocalSystem`, the lock-down in step 7 is refused (SYSTEM cannot be made read-only). The release is then installed but **the server stays stopped**; run the upgrade again with `-AllowSystem` to lock the folder against other accounts only, accepting that jobs running as the service still own the server (moving the service to a dedicated account is the real fix), or `-SkipLockDown` and lock the folder yourself before you start it.
+
 If steps 4 to 6 fail, the previous code and packages are put back and the old server is started again automatically. The start and the end of every run of the server, with its version and commit, are also recorded in the audit trail.
 
 **Rollback** (after a completed upgrade that you want to undo):
