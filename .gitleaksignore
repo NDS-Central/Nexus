@@ -1,0 +1,16 @@
+# Reviewed gitleaks findings that are not secrets. Each line is one exact finding (commit:file:rule:line), so a real
+# secret added later to the same files is still reported.
+
+# Made-up string in a masking test.
+f914a67c5803c06a793b7c4d07f92d8007c1c806:test_run_integrity.py:generic-api-key:119
+
+# Deliberately wrong agent secrets, sent to check that the endpoint rejects them.
+e826940ac34363a1b67b07bfe9637f60bbd5bf62:test_transport_security.py:generic-api-key:311
+5900d78c05534c9bce9200cf1994ad15deeb6c87:test_transport_security.py:generic-api-key:195
+
+# Placeholder key (decodes to a readable "preview..." constant) for a throwaway preview database; the script's
+# docstring says it never touches the real database or keys.
+e3b81efb7ae4a259ad8f31e4fd6961117f75b273:.claude/preview_server.py:generic-api-key:13
+
+# A constant ("dpapi:" prefix next to a PBKDF2 iteration count), not a secret.
+17d8645dca4d008c7b045ae8d21f72820e54bd22:app/security.py:generic-api-key:30

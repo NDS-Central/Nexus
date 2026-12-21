@@ -60,7 +60,11 @@ WORKDIR /app
 # constraints.txt pins every runtime package (including indirect ones) to the versions the test
 # suite was last run against, so a rebuild cannot silently pull in a new release.
 COPY requirements.txt constraints.txt ./
-RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
+# pip is removed once the packages are installed: a running server never installs anything, and pip carries its own
+# vendored copies of urllib3, msgpack and setuptools/pkg_resources that image scanners report whenever pip lags behind
+# their fixes. Fewer packages in the image is also less to patch. Rebuild the image to change dependencies.
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt \
+    && python -m pip uninstall -y pip setuptools wheel
 
 # Application code and the sample job scripts only. Vendor tooling under scripts/ (license-key maker,
 # hardening and seeding helpers, lock-down script) is not part of a server image.
