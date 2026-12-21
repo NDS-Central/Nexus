@@ -43,6 +43,9 @@
     Do not back up the database here (you took a backup yourself, e.g. a PostgreSQL snapshot).
 .PARAMETER SkipLockDown
     Do not re-apply the folder lock-down (not recommended).
+.PARAMETER AllowSystem
+    The server runs as SYSTEM and you accept that: the lock-down then protects the folder against OTHER accounts only
+    (jobs that run as the service still own it). Without this switch a SYSTEM server is refused by the lock-down.
 #>
 [CmdletBinding()]
 param(
@@ -51,6 +54,7 @@ param(
     [string]$BackupRoot = "",
     [switch]$SkipDatabaseBackup,
     [switch]$SkipLockDown,
+    [switch]$AllowSystem,
     [switch]$Rollback,
     [string]$BackupDir = "",
     [switch]$RestoreDatabase
@@ -151,7 +155,7 @@ if ($Rollback) {
     Restore-Code $BackupDir
     if ($RestoreDatabase) { Restore-Database $BackupDir }
     else { Write-Host "The database was left as it is. If the old release refuses to start on it, run the rollback again with -RestoreDatabase." -ForegroundColor Yellow }
-    if (-not $SkipLockDown) { [void](Invoke-NexusLockDown -ProjectDir $InstallDir) }
+    if (-not $SkipLockDown) { [void](Invoke-NexusLockDown -ProjectDir $InstallDir -AllowSystem:$AllowSystem) }
     $Started = Get-Date
     Start-NexusServer -ProjectDir $InstallDir -Name $ServiceName
     $Check = Wait-NexusHealthy -ProjectDir $InstallDir -StartedAfter $Started
@@ -261,7 +265,7 @@ try {
     try {
         Restore-Code $Backup
         if ($DatabaseTouched -and -not $SkipDatabaseBackup) { Restore-Database $Backup }
-        if (-not $SkipLockDown) { [void](Invoke-NexusLockDown -ProjectDir $InstallDir) }
+        if (-not $SkipLockDown) { [void](Invoke-NexusLockDown -ProjectDir $InstallDir -AllowSystem:$AllowSystem) }
         Start-NexusServer -ProjectDir $InstallDir -Name $ServiceName
         $Check = Wait-NexusHealthy -ProjectDir $InstallDir
         Write-Host "Previous release restored and started: $($Check.Detail)." -ForegroundColor $(if ($Check.Ok) { "Green" } else { "Red" })
@@ -280,7 +284,16 @@ if ($SkipLockDown) {
     Write-Warning "-SkipLockDown: new files keep whatever permissions they were copied with. Run scripts\lock_down_install_folder.ps1."
 } else {
     Step "Re-applying the install-folder lock-down"
-    [void](Invoke-NexusLockDown -ProjectDir $InstallDir)
+    try {
+        [void](Invoke-NexusLockDown -ProjectDir $InstallDir -AllowSystem:$AllowSystem)
+    } catch {
+        # The release is already installed and the database upgraded, so this is not rolled back. The server stays
+        # stopped rather than start with the folder unprotected.
+        Write-Host "`nThe new release is installed, but the lock-down failed: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "The server is STOPPED. Either fix the cause and run scripts\lock_down_install_folder.ps1, then .\restart_nexus.ps1;" -ForegroundColor Yellow
+        Write-Host "or run this upgrade again with -AllowSystem (SYSTEM server) or -SkipLockDown. Backup of the previous state: $Backup" -ForegroundColor Yellow
+        exit 1
+    }
 }
 
 Step "Starting the server and checking it"

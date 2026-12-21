@@ -398,7 +398,8 @@ function Invoke-NexusLockDown {
     <# Re-applies scripts\lock_down_install_folder.ps1 with the accounts recorded at install time (or given here). #>
     param(
         [Parameter(Mandatory = $true)][string]$ProjectDir,
-        [string]$ServiceAccount = "", [string[]]$JobAccount = @(), [string[]]$JobWritableFolder = @()
+        [string]$ServiceAccount = "", [string[]]$JobAccount = @(), [string[]]$JobWritableFolder = @(),
+        [switch]$AllowSystem
     )
     $state = Read-NexusInstallState -ProjectDir $ProjectDir
     if (-not $ServiceAccount -and $state) { $ServiceAccount = $state.service_account }
@@ -416,6 +417,7 @@ function Invoke-NexusLockDown {
     $lockArgs = @{ ServiceAccount = $ServiceAccount; InstallDir = $ProjectDir }
     if ($JobAccount.Count) { $lockArgs["JobAccount"] = $JobAccount }
     if ($JobWritableFolder.Count) { $lockArgs["JobWritableFolder"] = $JobWritableFolder }
+    if ($AllowSystem) { $lockArgs["AllowSystem"] = $true }
     & (Join-Path $ProjectDir "scripts\lock_down_install_folder.ps1") @lockArgs
     return $true
 }
