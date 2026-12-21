@@ -481,6 +481,17 @@ For SQLite it uses SQLite's own online backup, which gives a complete, consisten
 
 **Restore test.** A backup that has never been restored is a hope, not a control. Before go-live and at least once a year, do steps 1 to 4 on a spare server with every Client Folder paused (so no job runs against real targets), confirm `app.vault_admin check` passes and the audit chain verifies in the console, and record the date, who did it and how long it took.
 
+**Append-only audit tables at the database (PostgreSQL).** The application's hash chains detect an edited or removed audit, run-ledger or job-version row; a database role that cannot change those rows at all prevents it. The table owner and superusers can always change a table, so the account the server connects with must NOT own these tables. Run once as an administrator, after the server has started once against the database (it creates the tables) and with the table owner being a separate, rarely used role (here `nexus_owner`; if the tables were created by `<runtime_role>`, run `ALTER TABLE ... OWNER TO nexus_owner` for each table first, and run upgrades with the owner role):
+```sql
+-- The server's runtime role: can add rows and read them; cannot delete, and can change only the columns the
+-- application itself must fill in afterwards (the chain position and hash, the outside-copy mark).
+REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs, run_ledger, job_revisions, config_revisions FROM <runtime_role>;
+GRANT  SELECT, INSERT ON audit_logs, run_ledger, job_revisions, config_revisions TO <runtime_role>;
+GRANT  UPDATE (chain_index, prev_hash, row_hash, chain_keyed, exported_at) ON audit_logs, run_ledger TO <runtime_role>;
+GRANT  UPDATE (chain_index, prev_hash, row_hash, chain_keyed, redacted_at, redacted_by, snapshot) ON job_revisions TO <runtime_role>;
+```
+Limits to plan for: pruning the run ledger after `RUN_LEDGER_RETENTION_DAYS` deletes rows, so run that with a separate maintenance role that has `DELETE` on `run_ledger` (set `RUN_LEDGER_RETENTION_DAYS=0` for the server and prune on a schedule with that role), and administrators' *redact* actions on job versions need the `snapshot` column grant above. Give your security team, not the application account, ownership of these tables, and send PostgreSQL's own audit log (pgAudit) to the SIEM. Test the grants on the restore-test copy first.
+
 **Rotating the master key** (after a suspected exposure, or on your key-rotation schedule): with the server stopped, `.\.venv\Scripts\python.exe -m app.vault_admin rotate-key` re-wraps every stored secret under a new key (the old one stays readable through `ENCRYPTION_MASTER_KEY_PREVIOUS` until the run completes). Escrow the new raw key afterwards. The session signing key rotates the same way: set the new `AUTH_SECRET_KEY` and keep the old one in `AUTH_SECRET_KEY_PREVIOUS` for one session lifetime.
 
 ### Upgrades (release package, with a backup and a way back)

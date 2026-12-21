@@ -1,0 +1,43 @@
+# Code owners: GitHub asks these people to review any pull request that touches the matching paths, and, with
+# "Require review from Code Owners" switched on in the branch protection of main, will not merge without them.
+#
+# REPLACE @nelnet/nexus-security-owners and @nelnet/nexus-maintainers with real GitHub teams (each team needs
+# write access to this repository). A CODEOWNERS entry for a name that does not exist is ignored by GitHub, so
+# until they are replaced nothing here is enforced. Whether a review is REQUIRED is a GitHub setting (see the
+# "Branch protection checklist" in CLOUD_DEPLOYMENT_GUIDE_GCP_AWS.md); this file only says who reviews what.
+
+# Everything, by default
+*                                   @nelnet/nexus-maintainers
+
+# Security-sensitive code: credential vault, sign-in, transport, job isolation, audit chain, change control
+/app/vault.py                       @nelnet/nexus-security-owners
+/app/vault_admin.py                 @nelnet/nexus-security-owners
+/app/secret_files.py                @nelnet/nexus-security-owners
+/app/security.py                    @nelnet/nexus-security-owners
+/app/sign_in.py                     @nelnet/nexus-security-owners
+/app/directory_auth.py              @nelnet/nexus-security-owners
+/app/transport.py                   @nelnet/nexus-security-owners
+/app/isolation.py                   @nelnet/nexus-security-owners
+/app/executor.py                    @nelnet/nexus-security-owners
+/app/audit.py                       @nelnet/nexus-security-owners
+/app/license*.py                    @nelnet/nexus-security-owners
+/app/api/                           @nelnet/nexus-security-owners
+/licensing_service/                 @nelnet/nexus-security-owners
+
+# Release path: pipelines, deploy and install scripts, container image, pinned dependencies
+/.github/                           @nelnet/nexus-security-owners
+/CODEOWNERS                         @nelnet/nexus-security-owners
+/gcp/                               @nelnet/nexus-security-owners
+/install_windows_server.ps1         @nelnet/nexus-security-owners
+/upgrade_nexus.ps1                  @nelnet/nexus-security-owners
+/enable_https_windows.ps1           @nelnet/nexus-security-owners
+/prepare_server_copy.ps1            @nelnet/nexus-security-owners
+/scripts/lock_down_install_folder.ps1 @nelnet/nexus-security-owners
+/scripts/harden_existing_install.py @nelnet/nexus-security-owners
+/constraints*.txt                   @nelnet/nexus-security-owners
+/requirements*.txt                  @nelnet/nexus-security-owners
+/package-lock.json                  @nelnet/nexus-security-owners
+
+# The tests that guard the above, and the runner CI uses
+/run_tests.py                       @nelnet/nexus-security-owners
+/test_*.py                          @nelnet/nexus-maintainers

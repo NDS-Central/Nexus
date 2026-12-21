@@ -51,6 +51,13 @@ function Invoke-Gcloud {
     if ($LASTEXITCODE -ne 0) { throw "gcloud $($args -join ' ') failed (exit code $LASTEXITCODE). Nothing after this step was done." }
 }
 
+# Same, with a value passed on standard input: a secret never goes on the command line, where any local user
+# could read it from the process list.
+function Invoke-GcloudStdin([string]$Stdin) {
+    $Stdin | & gcloud @args
+    if ($LASTEXITCODE -ne 0) { throw "gcloud $($args -join ' ') failed (exit code $LASTEXITCODE). Nothing after this step was done." }
+}
+
 # For "does it exist?" questions: returns $true / $false, shows nothing, never throws.
 function Test-Gcloud {
     $ErrorActionPreference = "Continue"   # gcloud writes its messages to stderr; that is not an error here
@@ -126,9 +133,9 @@ if ($AllowPublic) {
 # remote workers (agent, SSH, WinRM). -AllowLocalJobs accepts the risk in so many words.
 if ($AllowLocalJobs) {
     Write-Warning "-AllowLocalJobs: jobs will run inside the server's container with NO isolation. Anyone who may write or approve a job can read every vault secret. Use remote workers instead."
-    $JobRunAsRequired = "false"
+    $JobRunAsRequired = "false"; $LocalJobsAck = "true"
 } else {
-    $JobRunAsRequired = "true"
+    $JobRunAsRequired = "true"; $LocalJobsAck = "false"
 }
 
 function New-RandomHex([int]$Bytes) {
@@ -204,14 +211,15 @@ if (-not (Test-Gcloud sql databases describe $DbName "--instance=$InstanceName" 
 # leaving a secret that does not match the database. Nobody types a database password.
 $DbPasswordChanged = $false
 if (Test-Secret "scheduler-db-password") {
-    $DbPassword = Get-Gcloud secrets versions access latest "--secret=scheduler-db-password" "--project=$ProjectId"
+    $DbVersion = (Get-PinnedSecret "scheduler-db-password").Split(":")[-1]
+    $DbPassword = Get-Gcloud secrets versions access $DbVersion "--secret=scheduler-db-password" "--project=$ProjectId"
 } else {
     $DbPassword = New-RandomHex 24   # hex: safe inside a database URL
     $Users = @((Get-Gcloud sql users list "--instance=$InstanceName" "--project=$ProjectId" "--format=value(name)") -split "\s+")
     if ($Users -contains $DbUser) {
-        Invoke-Gcloud sql users set-password $DbUser "--instance=$InstanceName" "--password=$DbPassword" "--project=$ProjectId"
+        Invoke-GcloudStdin $DbPassword sql users set-password $DbUser "--instance=$InstanceName" "--prompt-for-password" "--project=$ProjectId"
     } else {
-        Invoke-Gcloud sql users create $DbUser "--instance=$InstanceName" "--password=$DbPassword" "--project=$ProjectId"
+        Invoke-GcloudStdin $DbPassword sql users create $DbUser "--instance=$InstanceName" "--prompt-for-password" "--project=$ProjectId"
     }
     Set-Secret "scheduler-db-password" $DbPassword
     $DbPasswordChanged = $true
@@ -306,7 +314,7 @@ if ($FirstDeploy) {
 # --update-env-vars changes only these; settings added to the service by hand (SMTP, ...) are kept.
 # PORT is not set: Cloud Run provides it (8080) and refuses it as a user setting.
 $EnvVars = "APP_ENV=production,AUTH_REQUIRED=true,TLS_TERMINATED_BY_PROXY=true,TRUSTED_PROXY_IPS=*"
-$EnvVars += ",SCHEDULER_TIMEZONE=$SchedulerTimezone,JOB_RUN_AS_REQUIRED=$JobRunAsRequired"
+$EnvVars += ",SCHEDULER_TIMEZONE=$SchedulerTimezone,JOB_RUN_AS_REQUIRED=$JobRunAsRequired,LOCAL_JOBS_NO_ISOLATION_ACK=$LocalJobsAck"
 $EnvVars += ",SHUTDOWN_GRACE_SECONDS=8,NEXUS_BUILD_COMMIT=$BuildCommit"
 if ($SecurityAlertTo) {
     # Several addresses are separated with ";" here, because "," separates the settings themselves.
@@ -368,11 +376,11 @@ Write-Host " Commit: $BuildCommit" -ForegroundColor Green
 Write-Host " Open your Dashboard: $ServiceUrl" -ForegroundColor Cyan
 if ($FirstDeploy) {
     Write-Host " First sign-in: user 'admin'. Read the password with:" -ForegroundColor Cyan
-    Write-Host "   gcloud secrets versions access latest --secret=scheduler-admin-password --project=$ProjectId" -ForegroundColor Cyan
+    Write-Host "   gcloud secrets versions access 1 --secret=scheduler-admin-password --project=$ProjectId" -ForegroundColor Cyan
     Write-Host " You are asked to choose a new password at once. Then delete the secret (it is not used again):" -ForegroundColor Cyan
     Write-Host "   gcloud secrets delete scheduler-admin-password --project=$ProjectId" -ForegroundColor Cyan
     Write-Host " ESCROW THE VAULT MASTER KEY NOW, outside this project (password vault / HSM-backed store):" -ForegroundColor Yellow
-    Write-Host "   gcloud secrets versions access latest --secret=scheduler-master-key --project=$ProjectId" -ForegroundColor Yellow
+    Write-Host "   gcloud secrets versions access 1 --secret=scheduler-master-key --project=$ProjectId" -ForegroundColor Yellow
     Write-Host " Without it, stored credentials cannot be read if the secret is ever deleted." -ForegroundColor Yellow
 }
 if (-not $AllowLocalJobs) {

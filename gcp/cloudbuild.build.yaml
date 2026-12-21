@@ -19,6 +19,8 @@ steps:
       - 'BUILD_COMMIT=$_BUILD_COMMIT'
       - '--build-arg'
       - 'PYTHON_IMAGE=$_PYTHON_IMAGE'
+      - '--build-arg'
+      - 'REQUIRE_DIGEST_PIN=$_REQUIRE_DIGEST_PIN'
       - '-f'
       - 'gcp/Dockerfile'
       - '.'
@@ -28,6 +30,8 @@ substitutions:
   _BUILD_COMMIT: 'unknown'
   # For a release, pin the base by digest: python:3.13-slim-bookworm@sha256:<digest>
   _PYTHON_IMAGE: 'python:3.13-slim-bookworm'
+  # Set to 'true' (with a digest in _PYTHON_IMAGE) to make the build fail on an unpinned base.
+  _REQUIRE_DIGEST_PIN: 'false'
 
 images:
   - '$_IMAGE'

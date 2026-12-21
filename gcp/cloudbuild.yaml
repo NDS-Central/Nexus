@@ -6,7 +6,21 @@
 # service account, the Artifact Registry repository and the IAP bindings). For a production trigger, turn on
 # "Require approval before build executes" on the trigger, so a named person releases each deploy.
 steps:
-  # 1. Tests. The offline test scripts need no server and use temporary databases. The filter keeps to the
+  # 0. The base image must be pinned by digest (python:3.13-slim-bookworm@sha256:<digest>): a release is never
+  #    built from a moving tag. Set _PYTHON_IMAGE on the trigger; the build stops here until it is.
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'pin-check'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        case "$_PYTHON_IMAGE" in
+          *@sha256:*) echo "Base image is pinned: $_PYTHON_IMAGE" ;;
+          *) echo "ERROR: _PYTHON_IMAGE ($_PYTHON_IMAGE) is not pinned by digest (@sha256:...)." >&2; exit 1 ;;
+        esac
+
+  # 1. Lint, then tests. The offline test scripts need no server and use temporary databases. The filter keeps to the
   #    scripts that do not start Windows-only programs (the full suite runs on Windows in .github/workflows/ci.yml).
   - name: '$_PYTHON_IMAGE'
     id: 'test'
@@ -16,6 +30,9 @@ steps:
       - |
         set -euo pipefail
         pip install --no-cache-dir -r requirements-dev.txt -c constraints.txt -c constraints-dev.txt
+        pip install --no-cache-dir ruff
+        # Syntax errors, undefined names and unused/duplicate imports fail the build (ruff, error classes only)
+        ruff check --select E9,F63,F7,F82 .
         python run_tests.py $_TEST_FILTER
 
   # 2. Known-vulnerability check of the pinned runtime packages. Fails the build on a finding.
@@ -40,11 +57,25 @@ steps:
       - 'BUILD_COMMIT=$COMMIT_SHA'
       - '--build-arg'
       - 'PYTHON_IMAGE=$_PYTHON_IMAGE'
+      - '--build-arg'
+      - 'REQUIRE_DIGEST_PIN=true'
       - '-f'
       - 'gcp/Dockerfile'
       - '.'
 
-  # 4. Push it (Artifact Registry scans pushed images when Container Scanning is enabled on the project)
+  # 3b. Vulnerability scan BEFORE the push: any fixable CRITICAL or HIGH finding fails the build, so a
+  #     vulnerable image never reaches the registry or Cloud Run.
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'image-scan'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 image \
+          --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --no-progress $_IMAGE_NAME:$COMMIT_SHA
+
+  # 4. Push it (Artifact Registry also scans pushed images when Container Scanning is enabled on the project)
   - name: 'gcr.io/cloud-builders/docker'
     id: 'push'
     args: ['push', '$_IMAGE_NAME:$COMMIT_SHA']
@@ -91,7 +122,8 @@ substitutions:
   _REGION: 'us-central1'
   _CLOUD_SQL_INSTANCE: '' # e.g. project:region:instance-name
   _RUN_SERVICE_ACCOUNT: 'nexus-scheduler@${PROJECT_ID}.iam.gserviceaccount.com'
-  # For a release, pin the base by digest: python:3.13-slim-bookworm@sha256:<digest>
+  # REQUIRED: the base image pinned by digest, python:3.13-slim-bookworm@sha256:<digest from the registry>.
+  # The pin-check step fails the build while this is a plain tag.
   _PYTHON_IMAGE: 'python:3.13-slim-bookworm'
   # Test scripts run before the build (words matched against file names by run_tests.py).
   _TEST_FILTER: 'vault license licensing scope security_fixes findings audit segregation transport access deploy'

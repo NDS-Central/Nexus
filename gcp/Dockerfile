@@ -7,12 +7,18 @@
 # Pin the base image by digest for a release build, so a rebuild cannot silently pick up a different base:
 #   --build-arg PYTHON_IMAGE=python:3.13-slim-bookworm@sha256:<digest from the registry>
 # (gcp/cloudbuild.yaml passes _PYTHON_IMAGE). The tag below is only the default for local builds.
+# REQUIRE_DIGEST_PIN=true (set by gcp/cloudbuild.yaml and the CI image job) makes the build FAIL when the base
+# is not pinned by digest, so a release cannot be built from a moving tag.
 ARG PYTHON_IMAGE=python:3.13-slim-bookworm
+ARG REQUIRE_DIGEST_PIN=false
 
 # ------------------------------------------------------------------------------
 # Stage 1: fetch Microsoft's package signing key (needs curl + gnupg; discarded afterwards)
 # ------------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS keyring
+ARG PYTHON_IMAGE
+ARG REQUIRE_DIGEST_PIN
+RUN case "${PYTHON_IMAGE}" in *@sha256:*) ;; *) if [ "${REQUIRE_DIGEST_PIN}" = "true" ]; then echo "ERROR: base image ${PYTHON_IMAGE} is not pinned by digest (@sha256:...)" >&2; exit 1; fi ;; esac
 RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates \
     && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
        | gpg --dearmor -o /microsoft-archive-keyring.gpg \

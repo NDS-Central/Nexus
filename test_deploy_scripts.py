@@ -254,7 +254,9 @@ def test_deploy_scripts():
     check("cloud run (sh): stops on errors, unset variables and failed pipes", "set -euo pipefail" in run_sh)
     for label, text in (("ps1", run_ps), ("sh", run_sh)):
         code = "\n".join(code_lines(text))
-        check(f"cloud run ({label}): built from a commit and deployed by digest", "rev-parse HEAD" in code and "image_summary.digest" in code and ":latest" not in code.replace("versions access latest", ""))
+        check(f"cloud run ({label}): built from a commit and deployed by digest", "rev-parse HEAD" in code and "image_summary.digest" in code and ":latest" not in code)
+        check(f"cloud run ({label}): no secret is read as 'latest' and no password is a command-line argument",
+              "access latest" not in code and not re.search(r"--password[= ]", code) and "--prompt-for-password" in code)
         check(f"cloud run ({label}): Artifact Registry, not the retired gcr.io", "docker.pkg.dev" in code and "gcr.io" not in code)
         check(f"cloud run ({label}): local jobs are refused unless explicitly allowed", "JOB_RUN_AS_REQUIRED" in code and re.search(r"ALLOW_LOCAL_JOBS|AllowLocalJobs", code))
         check(f"cloud run ({label}): the proxy is trusted for the client address and the time zone is set", "TRUSTED_PROXY_IPS=*" in code and "SCHEDULER_TIMEZONE" in code)
@@ -284,11 +286,23 @@ def test_deploy_scripts():
 
     build = read("gcp/cloudbuild.yaml")
     steps = [m.group(1) for m in re.finditer(r"^\s+id:\s*'([^']+)'", build, re.M)]
-    check("cloud build: tests and a dependency audit run before the build", steps[:3] == ["test", "dependency-audit", "build"], str(steps))
+    order = [steps.index(i) if i in steps else -1 for i in ("pin-check", "test", "dependency-audit", "build", "image-scan", "push", "deploy")]
+    check("cloud build: digest pin check, tests, dependency audit, build, image scan, then push and deploy, in that order",
+          order == sorted(order) and -1 not in order, str(steps))
+    check("cloud build: the image scan fails the build on fixable HIGH/CRITICAL and the build refuses an unpinned base",
+          "--severity CRITICAL,HIGH" in build and "--exit-code 1" in build and "REQUIRE_DIGEST_PIN=true" in build and "@sha256:" in build)
+    check("cloud build: a lint step (ruff) runs before the tests", build.index("ruff check") < build.index("run_tests.py"))
+    dockerfile = read("gcp/Dockerfile")
+    check("dockerfile: an unpinned base fails the build when REQUIRE_DIGEST_PIN=true", "REQUIRE_DIGEST_PIN" in dockerfile and "@sha256:" in dockerfile and "exit 1" in dockerfile)
+    owners = read("CODEOWNERS")
+    check("codeowners: security-sensitive paths and the release pipeline have owners",
+          all(path in owners for path in ("/app/vault.py", "/app/sign_in.py", "/.github/", "/gcp/", "/constraints")))
     check("cloud build: the image is tagged and deployed by commit only", ":latest" not in "\n".join(code_lines(build)) and "$COMMIT_SHA" in build)
     ci = read(".github/workflows/ci.yml")
     check("ci: a workflow runs the test suite, a dependency audit, a secret scan and an image scan",
-          all(word in ci for word in ("run_tests.py", "pip-audit", "gitleaks", "trivy", "bandit")))
+          all(word in ci for word in ("run_tests.py", "pip-audit", "gitleaks", "trivy", "bandit", "ruff check")))
+    rt = read("run_tests.py")
+    check("run_tests: test scripts are discovered by file name, not kept in a hand-made list", "def discover_offline" in rt and 'glob(pattern)' in rt and "OFFLINE = [" not in rt)
 
 
 # ----------------------------------------------------------------------------------------------------------

@@ -5,7 +5,8 @@
 #   tests              the offline test suite on Windows (the platform the product runs jobs on)
 #   script-checks      shell syntax of the deploy scripts
 #   dependency-audit   known vulnerabilities in the pinned Python packages and the UI build tooling
-#   static-analysis    Bandit over the application code (high severity, high confidence)
+#   static-analysis    ruff (syntax errors, undefined names) and Bandit over the application code
+#   (the base image digest is enforced at release by gcp/cloudbuild.yaml; CODEOWNERS lists who must review)
 #   secret-scan        gitleaks over the full history of the change
 #   container-image    builds gcp/Dockerfile and scans the image for fixable critical / high vulnerabilities
 name: ci
@@ -88,6 +89,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: ruff (syntax errors, undefined names, broken comparisons)
+        run: |
+          python -m pip install ruff
+          ruff check --select E9,F63,F7,F82 .
+      - name: Byte-compile every Python file
+        run: python -m compileall -q app scripts licensing_service run.py run_tests.py
       - name: Bandit
         run: |
           python -m pip install bandit

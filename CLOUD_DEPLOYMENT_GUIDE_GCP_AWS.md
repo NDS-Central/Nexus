@@ -183,7 +183,7 @@ gcloud secrets versions access latest --secret=scheduler-admin-password --projec
 You are asked to choose a new password at the first sign-in. Then delete the secret (`gcloud secrets delete scheduler-admin-password`): it is not used again. The password is not written to Cloud Logging.
 
 Things to know:
-- **Jobs do not run inside the container unless you say so.** Cloud Run has one identity per container: a job started there runs as the server, can read `ENCRYPTION_MASTER_KEY` and `DATABASE_URL` from the server's environment, and can ask the metadata server for the runtime service account's token. Nothing in the application can prevent that on this platform, so local jobs are refused (`JOB_RUN_AS_REQUIRED=true`, the run fails with the reason) and jobs are expected to run on remote workers: `remote_agent`, `remote_ssh` or `remote_winrm` targets with their own identity and no access to the scheduler's secrets. `ALLOW_LOCAL_JOBS=true` / `-AllowLocalJobs` turns local jobs on; anyone who may write or approve a job can then read every vault secret, so treat job authors as vault administrators and record the decision.
+- **Jobs do not run inside the container unless you say so.** Cloud Run has one identity per container: a job started there runs as the server, can read `ENCRYPTION_MASTER_KEY` and `DATABASE_URL` from the server's environment, and can ask the metadata server for the runtime service account's token. Nothing in the application can prevent that on this platform, so local jobs are refused (`JOB_RUN_AS_REQUIRED=true`, the run fails with the reason) and jobs are expected to run on remote workers: `remote_agent`, `remote_ssh` or `remote_winrm` targets with their own identity and no access to the scheduler's secrets. `ALLOW_LOCAL_JOBS=true` / `-AllowLocalJobs` turns local jobs on (it sets both `JOB_RUN_AS_REQUIRED=false` and `LOCAL_JOBS_NO_ISOLATION_ACK=true`; on Cloud Run the application ignores the first setting without the second); anyone who may write or approve a job can then read every vault secret, so treat job authors as vault administrators and record the decision.
 - **The console sits behind Identity-Aware Proxy (IAP).** Only the Google accounts or groups you allow get as far as the application's own sign-in page, so people sign in twice: once with Google, once with their NexusOrchestrator account. Pass the people or groups to let through when you deploy (`IAP_ACCESS_MEMBERS="group:nexus-users@example.com"` for the Bash script, `-IapAccessMembers "group:nexus-users@example.com"` for PowerShell), or add them later:
   ```bash
   gcloud iap web add-iam-policy-binding --region=us-central1 --resource-type=cloud-run \
@@ -736,6 +736,19 @@ Do not use SQLite in a container: the file is lost when the container is replace
 9. **Changes are controlled.** `JOB_CHANGE_APPROVAL_REQUIRED=true`; releases are built from a reviewed commit by the pipeline (`.github/workflows/ci.yml`, `gcp/cloudbuild.yaml` with trigger approval), images and packages carry the commit, and `/health` shows which build is running.
 10. **Someone is told when it breaks.** `SECURITY_ALERT_TO` and `SMTP_FALLBACK_TO` are set; the platform watches `/health` (section 7).
 
+### Branch protection checklist (what the repository cannot enforce by itself)
+
+`CODEOWNERS` (repository root) names who must review security-sensitive paths, and `.github/workflows/ci.yml` and `gcp/cloudbuild.yaml` run the checks. **Whether a merge is actually blocked is a GitHub setting, not something a file in the repository can force.** An administrator must switch these on once for `main` (and the release branch), under Settings > Branches (or Rulesets), and re-check them after any change of organization or repository ownership:
+
+- [ ] Require a pull request before merging, with at least 1 approving review (2 for the security-sensitive paths if your control requires it).
+- [ ] Require review from Code Owners, and replace the placeholder teams in `CODEOWNERS` with real ones.
+- [ ] Dismiss stale approvals when new commits are pushed; require approval of the most recent push by someone other than the pusher.
+- [ ] Require status checks to pass, and mark as required: `tests`, `script-checks`, `dependency-audit`, `static-analysis`, `secret-scan`, `container-image`. Require the branch to be up to date.
+- [ ] Require signed commits and a linear history (optional, recommended).
+- [ ] Block force pushes and branch deletion; do not allow bypass, including for administrators.
+- [ ] Restrict who can push to the release branch and who can edit the Cloud Build trigger; keep "Require approval before build executes" on the trigger.
+- [ ] Set the `_PYTHON_IMAGE` trigger substitution to the base image pinned by digest; `gcp/cloudbuild.yaml` refuses to build without it.
+
 ---
 
 ## 7. Backup, Recovery and Monitoring
@@ -753,6 +766,19 @@ Do not use SQLite in a container: the file is lost when the container is replace
 2. Start a second, isolated copy of the server against it with the escrowed master key as `ENCRYPTION_MASTER_KEY` and with every job paused (or the scheduler's network access to targets blocked).
 3. Run `python -m app.vault_admin check`: it must report that every stored credential decrypts. Sign in, open the audit trail and run *Verify* on the audit chain.
 4. Destroy the test copy.
+
+**Cloud SQL on a Windows VM (`gcp/deploy-gce-windows.ps1`).** The script creates the instance with the same settings as the Cloud Run script (daily backups kept 14 days, point-in-time recovery, regional standby unless `-DbPilot`, encrypted connections only, deletion protection), so the table above applies to both. To restore, clone the instance to a point in time (`gcloud sql instances clone SOURCE NEW --point-in-time=<UTC time>`), point a second VM's `DATABASE_URL` at the clone, and follow the restore test above.
+
+**Append-only audit tables at the database (PostgreSQL).** The application's hash chains detect an edited or removed audit, run-ledger or job-version row; a database role that cannot change those rows at all prevents it. The table owner and superusers can always change a table, so the account the server connects with must NOT own these tables. Run once as an administrator, after the server has started once against the database (it creates the tables) and with the table owner being a separate, rarely used role (here `nexus_owner`; if the tables were created by `scheduler_app`, run `ALTER TABLE ... OWNER TO nexus_owner` for each table first, and run upgrades with the owner role):
+```sql
+-- The server's runtime role: can add rows and read them; cannot delete, and can change only the columns the
+-- application itself must fill in afterwards (the chain position and hash, the outside-copy mark).
+REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs, run_ledger, job_revisions, config_revisions FROM scheduler_app;
+GRANT  SELECT, INSERT ON audit_logs, run_ledger, job_revisions, config_revisions TO scheduler_app;
+GRANT  UPDATE (chain_index, prev_hash, row_hash, chain_keyed, exported_at) ON audit_logs, run_ledger TO scheduler_app;
+GRANT  UPDATE (chain_index, prev_hash, row_hash, chain_keyed, redacted_at, redacted_by, snapshot) ON job_revisions TO scheduler_app;
+```
+Limits to plan for: pruning the run ledger after `RUN_LEDGER_RETENTION_DAYS` deletes rows, so run that with a separate maintenance role that has `DELETE` on `run_ledger` (set `RUN_LEDGER_RETENTION_DAYS=0` for the server and prune on a schedule with that role), and administrators' *redact* actions on job versions need the `snapshot` column grant above. Give your security team, not the application account, ownership of these tables, and send PostgreSQL's own audit log (pgAudit) to the SIEM. Test the grants on the restore-test copy first.
 
 **Monitoring.** `/health` answers HTTP 200 with `"status": "ok"` only when the database is reachable, start-up completed and the scheduler loop is turning; otherwise 503 with the reasons. Point the platform at it:
 - **AWS:** the target group health check (section 3.2 step 5) plus a CloudWatch alarm on `UnHealthyHostCount >= 1`.

@@ -94,8 +94,10 @@ if [ "${ALLOW_LOCAL_JOBS:-false}" = "true" ]; then
     echo "WARNING: ALLOW_LOCAL_JOBS=true - jobs will run inside the server's container with NO isolation."
     echo "         Anyone who may write or approve a job can read every vault secret. Use remote workers instead."
     JOB_RUN_AS_REQUIRED="false"
+    LOCAL_JOBS_ACK="true"
 else
     JOB_RUN_AS_REQUIRED="true"
+    LOCAL_JOBS_ACK="false"
 fi
 
 secret_exists() {
@@ -170,13 +172,16 @@ fi
 # secret that does not match the database.
 DB_PASSWORD_CHANGED="false"
 if secret_exists scheduler-db-password; then
-    DB_PASSWORD=$(gcloud secrets versions access latest --secret=scheduler-db-password --project="${PROJECT_ID}")
+    DB_PINNED=$(pinned_secret scheduler-db-password)
+    DB_PASSWORD=$(gcloud secrets versions access "${DB_PINNED#*:}" --secret=scheduler-db-password --project="${PROJECT_ID}")
 else
     DB_PASSWORD=$(openssl rand -hex 24)   # hex: safe inside a database URL
     if gcloud sql users list --instance="${INSTANCE_NAME}" --project="${PROJECT_ID}" --format="value(name)" | grep -qx "${DB_USER}"; then
-        gcloud sql users set-password "${DB_USER}" --instance="${INSTANCE_NAME}" --password="${DB_PASSWORD}" --project="${PROJECT_ID}"
+        # The password goes in on stdin (--prompt-for-password reads a piped line), never on the command line,
+        # where any local user could read it from the process list.
+        printf '%s\n' "${DB_PASSWORD}" | gcloud sql users set-password "${DB_USER}" --instance="${INSTANCE_NAME}" --prompt-for-password --project="${PROJECT_ID}"
     else
-        gcloud sql users create "${DB_USER}" --instance="${INSTANCE_NAME}" --password="${DB_PASSWORD}" --project="${PROJECT_ID}"
+        printf '%s\n' "${DB_PASSWORD}" | gcloud sql users create "${DB_USER}" --instance="${INSTANCE_NAME}" --prompt-for-password --project="${PROJECT_ID}"
     fi
     ensure_secret scheduler-db-password "${DB_PASSWORD}"
     DB_PASSWORD_CHANGED="true"
@@ -296,7 +301,7 @@ fi
 # --update-env-vars changes only these; settings added to the service by hand (SMTP, ...) are kept.
 # PORT is not set: Cloud Run provides it (8080) and refuses it as a user setting.
 ENV_VARS="APP_ENV=production,AUTH_REQUIRED=true,TLS_TERMINATED_BY_PROXY=true,TRUSTED_PROXY_IPS=*"
-ENV_VARS="${ENV_VARS},SCHEDULER_TIMEZONE=${SCHEDULER_TIMEZONE},JOB_RUN_AS_REQUIRED=${JOB_RUN_AS_REQUIRED}"
+ENV_VARS="${ENV_VARS},SCHEDULER_TIMEZONE=${SCHEDULER_TIMEZONE},JOB_RUN_AS_REQUIRED=${JOB_RUN_AS_REQUIRED},LOCAL_JOBS_NO_ISOLATION_ACK=${LOCAL_JOBS_ACK}"
 ENV_VARS="${ENV_VARS},SHUTDOWN_GRACE_SECONDS=8,NEXUS_BUILD_COMMIT=${BUILD_COMMIT}"
 if [ -n "${SECURITY_ALERT_TO:-}" ]; then
     # Several addresses are separated with ";" here, because "," separates the settings themselves.
@@ -363,11 +368,11 @@ fi
 echo "=== Deployment Succeeded: ${IMAGE_REF} (commit ${BUILD_COMMIT}) ==="
 gcloud run services describe "${SERVICE_NAME}" --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.url)"
 if [ "${FIRST_DEPLOY}" = "true" ]; then
-    echo "First sign-in: user 'admin'; password: gcloud secrets versions access latest --secret=scheduler-admin-password --project=${PROJECT_ID}"
+    echo "First sign-in: user 'admin'; password: gcloud secrets versions access 1 --secret=scheduler-admin-password --project=${PROJECT_ID}"
     echo "You are asked to choose a new password at once. Then delete the secret: it is not used again."
     echo "  gcloud secrets delete scheduler-admin-password --project=${PROJECT_ID}"
     echo "ESCROW THE VAULT MASTER KEY NOW, outside this project (password vault / HSM-backed store):"
-    echo "  gcloud secrets versions access latest --secret=scheduler-master-key --project=${PROJECT_ID}"
+    echo "  gcloud secrets versions access 1 --secret=scheduler-master-key --project=${PROJECT_ID}"
     echo "Without it, stored credentials cannot be read if the secret is ever deleted."
 fi
 if [ "${JOB_RUN_AS_REQUIRED}" = "true" ]; then
