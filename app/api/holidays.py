@@ -2,6 +2,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from app.job_versions import api_error
 from app.database import get_db
 from app.job_versions import PENDING_APPROVAL_RESPONSES, GovernedType, governed_change, is_pending_response, register_governed_type
 from app.models import Customer, HolidayCalendar, HolidayDate, Job
@@ -35,12 +36,12 @@ def _parse_dates(raw: Any) -> List[tuple]:
         try:
             date_str = normalize_holiday_date(date_str)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise HTTPException(status_code=400, detail=api_error("invalid_request", str(exc)))
         name = str(name or "").strip()[:120]
         if not name:
-            raise HTTPException(status_code=400, detail=f"The holiday on {date_str} needs a name.")
+            raise HTTPException(status_code=400, detail=api_error("invalid_request", f"The holiday on {date_str} needs a name."))
         if date_str in seen:
-            raise HTTPException(status_code=409, detail=f"{date_str} is in this calendar more than once.")
+            raise HTTPException(status_code=409, detail=api_error("conflict", f"{date_str} is in this calendar more than once."))
         seen.add(date_str)
         out.append((date_str, name))
     return out
@@ -54,9 +55,9 @@ def apply_calendar_change(db: Session, kind: str, cal: Optional[HolidayCalendar]
     if kind == "create":
         name = str(payload.get("name") or "").strip()
         if not name:
-            raise HTTPException(status_code=400, detail="A calendar needs a name.")
+            raise HTTPException(status_code=400, detail=api_error("invalid_request", "A calendar needs a name."))
         if db.query(HolidayCalendar).filter(HolidayCalendar.name == name).first():
-            raise HTTPException(status_code=409, detail=f"Holiday calendar '{name}' already exists.")
+            raise HTTPException(status_code=409, detail=api_error("conflict", f"Holiday calendar '{name}' already exists."))
         cal = HolidayCalendar(name=name, description=payload.get("description"))
         db.add(cal)
         db.flush()
@@ -64,14 +65,14 @@ def apply_calendar_change(db: Session, kind: str, cal: Optional[HolidayCalendar]
             db.add(HolidayDate(calendar_id=cal.id, date_str=date_str, name=date_name))
         return cal
     if cal is None:
-        raise HTTPException(status_code=409, detail="The holiday calendar no longer exists.")
+        raise HTTPException(status_code=409, detail=api_error("conflict", "The holiday calendar no longer exists."))
     if kind == "update":
         if "name" in payload:
             name = str(payload["name"] or "").strip()
             if not name:
-                raise HTTPException(status_code=400, detail="'name' cannot be empty.")
+                raise HTTPException(status_code=400, detail=api_error("invalid_request", "'name' cannot be empty."))
             if name != cal.name and db.query(HolidayCalendar).filter(HolidayCalendar.name == name, HolidayCalendar.id != cal.id).first():
-                raise HTTPException(status_code=409, detail=f"Holiday calendar '{name}' already exists.")
+                raise HTTPException(status_code=409, detail=api_error("conflict", f"Holiday calendar '{name}' already exists."))
             cal.name = name
         if "description" in payload:
             cal.description = payload["description"]
@@ -97,14 +98,14 @@ def apply_calendar_change(db: Session, kind: str, cal: Optional[HolidayCalendar]
         if jobs or folders:
             raise HTTPException(
                 status_code=409,
-                detail=f"Calendar '{cal.name}' is still observed"
+                detail=api_error("in_use", f"Calendar '{cal.name}' is still observed"
                        + (f" by job(s): {', '.join(jobs)}" if jobs else "")
                        + (f"{' and' if jobs else ''} as the default of Client Folder(s): {', '.join(folders)}" if folders else "")
-                       + ". Give them another calendar (or none) first.",
+                       + ". Give them another calendar (or none) first."),
             )
         db.delete(cal)
         return None
-    raise HTTPException(status_code=400, detail="Unknown kind of change.")
+    raise HTTPException(status_code=400, detail=api_error("invalid_request", "Unknown kind of change."))
 
 
 register_governed_type(GovernedType(
@@ -154,10 +155,10 @@ def add_holiday_date(
 ):
     cal = db.query(HolidayCalendar).filter(HolidayCalendar.id == calendar_id).first()
     if not cal:
-        raise HTTPException(status_code=404, detail="Holiday calendar not found.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "Holiday calendar not found."))
     current = calendar_snapshot(db, cal)["dates"]
     if any(item.partition("|")[0] == date_in.date_str for item in current):
-        raise HTTPException(status_code=409, detail=f"{date_in.date_str} is already in calendar '{cal.name}'.")
+        raise HTTPException(status_code=409, detail=api_error("conflict", f"{date_in.date_str} is already in calendar '{cal.name}'."))
     result = governed_change(
         db, principal, "holiday_calendar", "update", cal,
         {"dates": current + [_date_key(date_in.date_str, date_in.name.strip())]},
@@ -178,7 +179,7 @@ def remove_holiday_date(
 ):
     hd = db.query(HolidayDate).filter(HolidayDate.id == date_id, HolidayDate.calendar_id == calendar_id).first()
     if not hd:
-        raise HTTPException(status_code=404, detail="Holiday date not found.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "Holiday date not found."))
     cal = db.query(HolidayCalendar).filter(HolidayCalendar.id == calendar_id).first()
     removed = _date_key(hd.date_str, hd.name)
     remaining = [item for item in calendar_snapshot(db, cal)["dates"] if item != removed]
@@ -199,7 +200,7 @@ def delete_holiday_calendar(
 ):
     cal = db.query(HolidayCalendar).filter(HolidayCalendar.id == calendar_id).first()
     if not cal:
-        raise HTTPException(status_code=404, detail="Holiday calendar not found.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "Holiday calendar not found."))
     date_count = db.query(HolidayDate).filter(HolidayDate.calendar_id == calendar_id).count()
     result = governed_change(
         db, principal, "holiday_calendar", "delete", cal, {},

@@ -61,6 +61,7 @@ _SEAL_LOCK = threading.Lock()
 _VERIFY_LOCK = threading.Lock()
 _AUDIT_PENDING = "nexus_audit_pending"
 _LEDGER_PENDING = "nexus_ledger_pending"
+_REVISION_PENDING = "nexus_revision_pending"
 _GENESIS = "0" * 64
 _SEAL_BATCH = 500
 _MAX_PROBLEMS = 50
@@ -85,10 +86,35 @@ def sha256_text(text_value: Optional[str]) -> Optional[str]:
     return hashlib.sha256(str(text_value).encode("utf-8")).hexdigest()
 
 
-def job_definition_sha256(job) -> str:
+# Version 1 hashed only type, path, inline content and arguments. Version 2 also covers where and as whom the
+# job runs and the settings that change what it does. The version is part of the hashed text (the column is a
+# fixed 64 characters, so it cannot carry a prefix); rows stamped before version 2 keep verifying through
+# definition_hash_matches(), which tries the current form first and then the original one.
+DEFINITION_HASH_VERSION = 2
+_DEFINITION_V2_FIELDS = (
+    "script_type", "script_path", "script_content", "arguments", "working_dir", "environment_vars",
+    "execution_mode", "target_server", "run_as_credential_id", "credential_ids", "parameters_schema",
+    "timeout_seconds", "max_retries", "retry_delay_seconds", "queue_id",
+)
+
+
+def job_definition_sha256(job, version: int = DEFINITION_HASH_VERSION) -> str:
     """Fingerprint of what a job would execute, stamped on each run so a run can be tied to a definition."""
-    parts = [job.script_type or "", job.script_path or "", job.script_content or "", job.arguments or ""]
+    if version == 1:
+        parts = [job.script_type or "", job.script_path or "", job.script_content or "", job.arguments or ""]
+        return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+    parts = ["definition-hash-v2"]
+    for name in _DEFINITION_V2_FIELDS:
+        value = getattr(job, name, None)
+        parts.append(f"{name}={'' if value is None else value}")
     return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+
+
+def definition_hash_matches(job, stored: Optional[str]) -> bool:
+    """True when `stored` is this job's fingerprint in the current form or in the original (version 1) form."""
+    if not stored:
+        return False
+    return stored in (job_definition_sha256(job), job_definition_sha256(job, version=1))
 
 
 def _canonical_ts(value: Optional[datetime]) -> str:
@@ -384,6 +410,24 @@ def _ledger_material(prev_hash: str, chain_index: int, row) -> List[Any]:
     return out
 
 
+_REVISION_HASHED_COLUMNS = (
+    "id", "job_id", "job_name", "customer_id", "version", "action", "changed_fields", "definition_sha256",
+    "author", "author_id", "auth_method", "approved_by", "approved_by_id", "approver_auth_method",
+    "change_request_id", "note", "created_at",
+)
+
+
+def _revision_material(prev_hash: str, chain_index: int, row) -> List[Any]:
+    # The snapshot text is left out on purpose: an administrator may reduce it to hashes (redaction), and the
+    # definition hash, which is covered, still binds the version to what it defined.
+    get = row.__getitem__ if isinstance(row, dict) or hasattr(row, "keys") else (lambda name: getattr(row, name))
+    out: List[Any] = [prev_hash, chain_index]
+    for name in _REVISION_HASHED_COLUMNS:
+        value = get(name)
+        out.append(_canonical_ts(value) if isinstance(value, datetime) else value)
+    return out
+
+
 class _Chain:
     def __init__(self, name: str, material: Callable[[str, int, Any], List[Any]], line: Callable[[Any], Dict[str, Any]]):
         self.name = name
@@ -394,8 +438,8 @@ class _Chain:
 
     @property
     def table(self):
-        from app.models import AuditLog, RunLedger
-        return AuditLog.__table__ if self.name == "audit" else RunLedger.__table__
+        from app.models import AuditLog, JobRevision, RunLedger
+        return {"audit": AuditLog, "ledger": RunLedger, "revision": JobRevision}[self.name].__table__
 
     def digest(self, prev_hash: str, chain_index: int, row, keyed: bool) -> Optional[str]:
         key = chain_key() if keyed else None
@@ -426,6 +470,9 @@ def _ledger_line(row) -> Dict[str, Any]:
 
 AUDIT_CHAIN = _Chain("audit", _audit_material, _audit_line)
 LEDGER_CHAIN = _Chain("ledger", _ledger_material, _ledger_line)
+# The version history of jobs. Not copied to the outside log (job_revisions has no exported_at); it is chained
+# so an edited, removed or inserted version is found by the same check as the audit trail and run ledger.
+REVISION_CHAIN = _Chain("revision", _revision_material, lambda row: {})
 
 
 def _row_digest(prev_hash: str, chain_index: int, row, keyed: bool = False) -> Optional[str]:
@@ -449,7 +496,7 @@ def _take_chain_lock(db, chain: _Chain) -> Dict[str, Any]:
     state = SystemState.__table__
     now = datetime.now(timezone.utc)
     if settings.is_postgres:
-        db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": 7340001 if chain.name == "audit" else 7340002})
+        db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": {"audit": 7340001, "ledger": 7340002}.get(chain.name, 7340003)})
     touched = db.execute(update(state).where(state.c.key == chain.head_key).values(updated_at=now))
     if not touched.rowcount:
         db.execute(insert(state).values(key=chain.head_key, value="", updated_at=now))
@@ -578,6 +625,15 @@ def seal_audit_chain() -> int:
     return sealed
 
 
+def mark_revision_pending(db) -> None:
+    """Called when a job version row is added to a session; the row is sealed once that session commits."""
+    db.info[_REVISION_PENDING] = True
+
+
+def seal_revision_chain() -> int:
+    return _seal(REVISION_CHAIN)
+
+
 def seal_ledger_chain() -> int:
     sealed = _seal(LEDGER_CHAIN)
     deliver_outside_copy()
@@ -588,6 +644,8 @@ def seal_ledger_chain() -> int:
 def _seal_after_commit(session) -> None:
     audit_pending = session.info.pop(_AUDIT_PENDING, False)
     ledger_pending = session.info.pop(_LEDGER_PENDING, False)
+    if session.info.pop(_REVISION_PENDING, False):
+        _seal(REVISION_CHAIN)
     if audit_pending:
         _seal(AUDIT_CHAIN)
     if ledger_pending:
@@ -600,6 +658,7 @@ def _seal_after_commit(session) -> None:
 def _forget_after_rollback(session) -> None:
     session.info.pop(_AUDIT_PENDING, None)
     session.info.pop(_LEDGER_PENDING, None)
+    session.info.pop(_REVISION_PENDING, None)
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -608,7 +667,7 @@ def _forget_after_rollback(session) -> None:
 def _problem(chain: _Chain, kind: str, row_id: Optional[int], chain_index: Optional[int], reason: str) -> Dict[str, Any]:
     return {
         "chain": chain.name, "kind": kind, "key": f"{chain.name}:{kind}:{chain_index}",
-        ("audit_id" if chain.name == "audit" else "ledger_id"): row_id, "chain_index": chain_index, "reason": reason,
+        f"{chain.name}_id": row_id, "chain_index": chain_index, "reason": reason,
     }
 
 
@@ -686,7 +745,8 @@ def _verify_one(db, chain: _Chain, since: Optional[Dict[str, Any]]) -> Dict[str,
             f"the newest row(s) were removed",
         ))
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=60)
-    time_col = table.c.timestamp if chain.name == "audit" else table.c.recorded_at
+    time_col = {"audit": "timestamp", "ledger": "recorded_at", "revision": "created_at"}[chain.name]
+    time_col = table.c[time_col]
     unsealed = db.execute(select(func.count()).select_from(table).where(table.c.chain_index.is_(None))).scalar() or 0
     stale_unsealed = db.execute(
         select(func.count()).select_from(table).where(table.c.chain_index.is_(None), time_col < filter_time(cutoff))
@@ -712,13 +772,14 @@ def verify_audit_chain(full: bool = True) -> Dict[str, Any]:
     """
     _seal(AUDIT_CHAIN)
     _seal(LEDGER_CHAIN)
+    _seal(REVISION_CHAIN)
     deliver_outside_copy()
     db = SessionLocal()
     try:
         checkpoint = _state_get(db, "audit_verify_checkpoint", None) if not full else None
         scope = "full"
         parts: Dict[str, Dict[str, Any]] = {}
-        for chain in (AUDIT_CHAIN, LEDGER_CHAIN):
+        for chain in (AUDIT_CHAIN, LEDGER_CHAIN, REVISION_CHAIN):
             since = (checkpoint or {}).get(chain.name) if checkpoint else None
             if since and since.get("index") and since.get("hash"):
                 scope = "since_last_check"
@@ -728,7 +789,7 @@ def verify_audit_chain(full: bool = True) -> Dict[str, Any]:
         acknowledged = _acknowledged(db)
         problems: List[Dict[str, Any]] = []
         known: List[Dict[str, Any]] = []
-        for chain_name in ("audit", "ledger"):
+        for chain_name in ("audit", "ledger", "revision"):
             for item in parts[chain_name]["problems"]:
                 (known if item["key"] in acknowledged else problems).append(item)
         incomplete = any(parts[c]["stale_unsealed_rows"] for c in parts)
@@ -746,6 +807,7 @@ def verify_audit_chain(full: bool = True) -> Dict[str, Any]:
             "problems": problems[:_MAX_PROBLEMS],
             "acknowledged": known,
             "ledger": {k: parts["ledger"][k] for k in ("rows_checked", "unsealed_rows", "last_index", "last_hash")},
+            "revisions": {k: parts["revision"][k] for k in ("rows_checked", "unsealed_rows", "last_index", "last_hash")},
             "ledger_rows_missing": count_runs_without_ledger(db),
             "outside_copy": list(AUDIT_SINKS),
         }
@@ -769,8 +831,8 @@ def record_verification(result: Dict[str, Any], principal=None) -> None:
             fresh = [p for p in result.get("problems", []) if p["key"] not in reported]
             for item in fresh:
                 log_audit_event(
-                    db, principal, "AUDIT_CHAIN_BROKEN", "audit_log" if item["chain"] == "audit" else "run_ledger",
-                    str(item.get("audit_id") or item.get("ledger_id") or ""), json.dumps(item), commit=False,
+                    db, principal, "AUDIT_CHAIN_BROKEN", {"audit": "audit_log", "ledger": "run_ledger"}.get(item["chain"], "job_revision"),
+                    str(item.get("audit_id") or item.get("ledger_id") or item.get("revision_id") or ""), json.dumps(item), commit=False,
                 )
                 _emit({"event": "audit_chain_broken", **item}, logging.WARNING)
             if fresh:
@@ -780,7 +842,7 @@ def record_verification(result: Dict[str, Any], principal=None) -> None:
         detail = {
             "scope": result.get("scope"), "rows_checked": result.get("rows_checked"),
             "last_index": result.get("last_index"), "last_hash": result.get("last_hash"),
-            "ledger": result.get("ledger"), "unsealed_rows": result.get("unsealed_rows"),
+            "ledger": result.get("ledger"), "revisions": result.get("revisions"), "unsealed_rows": result.get("unsealed_rows"),
             "acknowledged_breaks": len(result.get("acknowledged") or []),
         }
         action = "AUDIT_CHAIN_VERIFIED" if status == "ok" else "AUDIT_CHAIN_INCOMPLETE"
@@ -794,6 +856,7 @@ def record_verification(result: Dict[str, Any], principal=None) -> None:
                 "last_full_at": now if result.get("scope") == "full" else previous.get("last_full_at"),
                 "audit": {"index": result.get("last_index"), "hash": result.get("last_hash")},
                 "ledger": {"index": (result.get("ledger") or {}).get("last_index"), "hash": (result.get("ledger") or {}).get("last_hash")},
+                "revision": {"index": (result.get("revisions") or {}).get("last_index"), "hash": (result.get("revisions") or {}).get("last_hash")},
             }
             _state_set(db, "audit_verify_checkpoint", checkpoint)
             _emit({"event": "audit_checkpoint", **checkpoint, "rows_checked": result.get("rows_checked")})
@@ -839,6 +902,7 @@ def run_scheduled_verification() -> Dict[str, Any]:
             logger.error("Run ledger catch-up failed: %s", exc)
         _seal(AUDIT_CHAIN)
         _seal(LEDGER_CHAIN)
+        _seal(REVISION_CHAIN)
         deliver_outside_copy(max_rows=50000)
         db = SessionLocal()
         try:

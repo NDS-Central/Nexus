@@ -33,7 +33,7 @@ from app.job_versions import (
     GOVERNED_TYPES, JOB_COLUMNS, approval_required, approver_set_up_by_requester, author_of, canonical_sha256,
     changed_fields, field_diffs, housekeeping, job_snapshot, lifetime_revisions, record_config_revision,
     record_revision, redact_request, redact_text_fields, reference_labels, request_age_problem, same_person,
-    supersede_pending, supersede_pending_object,
+    supersede_pending, supersede_pending_object, api_error,
 )
 from app.models import ApiKey, ConfigRevision, Job, JobChangeRequest, JobRevision, JobRun, User, utcnow
 from app.schemas import JobUpdate
@@ -153,10 +153,10 @@ def _scope_filter(query, principal: Principal):
 def _get_request(db: Session, principal: Principal, req_id: int) -> JobChangeRequest:
     req = db.query(JobChangeRequest).filter(JobChangeRequest.id == req_id).first()
     if not req:
-        raise HTTPException(status_code=404, detail="Change request not found")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "Change request not found"))
     live, _ = _live(db, req)
     if not _request_scope_ok(principal, req, live):
-        raise HTTPException(status_code=403, detail="Access denied: this change belongs to a Client Folder outside your assigned RBAC scope.")
+        raise HTTPException(status_code=403, detail=api_error("outside_scope", "Access denied: this change belongs to a Client Folder outside your assigned RBAC scope."))
     return req
 
 
@@ -261,7 +261,7 @@ def list_requests(
     if status:
         wanted = status.lower().strip()
         if wanted not in ("pending", "approved", "rejected", "withdrawn", "superseded"):
-            raise HTTPException(status_code=400, detail="status must be pending, approved, rejected, withdrawn or superseded.")
+            raise HTTPException(status_code=400, detail=api_error("invalid_request", "status must be pending, approved, rejected, withdrawn or superseded."))
         query = query.filter(JobChangeRequest.status == wanted)
     if job_id is not None:
         query = query.filter(JobChangeRequest.job_id == job_id)
@@ -319,8 +319,8 @@ def _requester_principal(db: Session, req: JobChangeRequest, permission: str) ->
         return None
     gone = HTTPException(
         status_code=409,
-        detail=f"The account that asked for this change ('{req.requested_by}') no longer exists, is disabled or has been "
-               "replaced. Reject the request; someone with current access must submit it again.",
+        detail=api_error("requester_gone", f"The account that asked for this change ('{req.requested_by}') no longer exists, is disabled or has been "
+               "replaced. Reject the request; someone with current access must submit it again."),
     )
     if method == "api_key":
         key = db.query(ApiKey).filter(ApiKey.id == req.requested_by_id).first()
@@ -353,8 +353,8 @@ def _requester_principal(db: Session, req: JobChangeRequest, permission: str) ->
     if not requester.has_permission(permission):
         raise HTTPException(
             status_code=409,
-            detail=f"'{req.requested_by}' no longer has the '{permission}' permission this change needs. Reject the "
-                   "request; someone who may make the change must submit it again.",
+            detail=api_error("requester_lost_permission", f"'{req.requested_by}' no longer has the '{permission}' permission this change needs. Reject the "
+                   "request; someone who may make the change must submit it again."),
         )
     return requester
 
@@ -385,7 +385,7 @@ def _assert_two_people(db: Session, principal: Principal, req: JobChangeRequest)
             db, principal, "JOB_CHANGE_SELF_APPROVAL_BLOCKED", _object_type(req), req.object_name or req.job_name,
             f"Change request #{req.id} requested by {req.requested_by}: {refusal}",
         )
-        raise HTTPException(status_code=403, detail=refusal)
+        raise HTTPException(status_code=403, detail=api_error("approver_not_independent", refusal))
 
 
 def _approver_scope_checks(db: Session, principal: Principal, job: Optional[Job], payload: Dict[str, Any]) -> None:
@@ -417,8 +417,8 @@ def _approver_scope_checks(db: Session, principal: Principal, job: Optional[Job]
             raise
         raise HTTPException(
             status_code=403,
-            detail="This change reaches outside your assigned Client Folders (a credential, a downstream job or a folder "
-                   "you cannot see), so you cannot review it. An approver without that restriction must decide it.",
+            detail=api_error("outside_scope", "This change reaches outside your assigned Client Folders (a credential, a downstream job or a folder "
+                   "you cannot see), so you cannot review it. An approver without that restriction must decide it."),
         )
 
 
@@ -429,13 +429,32 @@ def approve_request(
     principal: Principal = Depends(require_permission("approve_jobs")),
     db: Session = Depends(get_db),
 ):
+    try:
+        return _approve_request(req_id, body, principal, db)
+    except BaseException:
+        # The request is claimed (marked approved) early in the transaction; any refusal or failure after that
+        # must undo the claim, or a refused approval would leave the request decided.
+        db.rollback()
+        try:
+            # Something inside the approval may have committed on its own, taking the claim with it. A request
+            # that is marked approved but was never completed (no decision time) is put back to pending.
+            db.query(JobChangeRequest).filter(
+                JobChangeRequest.id == req_id, JobChangeRequest.status == "approved", JobChangeRequest.decided_at.is_(None),
+            ).update({"status": "pending"}, synchronize_session=False)
+            db.commit()
+        except Exception:
+            db.rollback()
+        raise
+
+
+def _approve_request(req_id: int, body: Optional[DecisionBody], principal: Principal, db: Session):
     req = _get_request(db, principal, req_id)
     if req.status != "pending":
-        raise HTTPException(status_code=409, detail=f"This change request is already {req.status}.")
+        raise HTTPException(status_code=409, detail=api_error("already_decided", f"This change request is already {req.status}."))
     _assert_two_people(db, principal, req)
     too_old = request_age_problem(req)
     if too_old:
-        raise HTTPException(status_code=409, detail=too_old)
+        raise HTTPException(status_code=409, detail=api_error("request_too_old", too_old))
 
     # The approval is for specific content: the token names the request, what it replaces, what it puts there,
     # what the ids in it refer to and the record as it stands. It must be the one the detail view returned.
@@ -443,17 +462,26 @@ def approve_request(
     if not token:
         raise HTTPException(
             status_code=400,
-            detail="review_token is required: open the change request (GET /api/job-changes/requests/{id}) and send back "
-                   "the review_token it returns, so the approval is tied to what was reviewed.",
+            detail=api_error("review_token_required", "review_token is required: open the change request (GET /api/job-changes/requests/{id}) and send back "
+                   "the review_token it returns, so the approval is tied to what was reviewed."),
         )
     state = _review_state(db, req)
     if state["stale_reason"]:
-        raise HTTPException(status_code=409, detail=state["stale_reason"])
+        raise HTTPException(status_code=409, detail=api_error("stale_request", state["stale_reason"]))
     if token != state["token"]:
         raise HTTPException(
             status_code=409,
-            detail="This request, or the record it changes, is not as it was when you opened it. Open it again and review it before approving.",
+            detail=api_error("review_token_stale", "This request, or the record it changes, is not as it was when you opened it. Open it again and review it before approving."),
         )
+
+    # Claim the request: of two approvals arriving together only one changes it from pending, so the change is
+    # applied once. The rest of the approval is written in this same transaction.
+    claimed = db.query(JobChangeRequest).filter(
+        JobChangeRequest.id == req.id, JobChangeRequest.status == "pending",
+    ).update({"status": "approved"}, synchronize_session=False)
+    if claimed != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=api_error("already_decided", "This change request was decided by someone else while you were reviewing it."))
 
     note = (body.note if body else None) or None
     author = {
@@ -484,7 +512,7 @@ def approve_request(
                 _approver_scope_checks(db, principal, job, payload)
                 apply_job_update(db, job, payload, requester)
                 if not changed_fields(before, job_snapshot(job)):
-                    raise HTTPException(status_code=409, detail="This request no longer changes anything. Reject it.")
+                    raise HTTPException(status_code=409, detail=api_error("nothing_to_change", "This request no longer changes anything. Reject it."))
                 action = "restored" if (req.note or "").startswith("Restored version") else "updated"
                 record_revision(db, job, action, before=before, author=author, approver=approver, change_request_id=req.id, note=req.note)
                 after = job_snapshot(job)
@@ -496,7 +524,7 @@ def approve_request(
                 strip_job_from_chains(db, job.id, author, f"Job '{job.name}' was deleted (change request #{req.id})")
                 db.delete(job)
             else:
-                raise HTTPException(status_code=400, detail="Unknown kind of change request.")
+                raise HTTPException(status_code=400, detail=api_error("unknown_kind", "Unknown kind of change request."))
         result_name, result_version = job.name, job.version
         if req.job_id:
             supersede_pending(db, req.job_id, keep_id=req.id)
@@ -504,7 +532,7 @@ def approve_request(
     else:
         spec = GOVERNED_TYPES.get(object_type)
         if spec is None:
-            raise HTTPException(status_code=400, detail=f"Unknown kind of record '{object_type}'.")
+            raise HTTPException(status_code=400, detail=api_error("unknown_kind", f"Unknown kind of record '{object_type}'."))
         requester = _requester_principal(db, req, spec.permission)
         record = state["live"]
         before = state["live_snapshot"] or {}
@@ -512,7 +540,7 @@ def approve_request(
         db.flush()
         after = spec.snapshot(db, result) if req.kind != "delete" else {}
         if req.kind == "update" and not changed_fields(before, after):
-            raise HTTPException(status_code=409, detail="This request no longer changes anything. Reject it.")
+            raise HTTPException(status_code=409, detail=api_error("nothing_to_change", "This request no longer changes anything. Reject it."))
         result_name = req.object_name or (spec.display_name(result) if result is not None else None)
         if req.kind == "create" and result is not None:
             req.object_id = getattr(result, "id", None)
@@ -560,9 +588,9 @@ def reject_request(
     req = _get_request(db, principal, req_id)
     mine = _same_person(principal, req)
     if not mine and not principal.has_permission("approve_jobs"):
-        raise HTTPException(status_code=403, detail="Insufficient permissions. Role lacks 'approve_jobs'.")
+        raise HTTPException(status_code=403, detail=api_error("missing_permission", "Insufficient permissions. Role lacks 'approve_jobs'."))
     if req.status != "pending":
-        raise HTTPException(status_code=409, detail=f"This change request is already {req.status}.")
+        raise HTTPException(status_code=409, detail=api_error("already_decided", f"This change request is already {req.status}."))
     note = (body.note if body else None) or None
     req.status = "withdrawn" if mine else "rejected"
     req.decided_by = principal.username
@@ -595,9 +623,9 @@ def redact_change_request(
     """
     req = db.query(JobChangeRequest).filter(JobChangeRequest.id == req_id).first()
     if not req:
-        raise HTTPException(status_code=404, detail="Change request not found")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "Change request not found"))
     if req.status == "pending":
-        raise HTTPException(status_code=409, detail="Reject or withdraw the request first; a pending request must stay readable to its reviewer.")
+        raise HTTPException(status_code=409, detail=api_error("pending_request", "Reject or withdraw the request first; a pending request must stay readable to its reviewer."))
     redact_request(req, principal.username)
     log_audit_event(
         db, principal, "CHANGE_REQUEST_REDACTED", _object_type(req), req.object_name or req.job_name,
@@ -624,7 +652,7 @@ def _revision_summary(rev: JobRevision) -> Dict[str, Any]:
 def _job_revisions(db: Session, principal: Principal, job_id: int) -> List[JobRevision]:
     revisions = lifetime_revisions(db, job_id).order_by(JobRevision.id.asc()).all()
     if not revisions:
-        raise HTTPException(status_code=404, detail="No version history for this job.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "No version history for this job."))
     job = db.query(Job).filter(Job.id == job_id).first()
     _assert_job_scope(principal, job.customer_id if job else revisions[-1].customer_id)
     return revisions
@@ -677,7 +705,7 @@ def list_versions(
         query = query.filter(JobRevision.id >= start[0])
     revisions = query.order_by(JobRevision.id.asc()).all()
     if not revisions:
-        raise HTTPException(status_code=404, detail="No version history for this job.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "No version history for this job."))
     _assert_job_scope(principal, job.customer_id if job else revisions[-1].customer_id)
     run_counts = dict(
         db.query(JobRun.job_version, func.count(JobRun.id))
@@ -703,7 +731,7 @@ def get_version(
     revisions = _job_revisions(db, principal, job_id)
     index = next((i for i, r in enumerate(revisions) if r.version == version), None)
     if index is None:
-        raise HTTPException(status_code=404, detail="That version does not exist for this job.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "That version does not exist for this job."))
     rev = revisions[index]
     full_text = _may_read_full_text(principal)
     snapshot = _load_json(rev.snapshot if full_text else redact_text_fields(rev.snapshot), {})
@@ -737,18 +765,18 @@ def restore_version(
     """Makes an earlier version current again. It is a change like any other: a new version, and approval if that is on."""
     job = db.query(Job).filter(Job.id == job_id).first()
     if not job:
-        raise HTTPException(status_code=404, detail="Job not found. A deleted job cannot be restored from here; create it again from the version's details.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "Job not found. A deleted job cannot be restored from here; create it again from the version's details."))
     _assert_job_scope(principal, job.customer_id)
     rev = next((r for r in _job_revisions(db, principal, job_id) if r.version == version), None)
     if rev is None or rev.action == "deleted":
-        raise HTTPException(status_code=404, detail="That version does not exist for this job.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "That version does not exist for this job."))
     if rev.redacted_at is not None:
-        raise HTTPException(status_code=409, detail="This version's script text was removed by an administrator, so it cannot be restored.")
+        raise HTTPException(status_code=409, detail=api_error("text_removed", "This version's script text was removed by an administrator, so it cannot be restored."))
     snapshot = _load_json(rev.snapshot, {})
     current = job_snapshot(job)
     update_data = {k: v for k, v in snapshot.items() if k in JOB_COLUMNS and k in current and current[k] != v}
     if not update_data:
-        raise HTTPException(status_code=400, detail=f"The job already matches version {version}.")
+        raise HTTPException(status_code=400, detail=api_error("no_change", f"The job already matches version {version}."))
     # An old version is judged by today's rules, the same ones an edit goes through: a value that would be
     # refused if typed in now is not brought back by restoring it. (That the folder, queue, calendar and
     # credentials it points at still exist is checked when the change is applied.)
@@ -758,7 +786,7 @@ def restore_version(
         problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()[:10])
         raise HTTPException(
             status_code=422,
-            detail=f"Version {version} cannot be restored as it is: it holds values that are no longer accepted ({problems}).",
+            detail=api_error("restore_invalid", f"Version {version} cannot be restored as it is: it holds values that are no longer accepted ({problems})."),
         )
     clean = validated.model_dump(exclude_unset=True)
     return commit_job_update(db, principal, job, clean, action="restored", note=f"Restored version {version}")
@@ -776,10 +804,10 @@ def redact_version(
     and length of each. The version's fingerprint (definition_sha256) still ties runs to it."""
     rev = lifetime_revisions(db, job_id).filter(JobRevision.version == version).first()
     if rev is None:
-        raise HTTPException(status_code=404, detail="That version does not exist for this job.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "That version does not exist for this job."))
     job = db.query(Job).filter(Job.id == job_id).first()
     if job is not None and (job.version or 1) == version:
-        raise HTTPException(status_code=409, detail="This is the job's current version. Change the job first, then remove the text from the old version.")
+        raise HTTPException(status_code=409, detail=api_error("current_version", "This is the job's current version. Change the job first, then remove the text from the old version."))
     rev.snapshot = redact_text_fields(rev.snapshot)
     rev.redacted_at = utcnow()
     rev.redacted_by = principal.username[:120]
@@ -802,9 +830,9 @@ def list_object_versions(
 ):
     """Version history of a Client Folder, global variable, queue, blackout window or holiday calendar."""
     if object_type not in GOVERNED_TYPES:
-        raise HTTPException(status_code=404, detail="Unknown kind of record.")
+        raise HTTPException(status_code=404, detail=api_error("unknown_kind", "Unknown kind of record."))
     if principal.is_customer_scoped and not (object_type == "customer" and principal.can_access_customer(object_id)):
-        raise HTTPException(status_code=403, detail="Access denied: outside your assigned Client Folder scope.")
+        raise HTTPException(status_code=403, detail=api_error("outside_scope", "Access denied: outside your assigned Client Folder scope."))
     rows = (
         db.query(ConfigRevision)
         .filter(ConfigRevision.object_type == object_type, ConfigRevision.object_id == object_id)

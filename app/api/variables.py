@@ -2,6 +2,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.job_versions import api_error
 from app.database import get_db
 from app.job_versions import PENDING_APPROVAL_RESPONSES, GovernedType, governed_change, is_pending_response, register_governed_type
 from app.models import GlobalVariable
@@ -24,21 +25,21 @@ def apply_variable_change(db: Session, kind: str, gv: Optional[GlobalVariable], 
     if kind == "create":
         key = str(payload.get("key") or "").strip()
         if not key:
-            raise HTTPException(status_code=400, detail="A variable needs a name.")
+            raise HTTPException(status_code=400, detail=api_error("invalid_request", "A variable needs a name."))
         if db.query(GlobalVariable).filter(GlobalVariable.key == key).first():
-            raise HTTPException(status_code=409, detail=f"Global variable '{key}' already exists.")
+            raise HTTPException(status_code=409, detail=api_error("conflict", f"Global variable '{key}' already exists."))
         value = payload.get("value")
         if value is None:
-            raise HTTPException(status_code=400, detail="A variable needs a value (it may be empty text).")
+            raise HTTPException(status_code=400, detail=api_error("invalid_request", "A variable needs a value (it may be empty text)."))
         gv = GlobalVariable(key=key, value=str(value), description=payload.get("description"))
         db.add(gv)
         return gv
     if gv is None:
-        raise HTTPException(status_code=409, detail="The global variable no longer exists.")
+        raise HTTPException(status_code=409, detail=api_error("conflict", "The global variable no longer exists."))
     if kind == "update":
         if "value" in payload:
             if payload["value"] is None:
-                raise HTTPException(status_code=400, detail="A variable's value cannot be removed; delete the variable instead.")
+                raise HTTPException(status_code=400, detail=api_error("invalid_request", "A variable's value cannot be removed; delete the variable instead."))
             gv.value = str(payload["value"])
         if "description" in payload:
             gv.description = payload["description"]
@@ -46,7 +47,7 @@ def apply_variable_change(db: Session, kind: str, gv: Optional[GlobalVariable], 
     if kind == "delete":
         db.delete(gv)
         return None
-    raise HTTPException(status_code=400, detail="Unknown kind of change.")
+    raise HTTPException(status_code=400, detail=api_error("invalid_request", "Unknown kind of change."))
 
 
 register_governed_type(GovernedType(
@@ -99,7 +100,7 @@ def delete_variable(
 ):
     gv = db.query(GlobalVariable).filter(GlobalVariable.id == var_id).first()
     if not gv:
-        raise HTTPException(status_code=404, detail="Global variable not found.")
+        raise HTTPException(status_code=404, detail=api_error("not_found", "Global variable not found."))
     result = governed_change(db, principal, "variable", "delete", gv, {})
     if is_pending_response(result):
         return result

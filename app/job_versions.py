@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional
 
 from fastapi.responses import JSONResponse
 
-from app.audit import HASHED_FIELDS, job_definition_sha256, sha256_text, snapshot_columns
+from app.audit import HASHED_FIELDS, job_definition_sha256, mark_revision_pending, sha256_text, snapshot_columns
 from app.config import settings
 from app.models import ConfigRevision, Job, JobChangeRequest, JobRevision, utcnow
 
@@ -215,6 +215,7 @@ def record_revision(
         created_at=utcnow(),
     )
     db.add(rev)
+    mark_revision_pending(db)
     return rev
 
 
@@ -280,6 +281,11 @@ def supersede_requests_of(db, requester_id: Optional[int], auth_method: Optional
         row.decision_note = reason[:500]
         count += 1
     return count
+
+
+def api_error(code: str, message: str, **extra: Any) -> Dict[str, Any]:
+    """The body of a refusal: {"code", "message", ...}. The console shows `message`; a script can branch on `code`."""
+    return {"code": code, "message": message, **extra}
 
 
 # For route decorators: any governed save can answer 202 instead of applying the change.
@@ -381,6 +387,120 @@ def state_change_alert(principal, what: str, name: str, new_state: str, reason: 
         f"Time: {datetime.now(timezone.utc).isoformat(timespec='seconds')}\n\n"
         "Jobs covered by it are held, skipped or released accordingly. The audit trail has the full record.",
     )
+
+
+def parse_revert_at(body: Optional[Dict[str, Any]]) -> Optional[datetime]:
+    """
+    The auto-resume time a pause may carry: {"resume_at": ISO time} or {"resume_in_minutes": n}. Returned as an
+    aware UTC time, or None when neither was given. Refuses a time in the past or more than 90 days away.
+    """
+    from fastapi import HTTPException
+    body = body or {}
+    now = datetime.now(timezone.utc)
+    value: Optional[datetime] = None
+    if body.get("resume_in_minutes") not in (None, ""):
+        try:
+            value = now + timedelta(minutes=int(body["resume_in_minutes"]))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=api_error("invalid_request", "'resume_in_minutes' must be a whole number."))
+    elif body.get("resume_at") not in (None, ""):
+        try:
+            value = datetime.fromisoformat(str(body["resume_at"]).replace("Z", "+00:00"))
+        except ValueError:
+            raise HTTPException(status_code=400, detail=api_error("invalid_request", "'resume_at' must be an ISO date and time."))
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        value = value.astimezone(timezone.utc)
+    if value is None:
+        return None
+    if value <= now:
+        raise HTTPException(status_code=400, detail=api_error("invalid_request", "The auto-resume time must be in the future."))
+    if value - now > timedelta(days=90):
+        raise HTTPException(status_code=400, detail=api_error("invalid_request", "The auto-resume time cannot be more than 90 days away."))
+    return value
+
+
+def hold_needs_approval(revert_at: Optional[datetime]) -> bool:
+    """
+    True when stopping or holding processing (a queue pause, a blackout window switched off) must go through a
+    change request: approval is on and the hold either has no end time or ends later than
+    PAUSE_UNAPPROVED_MAX_HOURS from now.
+    """
+    if not approval_required():
+        return False
+    if revert_at is None:
+        return True
+    when = revert_at if revert_at.tzinfo else revert_at.replace(tzinfo=timezone.utc)
+    return when - datetime.now(timezone.utc) > timedelta(hours=settings.PAUSE_UNAPPROVED_MAX_HOURS)
+
+
+def release_expired_holds(db=None) -> int:
+    """
+    Ends the pauses and switched-off windows whose auto-resume time has come (state_revert_at), each with a
+    version row, an audit event and an alert. Safe to call often and from several processes (the update names
+    the state it expects). Never raises. Returns how many were released.
+    """
+    from sqlalchemy import update as sql_update
+    from app.database import SessionLocal
+    from app.models import BatchQueue, MaintenanceWindow
+    from app.security import log_audit_event
+
+    own = db is None
+    session = SessionLocal() if own else db
+    released = 0
+    try:
+        now = utcnow()
+        for object_type, model, column, audit_action, what, label in (
+            ("queue", BatchQueue, "is_paused", "QUEUE_RESUMED", "Batch queue", "active"),
+            ("maintenance_window", MaintenanceWindow, "is_active", "MAINTENANCE_WINDOW_TOGGLED", "Blackout window", "ON"),
+        ):
+            spec = GOVERNED_TYPES.get(object_type)
+            if spec is None:
+                continue
+            wanted = False if column == "is_paused" else True
+            for rec in session.query(model).filter(model.state_revert_at.isnot(None), model.state_revert_at <= now).all():
+                before = spec.snapshot(session, rec)
+                rec_id, rec_name = rec.id, spec.display_name(rec)
+                state_now = bool(getattr(rec, column))
+                if state_now == wanted:
+                    rec.state_revert_at = None   # already back to normal by hand; just clear the stale timer
+                    session.commit()
+                    continue
+                claimed = session.execute(
+                    sql_update(model).where(model.id == rec_id, model.state_revert_at.isnot(None))
+                    .values(**{column: wanted, "state_revert_at": None})
+                ).rowcount
+                if not claimed:
+                    session.rollback()
+                    continue
+                session.expire(rec)
+                record_config_revision(
+                    session, object_type, rec_id, rec_name, "resumed", before=before, after=spec.snapshot(session, rec),
+                    author={"username": "system (auto-resume)"}, note="Auto-resume time reached.",
+                )
+                log_audit_event(
+                    session, None, audit_action, object_type, rec_name,
+                    "Auto-resume time reached; state returned to normal", commit=False,
+                    before={column: not wanted}, after={column: wanted}, actor_name="system (auto-resume)",
+                )
+                session.commit()
+                released += 1
+                if spec.after_commit is not None:
+                    try:
+                        spec.after_commit(rec)
+                    except Exception:  # pragma: no cover
+                        pass
+                state_change_alert(None, what, rec_name, label + " (auto-resume)", "Auto-resume time reached")
+    except Exception as exc:
+        try:
+            session.rollback()
+        except Exception:
+            pass
+        logger.error("Releasing expired pauses failed: %s", exc)
+    finally:
+        if own:
+            session.close()
+    return released
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -673,9 +793,56 @@ def housekeeping(db, force: bool = False) -> Dict[str, int]:
         ).limit(500).all():
             redact_request(req, "system (retention)")
             reduced += 1
-    if expired or reduced:
+    purged = purge_old_text(db, now)
+    if expired or reduced or purged:
         db.commit()
-    return {"expired": expired, "reduced": reduced}
+    return {"expired": expired, "reduced": reduced, "purged": purged}
+
+
+def purge_old_text(db, now: Optional[datetime] = None, limit: int = 500) -> int:
+    """
+    Retention for the clear text kept in change history (JOB_VERSION_TEXT_RETENTION_DAYS): decided change
+    requests and superseded job versions older than the limit are reduced to hashes and lengths, the same
+    reduction an administrator can ask for by hand. The current version of an existing job is kept in clear
+    (it is what a restore needs). Leaves one audit row for each batch. The caller commits.
+    """
+    days = settings.JOB_VERSION_TEXT_RETENTION_DAYS
+    if days <= 0:
+        return 0
+    now = now or utcnow()
+    cutoff = now - timedelta(days=days)
+    reqs = 0
+    for req in db.query(JobChangeRequest).filter(
+        JobChangeRequest.status != "pending", JobChangeRequest.redacted_at.is_(None),
+        JobChangeRequest.decided_at.isnot(None), JobChangeRequest.decided_at < cutoff,
+    ).limit(limit).all():
+        redact_request(req, "system (retention)")
+        reqs += 1
+    from sqlalchemy import func
+    keep_ids = {
+        row[0] for row in db.query(func.max(JobRevision.id))
+        .filter(JobRevision.job_id.in_(db.query(Job.id))).group_by(JobRevision.job_id).all()
+    }
+    revs = 0
+    for rev in db.query(JobRevision).filter(
+        JobRevision.redacted_at.is_(None), JobRevision.created_at < cutoff,
+    ).order_by(JobRevision.id.asc()).limit(limit + len(keep_ids)).all():
+        if rev.id in keep_ids:
+            continue
+        if revs >= limit:
+            break
+        rev.snapshot = redact_text_fields(rev.snapshot)
+        rev.redacted_at = now
+        rev.redacted_by = "system (retention)"
+        revs += 1
+    if reqs or revs:
+        from app.security import log_audit_event
+        log_audit_event(
+            db, None, "CHANGE_TEXT_RETENTION_PURGE", "job_change", None,
+            json.dumps({"change_requests": reqs, "job_versions": revs, "retention_days": days}),
+            commit=False, actor_name="system (retention)",
+        )
+    return reqs + revs
 
 
 def request_age_problem(req: JobChangeRequest) -> Optional[str]:

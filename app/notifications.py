@@ -116,6 +116,22 @@ def resolve_alert_recipients(
     return [], None
 
 
+def alert_delivery_problems(db=None) -> List[str]:
+    """
+    Why alerts (failures, missed runs, security events) could not reach anyone, for a production server where
+    alerting is switched on: no mail server configured, or no address to send to when a job or folder has none
+    (neither SMTP_FALLBACK_TO nor SECURITY_ALERT_TO). Empty when alerting is off or everything is in place.
+    """
+    if not settings.SMTP_ENABLED:
+        return []
+    problems: List[str] = []
+    if not is_smtp_ready(db):
+        problems.append("Alerts are enabled (SMTP_ENABLED) but no mail server is configured (SMTP_HOST or the SMTP_RELAY credential), so no alert e-mail can be sent.")
+    if not settings.SMTP_FALLBACK_TO and not settings.SECURITY_ALERT_TO:
+        problems.append("Alerts are enabled but there is no system recipient (SMTP_FALLBACK_TO, SECURITY_ALERT_TO): a job or Client Folder without its own alert address alerts nobody.")
+    return problems
+
+
 def resolve_sms_recipients(
     job_alert_sms: Optional[str],
     customer_alert_sms: Optional[str],
