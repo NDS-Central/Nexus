@@ -118,7 +118,10 @@ def test_revision_chain_and_retention(client, admin):
     settings.JOB_VERSION_TEXT_RETENTION_DAYS = 0
 
     # tamper with a version's author: reported
+    # (the write-once trigger refuses this; a database owner who drops it is exactly what the chain still catches)
+    from app.database import drop_revision_write_once
     with engine.begin() as conn:
+        drop_revision_write_once(conn)
         conn.execute(text("UPDATE job_revisions SET author = 'mallory' WHERE id = :i"), {"i": ids[0]})
     result = audit.verify_audit_chain(full=True)
     check("C136: an edited job version is reported as a break",

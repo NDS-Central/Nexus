@@ -528,6 +528,77 @@ def _upgrade_legacy_vault_encryption() -> None:
 _AUTOINCREMENT_TABLES = ("customers", "jobs", "job_runs", "batch_queues", "holiday_calendars", "credentials")
 
 
+# job_revisions is write-once (C136): rows are never deleted, and only the text-reduction columns (snapshot,
+# redacted_at, redacted_by) may change after insert. The chain columns may be set once, when the row is sealed.
+# This is enforced by the database itself, so a bug in application code or an UPDATE from a job script that
+# holds the app's login is refused. It is not a defence against a database owner, who can drop the trigger:
+# the INSERT/SELECT-only role in the deployment guides is what closes that.
+_REVISION_FIXED_COLUMNS = (
+    "id", "job_id", "job_name", "customer_id", "version", "action", "changed_fields", "definition_sha256",
+    "author", "author_id", "auth_method", "approved_by", "approved_by_id", "approver_auth_method",
+    "change_request_id", "note", "created_at",
+)
+_REVISION_CHAIN_COLUMNS = ("chain_index", "prev_hash", "row_hash", "chain_keyed")
+_REVISION_REFUSAL = "job_revisions is write-once: only snapshot text may be reduced"
+
+
+def drop_revision_write_once(conn) -> None:
+    if settings.is_postgres:
+        if sa_inspect(conn).has_table("job_revisions"):
+            conn.exec_driver_sql("DROP TRIGGER IF EXISTS trg_job_revisions_write_once ON job_revisions")
+    else:
+        conn.exec_driver_sql("DROP TRIGGER IF EXISTS trg_job_revisions_no_update")
+        conn.exec_driver_sql("DROP TRIGGER IF EXISTS trg_job_revisions_no_delete")
+
+
+def ensure_revision_write_once(conn) -> None:
+    """(Re)creates the write-once guard on job_revisions. Idempotent; runs on every start after migrations."""
+    if not sa_inspect(conn).has_table("job_revisions"):
+        return
+    if settings.is_postgres:
+        # Creating a trigger needs the table's owner. A server that runs under a restricted role (see the
+        # append-only role in the deployment guides) leaves this to the owner's upgrade run, and only checks.
+        if conn.exec_driver_sql(
+            "SELECT 1 FROM pg_trigger WHERE tgname = 'trg_job_revisions_write_once' AND NOT tgisinternal"
+        ).first():
+            return
+        fixed_old = ", ".join(f"OLD.{c}" for c in _REVISION_FIXED_COLUMNS)
+        fixed_new = ", ".join(f"NEW.{c}" for c in _REVISION_FIXED_COLUMNS)
+        chain_old = ", ".join(f"OLD.{c}" for c in _REVISION_CHAIN_COLUMNS)
+        chain_new = ", ".join(f"NEW.{c}" for c in _REVISION_CHAIN_COLUMNS)
+        conn.exec_driver_sql(f"""
+CREATE OR REPLACE FUNCTION job_revisions_write_once() RETURNS trigger AS $fn$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION '{_REVISION_REFUSAL} (delete refused)';
+  END IF;
+  IF ROW({fixed_old}) IS DISTINCT FROM ROW({fixed_new})
+     OR (OLD.chain_index IS NOT NULL AND ROW({chain_old}) IS DISTINCT FROM ROW({chain_new})) THEN
+    RAISE EXCEPTION '{_REVISION_REFUSAL} (update refused)';
+  END IF;
+  RETURN NEW;
+END
+$fn$ LANGUAGE plpgsql""")
+        conn.exec_driver_sql("DROP TRIGGER IF EXISTS trg_job_revisions_write_once ON job_revisions")
+        conn.exec_driver_sql(
+            "CREATE TRIGGER trg_job_revisions_write_once BEFORE UPDATE OR DELETE ON job_revisions "
+            "FOR EACH ROW EXECUTE FUNCTION job_revisions_write_once()"
+        )
+        return
+    changed_fixed = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _REVISION_FIXED_COLUMNS)
+    changed_chain = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _REVISION_CHAIN_COLUMNS)
+    drop_revision_write_once(conn)
+    conn.exec_driver_sql(
+        "CREATE TRIGGER trg_job_revisions_no_update BEFORE UPDATE ON job_revisions "
+        f"WHEN {changed_fixed} OR (OLD.chain_index IS NOT NULL AND ({changed_chain})) "
+        f"BEGIN SELECT RAISE(ABORT, '{_REVISION_REFUSAL} (update refused)'); END"
+    )
+    conn.exec_driver_sql(
+        "CREATE TRIGGER trg_job_revisions_no_delete BEFORE DELETE ON job_revisions "
+        f"BEGIN SELECT RAISE(ABORT, '{_REVISION_REFUSAL} (delete refused)'); END"
+    )
+
+
 def dedupe_job_revisions(conn) -> int:
     """
     Makes (job_id, version) unique in job_revisions so the unique index can be created on an existing database.
@@ -542,6 +613,8 @@ def dedupe_job_revisions(conn) -> int:
         "SELECT job_id, version FROM job_revisions GROUP BY job_id, version HAVING COUNT(*) > 1"
     ).fetchall()
     changed = 0
+    if groups:
+        drop_revision_write_once(conn)   # the one repair that must rewrite old rows; init_db re-creates the guard
     for job_id, version in groups:
         top = conn.exec_driver_sql(
             f"SELECT MAX(version) FROM job_revisions WHERE job_id = {ph}", (job_id,)
@@ -770,6 +843,15 @@ def init_db() -> None:
             for change in sync_schema_with_models(conn):
                 logger.info("Schema upgrade: %s", change)
             conn.commit()
+
+        # The write-once guard goes on last: the repairs above (and the table rebuilds) legitimately rewrite rows.
+        try:
+            with engine.connect() as conn:
+                ensure_revision_write_once(conn)
+                conn.commit()
+        except Exception as exc:
+            logger.warning("Could not create the write-once guard on job_revisions (a restricted database role "
+                           "cannot; run the server once as the table owner): %s", exc)
 
         _check_and_record_schema_version()
         _seed_defaults()
