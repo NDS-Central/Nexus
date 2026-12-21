@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 from typing import Any, Dict, List, Optional, Set
+from fastapi.exceptions import RequestValidationError
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func
 from sqlalchemy.orm import Session, defer
@@ -32,6 +33,12 @@ _JOB_AUDIT_SKIP = (
 )
 
 _JOB_REQUIRED_COLUMNS = tuple(c.name for c in Job.__table__.columns if not c.nullable and c.name != "id")
+
+def _field_error(field: str, message: str, value=None) -> RequestValidationError:
+    """A field problem found after schema validation, in the same 422 shape Pydantic uses (a list of objects with
+    type, loc, msg and input), so clients parse one error format."""
+    return RequestValidationError([{"type": "value_error", "loc": ("body", field), "msg": message, "input": value}])
+
 
 router = APIRouter(prefix="/api/jobs", tags=["Jobs"])
 
@@ -431,11 +438,11 @@ def apply_job_update(db: Session, job: Job, update_data: dict, scope_principal: 
         if merged_type is not None:
             merged_type = merged_type.lower().strip()
             if merged_type not in {"cron", "interval", "daily", "file_watch", "manual"}:
-                raise HTTPException(status_code=422, detail="schedule_type must be one of cron, interval, daily, file_watch, manual.")
+                raise _field_error("schedule_type", "schedule_type must be one of cron, interval, daily, file_watch, manual.", merged_type)
             update_data["schedule_type"] = merged_type
         sched_err = validate_schedule(merged_type, merged_value)
         if sched_err:
-            raise HTTPException(status_code=422, detail=sched_err)
+            raise _field_error("schedule_value", sched_err, merged_value)
 
     # An explicit null for a column that cannot be empty means "leave it as it is", not "clear it".
     for required in _JOB_REQUIRED_COLUMNS:

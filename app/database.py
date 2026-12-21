@@ -525,6 +525,112 @@ def _upgrade_legacy_vault_encryption() -> None:
         logger.warning(f"{skipped_count} Vault credential(s) need password re-entry/rotation under the current master key.")
 
 
+_AUTOINCREMENT_TABLES = ("customers", "jobs", "job_runs", "batch_queues", "holiday_calendars", "credentials")
+
+
+def dedupe_job_revisions(conn) -> int:
+    """
+    Makes (job_id, version) unique in job_revisions so the unique index can be created on an existing database.
+    Duplicates come from reused job ids (an older job and a newer one with the same id) or from two writers
+    saving at once. The newest row (highest id) keeps its version; each older duplicate is renumbered above the
+    job's highest version, with the original recorded in its note. Returns the number of rows renumbered.
+    """
+    if not sa_inspect(conn).has_table("job_revisions"):
+        return 0
+    ph = "%s" if settings.is_postgres else "?"
+    groups = conn.exec_driver_sql(
+        "SELECT job_id, version FROM job_revisions GROUP BY job_id, version HAVING COUNT(*) > 1"
+    ).fetchall()
+    changed = 0
+    for job_id, version in groups:
+        top = conn.exec_driver_sql(
+            f"SELECT MAX(version) FROM job_revisions WHERE job_id = {ph}", (job_id,)
+        ).scalar() or version
+        rows = conn.exec_driver_sql(
+            f"SELECT id, note FROM job_revisions WHERE job_id = {ph} AND version = {ph} ORDER BY id ASC",
+            (job_id, version),
+        ).fetchall()
+        for row_id, note in rows[:-1]:
+            top += 1
+            new_note = ((note or "") + f" [version renumbered from {version}: duplicate of a later row]").strip()[:500]
+            conn.exec_driver_sql(
+                f"UPDATE job_revisions SET version = {ph}, note = {ph} WHERE id = {ph}", (top, new_note, row_id)
+            )
+            changed += 1
+    return changed
+
+
+def rebuild_tables_with_autoincrement() -> List[str]:
+    """
+    SQLite only: gives existing tables AUTOINCREMENT so the id of a deleted row is never handed to a new one
+    (a new job would otherwise inherit the old job's chain links, a new client folder its scoped users).
+    create_all() cannot alter a table, so each table is rebuilt: renamed aside, recreated from the model, rows
+    copied with their ids, old table dropped, all in one transaction. A table with columns the model does not
+    know is left alone rather than losing data. Returns the tables rebuilt.
+    """
+    if settings.is_postgres:
+        return []
+    from sqlalchemy.dialects import sqlite as sqlite_dialect
+    from sqlalchemy.schema import CreateIndex, CreateTable
+    dialect = sqlite_dialect.dialect()
+    rebuilt: List[str] = []
+    raw = engine.raw_connection()
+    try:
+        dbapi = raw.driver_connection
+        dbapi.isolation_level = None  # manual BEGIN/COMMIT so the PRAGMAs below take effect
+        cur = dbapi.cursor()
+        cur.execute("PRAGMA foreign_keys=OFF")
+        cur.execute("PRAGMA legacy_alter_table=ON")
+        try:
+            for name in _AUTOINCREMENT_TABLES:
+                table = Base.metadata.tables.get(name)
+                if table is None:
+                    continue
+                row = cur.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+                if not row or not row[0] or "AUTOINCREMENT" in row[0].upper():
+                    continue
+                old_cols = [r[1] for r in cur.execute(f'PRAGMA table_info("{name}")').fetchall()]
+                model_cols = {c.name for c in table.columns}
+                if any(c not in model_cols for c in old_cols):
+                    logger.warning("Not rebuilding %s for AUTOINCREMENT: it has columns this release does not know.", name)
+                    continue
+                index_names = [r[0] for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (name,)
+                ).fetchall()]
+                try:
+                    cur.execute("BEGIN")
+                    cur.execute(f'ALTER TABLE "{name}" RENAME TO "{name}__old"')
+                    for idx in index_names:
+                        cur.execute(f'DROP INDEX IF EXISTS "{idx}"')
+                    cur.execute(str(CreateTable(table).compile(dialect=dialect)))
+                    cols = ", ".join(f'"{c}"' for c in old_cols)
+                    cur.execute(f'INSERT INTO "{name}" ({cols}) SELECT {cols} FROM "{name}__old"')
+                    cur.execute(f'DROP TABLE "{name}__old"')
+                    for index in table.indexes:
+                        cur.execute(str(CreateIndex(index).compile(dialect=dialect)))
+                    cur.execute("COMMIT")
+                    rebuilt.append(name)
+                except Exception as exc:
+                    logger.error("Could not rebuild %s with AUTOINCREMENT (left as it was): %s", name, exc)
+                    try:
+                        cur.execute("ROLLBACK")
+                    except Exception:
+                        pass
+        finally:
+            cur.execute("PRAGMA legacy_alter_table=OFF")
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.close()
+    finally:
+        # The connection goes back to the pool: leaving it in autocommit mode made every later rollback on it a
+        # silent no-op (a change request's validation run stayed committed).
+        try:
+            raw.driver_connection.isolation_level = ""
+        except Exception:
+            pass
+        raw.close()
+    return rebuilt
+
+
 def init_db() -> None:
     """Initialize database schemas/tables, apply automatic column migrations, and seed defaults."""
     try:
@@ -649,6 +755,14 @@ def init_db() -> None:
             )
             conn.exec_driver_sql("UPDATE jobs SET version = 1 WHERE version IS NULL")
             conn.commit()
+
+        for table_name in rebuild_tables_with_autoincrement():
+            logger.info("Schema upgrade: rebuilt %s with AUTOINCREMENT (ids are no longer reused)", table_name)
+        with engine.connect() as conn:
+            renumbered = dedupe_job_revisions(conn)
+            conn.commit()
+            if renumbered:
+                logger.warning("Schema upgrade: renumbered %d duplicate job_revisions row(s) so (job_id, version) is unique", renumbered)
 
         # The lists above are the columns older releases added by hand. From here on a new column only has to
         # be added to its model: this adds it, and stops the start if the database still does not match.

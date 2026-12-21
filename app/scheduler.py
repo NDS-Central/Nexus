@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional, Set, Dict, Tuple, List, Any
 from urllib.parse import urlsplit
 from croniter import croniter
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import defer
 
 from app.config import settings
@@ -1347,6 +1347,11 @@ class JobSchedulerEngine:
                     extra()
         except Exception as exc:
             logger.error(f"Audit chain sealing failed: {exc}")
+        try:
+            from app import job_versions
+            job_versions.release_expired_holds()   # queues / blackout windows whose auto-resume time has come
+        except Exception as exc:
+            logger.error(f"Releasing expired pauses failed: {exc}")
 
     @staticmethod
     def _verification_pass() -> None:
@@ -2544,11 +2549,13 @@ class JobSchedulerEngine:
 
             # 4. Substitute Variables into Script Path, Arguments, Working Dir & Inline Code
             if not settings.JOB_ALLOW_SECRETS_IN_ARGUMENTS:
-                for label, text_value in (("arguments", job.arguments), ("script path", job.script_path)):
+                for label, text_value in (("arguments", job.arguments), ("script path", job.script_path),
+                                          ("inline script content", job.script_content)):
                     if text_value and _CRED_SECRET_PLACEHOLDER.search(text_value):
                         raise RunRefused(
                             f"This job puts a vault secret into its {label} ({{{{CRED:...:secret}}}}). A value there "
-                            "ends up on a command line, where process listings and audit tools record it. The run was "
+                            "ends up on a command line or in a clear-text script file, where process listings, audit tools and "
+                            "other job accounts can read it. The run was "
                             "not started. Read the secret in the script from the NEXUS_CRED_<NAME>_SECRET environment "
                             "variable instead (or set JOB_ALLOW_SECRETS_IN_ARGUMENTS=true to allow it)."
                         )
@@ -2687,7 +2694,28 @@ class JobSchedulerEngine:
             src_file.unlink()
             logger.info(f"Deleted triggered file: {src_file}")
 
-    def _sync_live_output(self, run_record_id: int, snap: Optional[Dict[str, Any]]) -> Optional[str]:
+    @staticmethod
+    def _live_output_update(snap: Dict[str, Any], cursor: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """
+        The column updates that bring the stored output up to `snap`. With a cursor (what the previous sync wrote)
+        only the new text is appended, so a long run no longer rewrites megabytes every few seconds. When the
+        buffer no longer starts with what was stored (it was trimmed, or earlier text changed), the column is
+        rewritten whole, which is always correct. The cursor is updated to match what these updates will store.
+        """
+        updates: Dict[str, Any] = {}
+        for key, column in (("stdout", JobRun.stdout), ("stderr", JobRun.stderr)):
+            text = snap[key] or ""
+            prev = cursor.get(key) if cursor is not None else None
+            if prev is not None and len(text) >= prev[0] and (prev[0] == 0 or text[max(0, prev[0] - len(prev[1])):prev[0]] == prev[1]):
+                if len(text) > prev[0]:
+                    updates[key] = func.coalesce(column, "") + text[prev[0]:]
+            else:
+                updates[key] = text
+            if cursor is not None:
+                cursor[key] = (len(text), text[-64:])
+        return updates
+
+    def _sync_live_output(self, run_record_id: int, snap: Optional[Dict[str, Any]], cursor: Optional[Dict[str, Any]] = None) -> Optional[str]:
         """Stores the output so far and returns who asked for a stop on another instance, if anyone. Worker thread."""
         me = self.instance_id
         with get_db_context() as db:
@@ -2697,9 +2725,11 @@ class JobSchedulerEngine:
             if row is None or row[0] != "running" or (row[1] and row[1] != me):
                 return None
             if snap is not None:
-                db.query(JobRun).filter(JobRun.id == run_record_id, JobRun.status == "running").update(
-                    {"stdout": snap["stdout"], "stderr": snap["stderr"]}, synchronize_session=False
-                )
+                updates = self._live_output_update(snap, cursor)
+                if updates:
+                    db.query(JobRun).filter(JobRun.id == run_record_id, JobRun.status == "running").update(
+                        updates, synchronize_session=False
+                    )
             return (row[3] or "operator") if row[2] is not None else None
 
     async def _execute_claimed_job(self, run_record_id: int, job_id: int, queue_id: int):
@@ -2725,6 +2755,7 @@ class JobSchedulerEngine:
             # 6. Execute locally or remotely with live streaming capture
             async def _periodic_live_db_sync():
                 last_synced_seq = -1
+                output_cursor: Dict[str, Any] = {}
                 sync_delay = 1.5
                 stop_passed_on = False
                 while True:
@@ -2732,15 +2763,16 @@ class JobSchedulerEngine:
                     snap = get_live_run_snapshot(run_record_id)
                     if not snap or not snap.get("is_live"):
                         break
-                    # Each sync rewrites the whole stored output, so do it less often as it grows.
+                    # Output is appended, but a rewrite is still possible (trimmed buffer), so back off as it grows.
                     stored_chars = len(snap["stdout"]) + len(snap["stderr"])
                     sync_delay = 1.5 if stored_chars < 200_000 else (5.0 if stored_chars < 1_000_000 else 15.0)
                     changed = snap["seq"] != last_synced_seq
                     last_synced_seq = snap["seq"]
                     try:
-                        asked_by = await asyncio.to_thread(self._sync_live_output, run_record_id, snap if changed else None)
+                        asked_by = await asyncio.to_thread(self._sync_live_output, run_record_id, snap if changed else None, output_cursor)
                     except Exception as sync_err:
                         logger.debug(f"Live output sync for run {run_record_id} failed: {sync_err}")
+                        output_cursor.clear()  # what was stored is unknown now: rewrite whole next time
                         continue
                     if asked_by and not stop_passed_on:
                         # A stop that reached a standby instance: this instance owns the run, so it stops it.

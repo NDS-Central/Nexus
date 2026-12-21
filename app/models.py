@@ -184,6 +184,8 @@ class AuditLog(Base):
 class Credential(Base):
     """Encrypted Credential Vault for Domain Accounts, FTP/SFTP Sites, File Encryption Keys, and Secrets."""
     __tablename__ = "credentials"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), unique=True, nullable=False, index=True)
@@ -217,6 +219,8 @@ class Credential(Base):
 class BatchQueue(Base):
     """Named execution queues supporting single-threaded (serial FIFO) and multi-threaded concurrency."""
     __tablename__ = "batch_queues"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), unique=True, nullable=False, index=True)
@@ -224,12 +228,16 @@ class BatchQueue(Base):
     # 1 = strict single-threaded FIFO queue; >1 = multi-threaded concurrent limit
     max_concurrency = Column(Integer, nullable=False, default=1)
     is_paused = Column(Boolean, default=False, nullable=False)
+    # When set while paused, the queue resumes by itself at this time (see job_versions.release_expired_holds).
+    state_revert_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class HolidayCalendar(Base):
     """Named holiday calendars (e.g. US Federal & Business Holidays) that jobs can optionally observe."""
     __tablename__ = "holiday_calendars"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), unique=True, nullable=False, index=True)
@@ -274,6 +282,8 @@ class MaintenanceWindow(Base):
     # behavior: "hold" (defer queued/due runs cleanly until window ends) or "skip" (log blackout_skipped)
     behavior = Column(String(20), nullable=False, default="hold")
     is_active = Column(Boolean, default=True, nullable=False)
+    # When set while the window is switched off, it switches itself back on at this time.
+    state_revert_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -318,6 +328,8 @@ class GlobalVariable(Base):
 class Customer(Base):
     """Customer Job Folders (plus built-in 'Generic / Internal Support' folder) with inheritable defaults."""
     __tablename__ = "customers"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(120), unique=True, nullable=False, index=True)
@@ -359,6 +371,8 @@ class Customer(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     # Counts definition changes; each value has a row in job_revisions.
@@ -521,6 +535,11 @@ class JobRevision(Base):
     and who approved it. No foreign key to jobs on purpose, so the history of a deleted job is kept.
     """
     __tablename__ = "job_revisions"
+    # One row per (job, version). A duplicate from a concurrent save or approval is refused by the database.
+    __table_args__ = (
+        sa_schema.Index("ux_job_revisions_job_version", "job_id", "version", unique=True),
+        {"sqlite_autoincrement": True},
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     job_id = Column(Integer, nullable=False, index=True)
@@ -543,6 +562,13 @@ class JobRevision(Base):
     # Set when an administrator has removed the text of possibly secret fields from this version (hashes stay).
     redacted_at = Column(DateTime(timezone=True), nullable=True)
     redacted_by = Column(String(120), nullable=True)
+    # Tamper evidence, the same scheme as the audit trail and run ledger (see app/audit.py REVISION_CHAIN). The
+    # snapshot text is not hashed (an administrator may redact it); the definition hash, author, approver and
+    # position are.
+    chain_index = Column(Integer, nullable=True, index=True)
+    prev_hash = Column(String(64), nullable=True)
+    row_hash = Column(String(64), nullable=True)
+    chain_keyed = Column(Boolean, nullable=True)
 
 
 class ConfigRevision(Base):
@@ -672,6 +698,8 @@ class RunLedger(Base):
 
 class JobRun(Base):
     __tablename__ = "job_runs"
+    # Never hand the id of a deleted row to a new one (SQLite otherwise reuses the highest id).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     job_id = Column(Integer, ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)

@@ -195,6 +195,22 @@ def _resolve_agent_secret() -> str:
     return raw if raw not in INSECURE_PLACEHOLDERS and len(raw) >= 16 else ""
 
 
+def _job_run_as_required() -> bool:
+    """
+    JOB_RUN_AS_REQUIRED, with one platform rule: on Cloud Run (K_SERVICE is set) the container has a single
+    identity, so a local job can read the vault master key, the database URL and the service account's token. Turning
+    the refusal off there therefore takes a SECOND, separate acknowledgment (LOCAL_JOBS_NO_ISOLATION_ACK=true); with
+    JOB_RUN_AS_REQUIRED=false alone the refusal stays on. The supported path is a worker with its own identity: a
+    remote_agent / remote_ssh / remote_winrm target (see gcp/README.md).
+    """
+    wanted = env_bool("JOB_RUN_AS_REQUIRED", IS_PRODUCTION)
+    if wanted:
+        return True
+    if os.getenv("K_SERVICE", "").strip() and not env_bool("LOCAL_JOBS_NO_ISOLATION_ACK", False):
+        return True
+    return False
+
+
 class Settings:
     # Project & Server
     APP_NAME: str = os.getenv("APP_NAME", "NexusOrchestrator")
@@ -294,6 +310,10 @@ class Settings:
     # address a job author made up. AGENT_ALLOW_UNLISTED_HOSTS=true restores "any host, shared secret".
     AGENT_ALLOWED_HOSTS: str = os.getenv("AGENT_ALLOWED_HOSTS", "").strip()
     AGENT_ALLOW_UNLISTED_HOSTS: bool = env_bool("AGENT_ALLOW_UNLISTED_HOSTS", False)
+    # On the primary: may one fleet-wide AGENT_SHARED_SECRET stand in for an agent that has no entry of its own in
+    # AGENT_SECRETS? Off by default in production (every agent then needs its own secret, so one agent's .env
+    # cannot call the others); on elsewhere so existing set-ups keep working. Set true to accept the risk.
+    AGENT_ALLOW_SHARED_SECRET: bool = env_bool("AGENT_ALLOW_SHARED_SECRET", not IS_PRODUCTION)
     # On an agent: the names the primary may address this agent by (comma-separated), in addition to the
     # machine's own host name and addresses. A request signed for any other name is refused, so a request
     # captured on its way to one agent cannot be replayed to another that shares the secret.
@@ -328,6 +348,10 @@ class Settings:
     API_KEY_ALLOW_ADMIN_ROLE: bool = env_bool("API_KEY_ALLOW_ADMIN_ROLE", False)
     # A session left unused for this many minutes ends (0 = no idle limit). The console's own background
     # refresh does not count as use.
+    # A session of a directory (Active Directory / OIDC) account ends after this many minutes whatever its activity,
+    # so the person signs in again and the directory is asked again (disabled or removed from the mapped group =
+    # no access). 0 = no limit. Local accounts are not affected.
+    DIRECTORY_SESSION_MAX_MINUTES: int = env_int("DIRECTORY_SESSION_MAX_MINUTES", 60 if IS_PRODUCTION else 0, 0, 1440)
     SESSION_IDLE_TIMEOUT_MINUTES: int = env_int("SESSION_IDLE_TIMEOUT_MINUTES", 30, 0, 1440)
     # Failed sign-ins for one account from ANY address before the account itself is locked for
     # LOGIN_LOCKOUT_SECONDS (0 = no per-account lock; the per-address limits still apply).
@@ -383,7 +407,10 @@ class Settings:
     # Production profile: with APP_ENV=production these controls are ON unless the setting says otherwise in
     # so many words (JOB_RUN_AS_REQUIRED=false, JOB_ENV_MODE=inherit, JOB_CHANGE_APPROVAL_REQUIRED=false). The
     # values in force are logged and written to the audit trail at every start.
-    JOB_RUN_AS_REQUIRED: bool = env_bool("JOB_RUN_AS_REQUIRED", IS_PRODUCTION)
+    JOB_RUN_AS_REQUIRED: bool = _job_run_as_required()
+    # True when this is Cloud Run and the operator has acknowledged, in so many words, that local jobs run with the
+    # server's own identity there. Shown in the isolation report as a critical finding.
+    LOCAL_JOBS_NO_ISOLATION_ACK: bool = env_bool("LOCAL_JOBS_NO_ISOLATION_ACK", False)
     JOB_ENV_MODE: str = (os.getenv("JOB_ENV_MODE", "").strip().lower() or ("allowlist" if IS_PRODUCTION else "inherit"))
     JOB_ENV_ALLOW: str = os.getenv("JOB_ENV_ALLOW", "").strip()
     JOB_SCRIPT_ROOTS: str = os.getenv("JOB_SCRIPT_ROOTS", "").strip()
@@ -423,6 +450,10 @@ class Settings:
     # effect only after a different person with the approve_jobs permission approves it. Set in the environment
     # on purpose, so it cannot be switched off from the console by the people it applies to.
     JOB_CHANGE_APPROVAL_REQUIRED: bool = env_bool("JOB_CHANGE_APPROVAL_REQUIRED", IS_PRODUCTION)
+    # May the admin role approve job changes? Off in production: an administrator who can create users and API keys
+    # could approve their own change through a second account, so approval belongs to the job_approver role (create
+    # at least one such user). Elsewhere it stays on so a single-administrator test install can still work.
+    ADMIN_CAN_APPROVE_JOBS: bool = env_bool("ADMIN_CAN_APPROVE_JOBS", not IS_PRODUCTION)
     # A change request not decided within this many days can no longer be approved (0 = no limit).
     JOB_CHANGE_REQUEST_MAX_AGE_DAYS: int = env_int("JOB_CHANGE_REQUEST_MAX_AGE_DAYS", 30, 0, 3650)
     # An approver whose account or API key the requester created, re-enabled or reset within this many days
@@ -431,6 +462,14 @@ class Settings:
     # The text of scripts, arguments and variables in a rejected, withdrawn or superseded change request is
     # reduced to hashes after this many days (0 = kept).
     JOB_CHANGE_REJECTED_TEXT_DAYS: int = env_int("JOB_CHANGE_REJECTED_TEXT_DAYS", 30, 0, 3650)
+    # The clear text of scripts, arguments and variables in decided change requests and in job versions that
+    # are no longer the current one is reduced to hashes and lengths after this many days (0 = kept for ever).
+    # The hash of each version and its who/when/why stay. The current version of a job is never reduced.
+    JOB_VERSION_TEXT_RETENTION_DAYS: int = env_int("JOB_VERSION_TEXT_RETENTION_DAYS", 365, 0, 36500)
+    # With change approval on, pausing a queue or switching a blackout window off is an operator action only
+    # when it ends by itself within this many hours (an auto-resume time is given); an open-ended or longer
+    # one is saved as a change request for a second person (0 = always needs approval).
+    PAUSE_UNAPPROVED_MAX_HOURS: int = env_int("PAUSE_UNAPPROVED_MAX_HOURS", 24, 0, 8760)
     # Only one process may schedule against a database. The scheduler holds a lease row and renews it; any other
     # process stays on standby (web console and API only) and takes over after the lease has gone unrenewed for
     # this many seconds. Turn the lock off only for a throwaway test setup.

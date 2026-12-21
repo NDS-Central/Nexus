@@ -131,6 +131,11 @@ def control_warnings(controls: Dict[str, Any]) -> List[str]:
         found.append("Plain HTTP to the network is allowed (ALLOW_INSECURE_HTTP=true).")
     if not controls["security_alert_recipient_set"] and not settings.SMTP_FALLBACK_TO:
         found.append("Nobody is mailed about security events or jobs without an alert address (SECURITY_ALERT_TO, SMTP_FALLBACK_TO).")
+    try:
+        from app.notifications import alert_delivery_problems
+        found.extend(p for p in alert_delivery_problems() if "no system recipient" not in p)  # that case is the line above
+    except Exception:  # pragma: no cover
+        pass
     return found
 
 
@@ -300,15 +305,16 @@ if settings.CORS_ALLOWED_ORIGINS:
         allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Require-Auth", "X-Nexus-Background"],
     )
 
-# The UI uses inline event handlers and inline style attributes, so scripts and styles must allow
-# 'unsafe-inline': an HTML injection in the page would therefore still run as script, and every value written
-# into the page is escaped for that reason. What this policy does do: nothing is loaded from any other host
+# The UI has no inline script: handlers are data-action attributes dispatched by one delegated listener in
+# app.js, so script-src is 'self' only and an HTML injection cannot run as script. style-src still allows
+# 'unsafe-inline' (CSS only, no script execution; the static markup no longer uses style attributes, so it can
+# be tightened once checked in a browser); every value written into the page is escaped as well. What this policy does: nothing is loaded from any other host
 # (scripts, styles, fonts and images are all served from here), the page can only connect back to this
 # server (connect-src 'self' covers the same-origin WebSocket; it used to allow a WebSocket to ANY host),
 # and the page cannot be framed.
 _CONTENT_SECURITY_POLICY = "; ".join([
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline'",
+    "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
     "font-src 'self' data:",
     "img-src 'self' data: blob:",
@@ -639,6 +645,17 @@ def health_report() -> Tuple[Dict[str, Any], List[str]]:
     }
     if problems:
         body["problems"] = problems
+    # Things that do not make the server unhealthy but that an operator should fix (alerts with nowhere to go).
+    # Shown in production only, where an unattended failure matters; not a reason for a 503.
+    try:
+        if settings.is_production:
+            from app.notifications import alert_delivery_problems
+            with get_db_context() as db:
+                warnings = alert_delivery_problems(db)
+            if warnings:
+                body["warnings"] = warnings
+    except Exception:
+        pass
     return body, problems
 
 

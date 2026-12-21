@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
@@ -359,6 +360,20 @@ def _set_customer_pause(db: Session, principal: Principal, cust: Customer, pause
     before = customer_snapshot(db, cust)
     cust.is_paused = paused
     db.flush()
+    skipped_catchup = 0
+    if not paused:
+        # Jobs that came due while the folder was paused would otherwise look overdue and fire a catch-up run
+        # the moment it resumes. Move each to its next regular occurrence and say so in the audit entry.
+        from app.scheduler import calculate_job_next_run
+        now = datetime.now(timezone.utc)
+        for job in db.query(Job).filter(Job.customer_id == cust.id, Job.is_enabled == True).all():  # noqa: E712
+            if job.schedule_type not in ("cron", "interval", "daily") or job.next_run_at is None:
+                continue
+            due = job.next_run_at if job.next_run_at.tzinfo else job.next_run_at.replace(tzinfo=timezone.utc)
+            if due < now:
+                job.next_run_at = calculate_job_next_run(db, job)
+                skipped_catchup += 1
+        db.flush()
     after = customer_snapshot(db, cust)
     record_config_revision(
         db, "customer", cust.id, cust.name, "paused" if paused else "resumed",
@@ -366,7 +381,8 @@ def _set_customer_pause(db: Session, principal: Principal, cust: Customer, pause
     )
     log_audit_event(
         db, principal, "CUSTOMER_PAUSED" if paused else "CUSTOMER_RESUMED", "customer", cust.name,
-        f"Customer folder set to {'Paused' if paused else 'Active'}" + (f"; reason: {reason}" if reason else ""),
+        f"Customer folder set to {'Paused' if paused else 'Active'}" + (f"; reason: {reason}" if reason else "")
+        + (f"; {skipped_catchup} job(s) that came due while paused were moved to their next scheduled time (no catch-up run)" if skipped_catchup else ""),
         commit=False, before={"is_paused": not paused}, after={"is_paused": paused},
     )
     db.commit()
