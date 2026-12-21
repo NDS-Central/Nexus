@@ -363,8 +363,9 @@ To serve NexusOrchestrator on **`https://scheduler.yourcompany.com` (Port 443)**
 2. In `.env`, set `HOST=127.0.0.1` so Uvicorn listens only locally while IIS handles external TLS.
 3. In **IIS Manager**:
    - Open **Application Request Routing Cache** &rarr; *Server Proxy Settings* &rarr; check **Enable proxy**.
-   - Create an IIS Site bound to `https` (`443` or custom HTTPS port such as `8090`) with your server's FQDN SSL certificate.
+   - Create an IIS Site bound to `https` (`443` or custom HTTPS port such as `8090`) with your server's FQDN SSL certificate. **Give the site a folder of its own that holds only `web.config` (for example `C:\inetpub\nexus-proxy`). Do not use the install folder as the site's physical path.** The install folder is locked down to Administrators and the service account (section 3), so IIS cannot read a `web.config` there and answers every request with `HTTP 500.19 ... Cannot read configuration file due to insufficient permissions`. Opening the folder to IIS to make that error go away would also open `.env`, the vault key and the database to the IIS worker identity. The lock-down is re-applied by every installer and upgrade run, so a site that pointed at the install folder stops working the first time one of them runs.
    - Add an Inbound URL Rewrite Rule forwarding `(.*)` to `http://127.0.0.1:8080/{R:1}` (or `http://127.0.0.1:8091/{R:1}` if running behind custom ports).
+   - The proxy needs no certificate settings in Nexus: leave `SSL_CERTFILE` and `SSL_KEYFILE` out of `.env`. If they are set, the app serves TLS itself, and IIS (which forwards plain `http://127.0.0.1:<port>`) is answered with a dropped connection. Do not run `enable_https_windows.ps1` on a server that uses the proxy.
    - **Important:** When opening a custom HTTPS port in a browser (e.g. `:8090`), always include **`https://`** and the server's full FQDN (`https://server.domain.com:8090/`)—browsers default custom ports without `https://` to plain `http://`, which IIS `HTTP.sys` resets on an SSL-bound port.
 
 ---
