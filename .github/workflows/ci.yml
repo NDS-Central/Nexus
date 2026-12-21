@@ -131,11 +131,13 @@ jobs:
           docker run --rm --entrypoint python nexus-ci:${{ github.sha }} -c "import os; assert os.environ['AUTH_REQUIRED'] == 'true' and os.environ['APP_ENV'] == 'production'"
           test "$(docker inspect --format '{{json .Config.Cmd}}' nexus-ci:${{ github.sha }})" = '["python","run.py"]'
           test "$(docker inspect --format '{{.Config.User}}' nexus-ci:${{ github.sha }})" = 'nexus'
-      - name: Where the scanned packages live in the image
-        # Shows what the scan below sees, so a flagged package can be traced to whatever installed it.
+      - name: The image carries no package installer
+        # pip (and its vendored urllib3, msgpack and setuptools copies) is removed after the install; see gcp/Dockerfile.
         run: |
-          docker run --rm --entrypoint python nexus-ci:${{ github.sha }} -m pip list --format=freeze
-          docker run --rm --entrypoint sh nexus-ci:${{ github.sha }} -c "find / -xdev \( -iname 'msgpack*' -o -iname 'urllib3*' -o -iname 'setuptools*' \) -not -path '/proc/*' 2>/dev/null | head -40"
+          set -euo pipefail
+          if docker run --rm --entrypoint python nexus-ci:${{ github.sha }} -c "import pip" 2>/dev/null; then
+            echo "pip is still installed in the image" >&2; exit 1
+          fi
       - name: Vulnerability scan (fixable critical and high)
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 image \
