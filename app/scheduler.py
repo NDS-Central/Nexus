@@ -2595,10 +2595,25 @@ class JobSchedulerEngine:
                 pin = db.query(ScriptFilePin).filter(ScriptFilePin.job_id == job.id).first()
                 current = pin is not None and pin.job_version == job.version and pin.script_path == str(located_file)
                 if settings.JOB_CHANGE_APPROVAL_REQUIRED:
+                    if pin is None and settings.JOB_SCRIPT_PIN_ADOPT_UNPINNED and script_hash:
+                        # Upgrade escape hatch (JOB_SCRIPT_PIN_ADOPT_UNPINNED): a job approved before pinning existed
+                        # has no pin row; trust the file as it is now, once, and record that in the audit trail.
+                        pin = ScriptFilePin(job_id=job.id)
+                        db.add(pin)
+                        pin.job_version, pin.script_path, pin.sha256 = job.version, str(located_file), script_hash
+                        pin.source, pin.approved_by, pin.created_at = "adopted", None, datetime.now(timezone.utc)
+                        log_audit_event(
+                            db, None, "SCRIPT_PIN_ADOPTED", "job", str(job.id),
+                            f"Job '{job.name}' version {job.version} had no approved script-file fingerprint; the file "
+                            f"'{located_file}' (SHA-256 {script_hash}) was recorded as it is now (JOB_SCRIPT_PIN_ADOPT_UNPINNED).",
+                            commit=False,
+                        )
+                        current = True
                     if not current or not pin.sha256:
                         raise RunRefused(
                             "The script file has no approved fingerprint for this version of the job (JOB_SCRIPT_FILE_PIN). "
-                            "The run was not started. Have the job approved again (any approved change records the file as it is now)."
+                            "The run was not started. Have the job approved again (any approved change records the file as it is now), "
+                            "or, for jobs approved before the upgrade, set JOB_SCRIPT_PIN_ADOPT_UNPINNED=true for one pass."
                         )
                     expected_file_hash = pin.sha256
                 elif current and pin.sha256:

@@ -444,6 +444,12 @@ class Settings:
     # equals the one recorded when the current job version was approved; with approval off the version's first
     # run records it and later runs must match. Default on in production.
     JOB_SCRIPT_FILE_PIN: bool = env_bool("JOB_SCRIPT_FILE_PIN", IS_PRODUCTION)
+    # Upgrade escape hatch. A job that has no recorded file hash at all (it was last approved before pinning
+    # existed) is refused while change approval is on, until it is approved again. With this on, such a job's
+    # next run records the file as it is NOW as its approved hash (audited as SCRIPT_PIN_ADOPTED) and later runs
+    # must match. It applies only to jobs with no pin row, never to a job whose pin exists but does not match.
+    # Turn it on for the upgrade, let the jobs run once, then turn it off. Default off.
+    JOB_SCRIPT_PIN_ADOPT_UNPINNED: bool = env_bool("JOB_SCRIPT_PIN_ADOPT_UNPINNED", False)
     # SSH jobs. Host keys: "yes" refuses a server whose key is not already in the known-hosts file (add it
     # with ssh-keyscan after checking the fingerprint); "accept-new" trusts a server the first time it is seen.
     # Production defaults to yes. SSH_KNOWN_HOSTS_FILE names a managed file; empty = the service account's own.

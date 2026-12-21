@@ -223,6 +223,56 @@ def test_c24_script_pin(client, admin, carol, bob):
         refused = "no approved fingerprint" in str(exc)
     check("pin: with approval on, a version with no approved file hash is refused", refused)
 
+    # --- upgrade escape hatch: JOB_SCRIPT_PIN_ADOPT_UNPINNED lets a job with no pin row record its file once
+    script3 = Path(_TMP_DIR) / "adopt.py"
+    script3.write_text("print('adopt')\n", encoding="utf-8")
+    settings.JOB_CHANGE_APPROVAL_REQUIRED = False
+    r = client.post("/api/jobs", json={"name": "adopt-job", "script_type": "python", "script_path": str(script3),
+                                       "schedule_type": "manual"}, headers=admin)
+    adopt_id = r.json()["id"]
+    with get_db_context() as db:
+        db.query(ScriptFilePin).filter(ScriptFilePin.job_id == adopt_id).delete()
+        db.commit()
+    settings.JOB_CHANGE_APPROVAL_REQUIRED = True
+    check("pin: the escape hatch is off by default", settings.JOB_SCRIPT_PIN_ADOPT_UNPINNED is False)
+    try:
+        _prepare(adopt_id)
+        refused = False
+    except RunRefused:
+        refused = True
+    check("pin: with the escape hatch off an unpinned job is refused", refused)
+    settings.JOB_SCRIPT_PIN_ADOPT_UNPINNED = True
+    h3 = hashlib.sha256(script3.read_bytes()).hexdigest()
+    adopted = _prepare(adopt_id)
+    check("pin: with the escape hatch on the unpinned job runs and its file is recorded",
+          adopted is not None and adopted.get("expected_script_sha256") == h3)
+    with get_db_context() as db:
+        pin = db.query(ScriptFilePin).filter(ScriptFilePin.job_id == adopt_id).first()
+        check("pin: the adopted pin says so", pin is not None and pin.source == "adopted" and pin.sha256 == h3)
+        from app.models import AuditLog
+        row = db.query(AuditLog).filter(AuditLog.action == "SCRIPT_PIN_ADOPTED").first()
+        check("pin: adoption is audited", row is not None)
+    script3.write_text("print('changed after adoption')\n", encoding="utf-8")
+    try:
+        _prepare(adopt_id)
+        refused = False
+    except RunRefused:
+        refused = True
+    check("pin: after adoption a changed file is refused even with the escape hatch on", refused)
+    # a job whose pin exists but is for another version is NOT adopted
+    with get_db_context() as db:
+        pin = db.query(ScriptFilePin).filter(ScriptFilePin.job_id == adopt_id).first()
+        pin.job_version = pin.job_version + 5
+        db.commit()
+    script3.write_text("print('adopt')\n", encoding="utf-8")
+    try:
+        _prepare(adopt_id)
+        refused = False
+    except RunRefused:
+        refused = True
+    check("pin: the escape hatch never overrides an existing pin that does not match", refused)
+    settings.JOB_SCRIPT_PIN_ADOPT_UNPINNED = False
+
     # --- approval off: the version's first run records the hash, later runs must match
     settings.JOB_CHANGE_APPROVAL_REQUIRED = False
     first = _prepare(other_id)
