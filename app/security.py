@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings, normalize_origin
 from app.database import get_db
-from app import sign_in
+from app import sign_in, directory_auth
 from app.directory_auth import (  # noqa: F401  (re-exported)
     DirectoryResult, authenticate_active_directory, allowed_ad_domains, account_key,
 )
@@ -486,6 +486,64 @@ _PASSWORD_CHANGE_PATHS = ("/api/auth/me", "/api/auth/change-password", "/api/aut
 BACKGROUND_HEADER = "X-Nexus-Background"
 
 
+_directory_recheck_cache: Dict[int, Tuple[float, object]] = {}
+_directory_recheck_lock = threading.Lock()
+_UNREACHABLE_RETRY_SECONDS = 60
+
+
+def _live_directory_check(db: Session, user, payload: dict) -> None:
+    """
+    Live re-check of an Active Directory account (DIRECTORY_RECHECK_MINUTES, needs the LDAP service account):
+    still present, still enabled, still mapped to a role. The answer is cached per user for the interval.
+    Fails CLOSED only when the directory says the account is gone, disabled or no longer mapped. When the
+    directory cannot be reached it fails OPEN: the session continues (DIRECTORY_SESSION_MAX_MINUTES still
+    bounds it) and a warning, AD_RECHECK_UNREACHABLE, is audited once per retry window, because a directory
+    outage must not lock every administrator out of the console.
+    """
+    minutes = int(getattr(settings, "DIRECTORY_RECHECK_MINUTES", 0) or 0)
+    if not minutes or (user.auth_provider or "local") != "active_directory" or payload.get("aud"):
+        return
+    now = time.monotonic()
+    with _directory_recheck_lock:
+        cached = _directory_recheck_cache.get(user.id)
+    if cached and cached[0] > now:
+        result = cached[1]
+        fresh = False
+    else:
+        result = directory_auth.recheck_active_directory_account(user.username, getattr(user, "directory_id", None))
+        fresh = True
+        ttl = _UNREACHABLE_RETRY_SECONDS if result[0] == "unreachable" else minutes * 60
+        with _directory_recheck_lock:
+            _directory_recheck_cache[user.id] = (now + min(ttl, minutes * 60), result)
+    state, groups, detail = result[0], result[1], result[2]
+    if state == "unsupported":
+        return
+    if state == "unreachable":
+        if fresh:
+            log_audit_event(db, None, "AD_RECHECK_UNREACHABLE", "user", user.username,
+                            f"{detail} The session continues; it is checked again in {_UNREACHABLE_RETRY_SECONDS} seconds.")
+        return
+    reason = None
+    if state in ("gone", "disabled"):
+        reason = detail
+    else:
+        mapped = resolve_directory_role_and_scope(db, "active_directory", user.username, groups,
+                                                  directory_id=getattr(user, "directory_id", None))
+        if user.directory_provisioned and not mapped:
+            reason = "The account no longer matches any Directory Role Mapping."
+        elif mapped and mapped[0] != user.role:
+            reason = "The account's mapped role changed."
+    if reason:
+        sign_in.end_session(db, payload.get("sid"), "directory_recheck")
+        db.commit()
+        if fresh:
+            log_audit_event(db, None, "AD_RECHECK_SESSION_ENDED", "user", user.username, reason)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Your directory account was checked again and no longer has access. Sign in again to find out why.",
+        )
+
+
 def _recheck_directory_session(db: Session, user, payload: dict) -> None:
     """
     A directory (Active Directory / OIDC) account is confirmed against the directory only when it signs in. A
@@ -506,6 +564,7 @@ def _recheck_directory_session(db: Session, user, payload: dict) -> None:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"Your sign-in is older than {limit} minutes and must be confirmed with the directory again. Sign in again.",
         )
+
 
 
 def _principal_from_session(db: Session, payload: dict, request=None) -> Principal:
@@ -529,6 +588,7 @@ def _principal_from_session(db: Session, payload: dict, request=None) -> Princip
     sign_in.check_session(db, payload.get("sid"), user.id,
                           counts_as_activity=not background and not payload.get("aud"))
     _recheck_directory_session(db, user, payload)
+    _live_directory_check(db, user, payload)
     if user.must_change_password:
         path = getattr(getattr(request, "url", None), "path", "")
         if path not in _PASSWORD_CHANGE_PATHS:

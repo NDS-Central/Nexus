@@ -9,6 +9,13 @@
 #   (the base image digest is enforced at release by gcp/cloudbuild.yaml; CODEOWNERS lists who must review)
 #   secret-scan        gitleaks over the full history of the change
 #   container-image    builds gcp/Dockerfile and scans the image for fixable critical / high vulnerabilities
+#   postgres-smoke     schema create + upgrade, a huge exit code and NUL output against a real PostgreSQL service
+#   mypy               type check of app/ (advisory: continue-on-error, not a required check)
+#
+# Not here, on purpose: (1) The offline tests are standalone scripts run by run_tests.py (which discovers
+# test_*.py), not pytest modules, so pytest collection is not needed and is not attempted. (2) The rest of that
+# suite sets its own temporary SQLite database, so only the smoke test runs on PostgreSQL. (3) battery_tests.py
+# drives a RUNNING server and signs in as an administrator, so it cannot run unauthenticated; see the deployment guide.
 name: ci
 
 on:
@@ -128,3 +135,50 @@ jobs:
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 image \
             --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --no-progress nexus-ci:${{ github.sha }}
+
+  postgres-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nexus
+          POSTGRES_PASSWORD: nexus_ci_only
+          POSTGRES_DB: nexus_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexus -d nexus_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            constraints.txt
+            constraints-dev.txt
+      - name: Install the pinned packages
+        run: python -m pip install -r requirements-dev.txt -c constraints.txt -c constraints-dev.txt
+      - name: PostgreSQL smoke test
+        env:
+          NEXUS_TEST_POSTGRES_URL: postgresql://nexus:nexus_ci_only@localhost:5432/nexus_test
+        run: python test_remaining_postgres_smoke.py
+
+  mypy:
+    # Advisory: the code base is not fully annotated, so this reports and never blocks a merge.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: mypy app/
+        run: |
+          python -m pip install mypy
+          mypy --config-file mypy.ini app

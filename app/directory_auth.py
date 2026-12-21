@@ -260,6 +260,71 @@ def _ldap_logon(domain: str, name: str, password: str) -> DirectoryResult:
             pass
 
 
+class DirectoryRecheck(tuple):
+    """(status, groups, detail). status: ok | gone | disabled | unreachable | unsupported."""
+    def __new__(cls, status: str, groups: Optional[List[str]] = None, detail: str = ""):
+        return super().__new__(cls, (status, list(groups or []), detail))
+
+
+def recheck_active_directory_account(canonical_username: str, directory_id: Optional[str] = None) -> DirectoryRecheck:
+    """
+    Asks the directory, with the read-only service account (AD_LDAP_BIND_USER / AD_LDAP_BIND_PASSWORD) and
+    without the person's password, whether the account still exists, is enabled and which groups it is in.
+    'unsupported' = no LDAP URL or no service account configured (nothing can be checked); 'unreachable' = the
+    directory did not answer (the caller decides; it must not treat that as 'account gone').
+    """
+    if not settings.AD_LDAP_URL or not settings.AD_LDAP_BIND_USER:
+        return DirectoryRecheck("unsupported", detail="No AD_LDAP_URL / AD_LDAP_BIND_USER configured.")
+    domain, name = split_account(canonical_username)
+    url = settings.AD_LDAP_URL
+    secure = url.lower().startswith("ldaps://")
+    if not secure and not settings.AD_LDAP_ALLOW_INSECURE:
+        return DirectoryRecheck("unsupported", detail="AD_LDAP_URL is not ldaps://.")
+    try:
+        import ldap3  # type: ignore
+        from ldap3.utils.conv import escape_filter_chars  # type: ignore
+    except ImportError:
+        return DirectoryRecheck("unsupported", detail="The 'ldap3' package is not installed.")
+    conn = None
+    try:
+        tls = ldap3.Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=settings.AD_LDAP_CA_BUNDLE or None) if secure else None
+        server = ldap3.Server(url, get_info=ldap3.NONE, tls=tls, connect_timeout=8)
+        conn = ldap3.Connection(server, user=settings.AD_LDAP_BIND_USER, password=settings.AD_LDAP_BIND_PASSWORD,
+                                auto_bind=True, receive_timeout=10)
+        base_dn = settings.AD_LDAP_BASE_DN or (",".join(f"DC={p}" for p in domain.split(".")) if "." in domain else "")
+        if not base_dn:
+            return DirectoryRecheck("unsupported", detail="AD_LDAP_BASE_DN is not set.")
+        conn.search(base_dn, f"(sAMAccountName={escape_filter_chars(name)})",
+                    attributes=["memberOf", "objectSid", "userAccountControl", "sAMAccountName"])
+        if not conn.entries:
+            return DirectoryRecheck("gone", detail=f"'{name}' was not found under {base_dn}.")
+        attrs = conn.entries[0].entry_attributes_as_dict
+        sid_raw = (attrs.get("objectSid") or [None])[0]
+        sid = sid_raw if isinstance(sid_raw, str) else (_sid_bytes_to_string(sid_raw) if sid_raw else None)
+        if directory_id and sid and sid.lower() != directory_id.lower():
+            return DirectoryRecheck("gone", detail="The account name now belongs to a different directory identity.")
+        try:
+            uac = int((attrs.get("userAccountControl") or [0])[0] or 0)
+        except (TypeError, ValueError):
+            uac = 0
+        if uac & 0x2:   # ACCOUNTDISABLE
+            return DirectoryRecheck("disabled", detail="The directory account is disabled.")
+        groups = []
+        for dn in attrs.get("memberOf") or []:
+            first = str(dn).split(",", 1)[0]
+            if first.upper().startswith("CN="):
+                groups.append(f"{domain.upper()}\\{first[3:]}")
+        return DirectoryRecheck("ok", groups, "The directory account is present and enabled.")
+    except Exception as exc:
+        return DirectoryRecheck("unreachable", detail=f"The directory could not be asked ({exc}).")
+    finally:
+        try:
+            if conn is not None:
+                conn.unbind()
+        except Exception:
+            pass
+
+
 def authenticate_active_directory(username_input: str, password: str,
                                   explicit_domain: Optional[str] = None) -> DirectoryResult:
     """
