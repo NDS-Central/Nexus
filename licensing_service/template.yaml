@@ -3,9 +3,20 @@ Transform: AWS::Serverless-2016-10-31
 Description: NexusOrchestrator licensing service (Phase 2a) - Stripe payment webhook, license signing, key email.
 
 Parameters:
+  SigningKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Preferred. ARN of an asymmetric AWS KMS key (key spec ECC_NIST_EDWARDS25519, usage SIGN_VERIFY) that holds the
+      license signing key. The key cannot be exported; the function may only ask KMS to sign. Leave empty to use
+      SigningSecretArn instead.
   SigningSecretArn:
     Type: String
-    Description: ARN of the Secrets Manager secret holding the Ed25519 private key (PEM). Create it first; see README.
+    Default: ''
+    Description: >-
+      Fallback when SigningKmsKeyArn is empty. ARN of the Secrets Manager secret holding the Ed25519 private key
+      (PEM, or JSON with "pem" and "passphrase"). Encrypt it with a dedicated KMS key and restrict it with a
+      resource policy; see README.
   StripeWebhookSecretArn:
     Type: String
     Description: ARN of the Secrets Manager secret holding the Stripe webhook signing secret (whsec_...). Comma-separate two to rotate.
@@ -19,6 +30,23 @@ Parameters:
   AlertEmail:
     Type: String
     Description: Mailbox that receives failure and needs-manual-handling alerts. Use a shared mailbox, not one person.
+  AllowTestModeEvents:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Leave false in production. true lets Stripe TEST-mode payments produce keys (for a separate test stack only,
+      which should also use its own signing key).
+  PriceTableJson:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional. JSON object of expected amounts in the smallest currency unit, e.g. {"STD:1y": 60000, "ENT:1y": 120000}.
+      When set, a payment whose amount is not the price of its edition and term is sent to staff instead of issued.
+
+Conditions:
+  UseKmsSigning: !Not [!Equals [!Ref SigningKmsKeyArn, '']]
+  UseSecretSigning: !Equals [!Ref SigningKmsKeyArn, '']
 
 Resources:
   Table:
@@ -58,7 +86,10 @@ Resources:
       Environment:
         Variables:
           TABLE_NAME: !Ref Table
+          SIGNING_KMS_KEY_ID: !Ref SigningKmsKeyArn
           SIGNING_SECRET_ARN: !Ref SigningSecretArn
+          ALLOW_TEST_EVENTS: !Ref AllowTestModeEvents
+          PRICE_TABLE_JSON: !Ref PriceTableJson
           STRIPE_WEBHOOK_SECRET_ARN: !Ref StripeWebhookSecretArn
           SENDER_EMAIL: !Ref SenderEmail
           BCC_EMAIL: !Ref StaffBccEmail
@@ -70,7 +101,21 @@ Resources:
               Resource: !GetAtt Table.Arn
             - Effect: Allow
               Action: secretsmanager:GetSecretValue
-              Resource: [!Ref SigningSecretArn, !Ref StripeWebhookSecretArn]
+              Resource: !Ref StripeWebhookSecretArn
+            # Exactly one of the next two applies. With KMS the function can ask for a signature but can never
+            # read the signing key; with the secret it reads the key itself.
+            - !If
+              - UseKmsSigning
+              - Effect: Allow
+                Action: [kms:Sign, kms:GetPublicKey]
+                Resource: !Ref SigningKmsKeyArn
+              - !Ref AWS::NoValue
+            - !If
+              - UseSecretSigning
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref SigningSecretArn
+              - !Ref AWS::NoValue
             - Effect: Allow
               Action: ses:SendEmail
               Resource: '*'
@@ -84,13 +129,32 @@ Resources:
         StripeWebhook:
           Type: HttpApi
           Properties:
+            ApiId: !Ref WebhookApi
             Path: /webhook/stripe
             Method: POST
         Health:
           Type: HttpApi
           Properties:
+            ApiId: !Ref WebhookApi
             Path: /health
             Method: GET
+
+  # The public endpoint. Every call is logged (who, when, which route, what status) for a year, and the rate is
+  # capped well above what Stripe sends, so a flood cannot run up cost or drown the function.
+  WebhookApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","time":"$context.requestTime","ip":"$context.identity.sourceIp","method":"$context.httpMethod","route":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength","userAgent":"$context.identity.userAgent","integrationError":"$context.integrationErrorMessage"}'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 365
 
   LogGroup:
     Type: AWS::Logs::LogGroup
@@ -135,6 +199,6 @@ Resources:
 Outputs:
   WebhookUrl:
     Description: Give this URL to Stripe as the webhook endpoint (append nothing).
-    Value: !Sub https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/webhook/stripe
+    Value: !Sub https://${WebhookApi}.execute-api.${AWS::Region}.amazonaws.com/webhook/stripe
   TableName:
     Value: !Ref Table

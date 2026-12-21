@@ -51,6 +51,7 @@ from app.main import app  # noqa: E402
 
 FAILS = []
 PW = "A-Long-Enough-Pw-1"
+WHY = {"reason": "checking the vault test"}
 PROJECT = Path(__file__).resolve().parent
 
 
@@ -136,7 +137,8 @@ def test_scoped_identities_and_credentials(client, admin, ids):
         "list mappings": client.get("/api/auth/sso/mappings", headers=sa).status_code,
         "create mapping": client.post("/api/auth/sso/mappings", headers=sa, json={"match_value": "G", "role": "admin"}).status_code,
         "audit log": client.get("/api/auth/audit-logs", headers=sa).status_code,
-        "audit verify": client.get("/api/auth/audit-logs/verify", headers=sa).status_code,
+        "audit verify": client.post("/api/auth/audit-logs/verify", headers=sa).status_code,
+        "access review": client.get("/api/auth/access-review", headers=sa).status_code,
         "strict mode": client.post("/api/auth/strict-mode", headers=sa, json={"enabled": False}).status_code,
         "isolation report": client.get("/api/auth/isolation-report", headers=sa).status_code,
     }
@@ -146,8 +148,8 @@ def test_scoped_identities_and_credentials(client, admin, ids):
 
     cb, ca = ids["cred_b"], ids["cred_a"]
     codes = {
-        "reveal other": client.post(f"/api/credentials/{cb}/reveal", headers=sa).status_code,
-        "reveal other by name": client.get("/api/credentials/by-name/cred-b/secret", headers=sa).status_code,
+        "reveal other": client.post(f"/api/credentials/{cb}/reveal", headers=sa, json=WHY).status_code,
+        "reveal other by name": client.get("/api/credentials/by-name/cred-b/secret?reason=testing+access", headers=sa).status_code,
         "update other": client.put(f"/api/credentials/{cb}", headers=sa, json={"description": "x"}).status_code,
         "rotate other": client.post(f"/api/credentials/{cb}/rotate-password", headers=sa, json={"new_password": "n"}).status_code,
         "rotate other by name": client.put("/api/credentials/by-name/cred-b/rotate-password", headers=sa, json={"new_password": "n"}).status_code,
@@ -156,7 +158,13 @@ def test_scoped_identities_and_credentials(client, admin, ids):
     check("scoped admin: another client's credential is 'not found' on every endpoint", all(c == 404 for c in codes.values()), str(codes))
     with get_db_context() as db:
         check("scoped admin: the other client's secret is unchanged", vault_crypto.decrypt_secret(db.query(Credential).get(cb).encrypted_secret) == "secret-b")
-    check("scoped admin: own client's credential can be revealed", client.post(f"/api/credentials/{ca}/reveal", headers=sa).status_code == 200)
+    check("scoped admin: own client's credential can be revealed", client.post(f"/api/credentials/{ca}/reveal", headers=sa, json=WHY).status_code == 200)
+    check("reveal: a reason is required", client.post(f"/api/credentials/{ca}/reveal", headers=sa).status_code == 422
+          and client.post(f"/api/credentials/{ca}/reveal", headers=sa, json={"reason": "x"}).status_code == 422
+          and client.get("/api/credentials/by-name/cred-a/secret", headers=sa).status_code == 422)
+    with get_db_context() as db:
+        told = db.query(AuditLog.details).filter(AuditLog.action == "CREDENTIAL_SECRET_REVEALED", AuditLog.target_name == "cred-a").first()
+    check("reveal: the reason is kept in the audit trail", told is not None and "checking the vault test" in (told[0] or ""), str(told))
     r = client.post("/api/credentials", headers=sa, json={"name": "new-shared", "credential_type": "generic_secret", "secret": "s"})
     check("scoped admin: cannot add to the shared vault", r.status_code == 403, f"{r.status_code}")
 
@@ -165,7 +173,7 @@ def test_scoped_identities_and_credentials(client, admin, ids):
     check("scoped rotator key: cannot rotate another client's password (id)", client.post(f"/api/credentials/{cb}/rotate-password", headers=key, json={"new_password": "n"}).status_code == 404)
     check("scoped rotator key: cannot rotate another client's password (name)", client.put("/api/credentials/by-name/cred-b/rotate-password", headers=key, json={"new_password": "n"}).status_code == 404)
     check("scoped rotator key: can rotate its own client's password", client.post(f"/api/credentials/{ca}/rotate-password", headers=key, json={"new_password": "rotated-a"}).status_code == 200)
-    check("full admin: can still reveal any credential", client.post(f"/api/credentials/{cb}/reveal", headers=admin).json().get("secret") == "secret-b")
+    check("full admin: can still reveal any credential", client.post(f"/api/credentials/{cb}/reveal", headers=admin, json=WHY).json().get("secret") == "secret-b")
 
 
 def test_maintenance_window(client, admin, ids):
@@ -253,14 +261,21 @@ def test_sessions(client, admin):
 
     forged = security.create_access_token(uid, "someone-else", "viewer")
     check("session: a token whose username does not match the account is refused", client.get("/api/auth/me", headers=bearer(forged)).status_code == 401)
-    legacy = security._sign_payload({"sub": uid, "username": "sess-user", "role": "viewer", "exp": int(time.time()) + 600})
-    check("session: a token issued before this change still works", client.get("/api/auth/me", headers=bearer(legacy)).status_code == 200)
+    # Correctly signed, but there is no session behind it: what someone holding the signing key could make.
+    no_session = security._sign_payload({"sub": uid, "username": "sess-user", "role": "viewer", "ver": 0, "exp": int(time.time()) + 600})
+    check("session: a well-signed token with no session record behind it is refused", client.get("/api/auth/me", headers=bearer(no_session)).status_code == 401)
+    made_up = security._sign_payload({"sub": uid, "username": "sess-user", "role": "viewer", "ver": 0, "sid": "invented", "exp": int(time.time()) + 600})
+    check("session: ... also when it names a session that does not exist", client.get("/api/auth/me", headers=bearer(made_up)).status_code == 401)
 
     tok2 = login(client, "sess-user", PW).json()["access_token"]
+    tok3 = login(client, "sess-user", PW).json()["access_token"]
     check("session: sign-out", client.post("/api/auth/logout", headers=bearer(tok)).status_code == 204)
     check("session: the token is dead after sign-out", client.get("/api/auth/me", headers=bearer(tok)).status_code == 401)
-    check("session: sign-out ends the account's other sessions too", client.get("/api/auth/me", headers=bearer(tok2)).status_code == 401)
-    check("session: the older-format token is dead as well", client.get("/api/auth/me", headers=bearer(legacy)).status_code == 401)
+    check("session: sign-out ends that session only; the account's other devices stay signed in",
+          client.get("/api/auth/me", headers=bearer(tok2)).status_code == 200 and client.get("/api/auth/me", headers=bearer(tok3)).status_code == 200)
+    check("session: 'sign out everywhere'", client.post("/api/auth/logout?everywhere=true", headers=bearer(tok2)).status_code == 204)
+    check("session: ... ends every session of the account", client.get("/api/auth/me", headers=bearer(tok2)).status_code == 401
+          and client.get("/api/auth/me", headers=bearer(tok3)).status_code == 401)
 
     def fresh():
         return login(client, "sess-user", PW).json()["access_token"]
@@ -348,8 +363,7 @@ def test_passwords(client, admin):
 
 
 def test_login_limits(client):
-    login_throttle._failures.clear()
-    login_throttle._reported.clear()
+    login_throttle.clear_all()
     check("sign-in: an over-long username is refused", login(client, "u" * 300, "x").status_code == 422)
     for _ in range(settings.LOGIN_MAX_FAILURES):
         login(client, "flood-target", "wrong")
@@ -358,15 +372,15 @@ def test_login_limits(client):
         rows = db.query(AuditLog).filter(AuditLog.action == "LOGIN_THROTTLED", AuditLog.target_name == "flood-target").count()
     check("sign-in: attempts during a lockout are refused", codes == [429] * 6, str(codes))
     check("sign-in: a lockout is written to the audit trail once, not per attempt", rows == 1, str(rows))
-    login_throttle._failures.clear()
-    login_throttle._reported.clear()
+    login_throttle.clear_all()
 
 
 def test_alert_delivery():
     src = (PROJECT / "app" / "notifications.py").read_text(encoding="utf-8")
     cfg_src = (PROJECT / "app" / "config.py").read_text(encoding="utf-8")
     check("alerts: no certificate check is hard-wired off", "verify=False" not in src)
-    check("alerts: mail certificate checking defaults to on", 'os.getenv("SMTP_VERIFY_CERT", "true")' in cfg_src)
+    check("alerts: mail certificate checking defaults to on", 'os.getenv("SMTP_VERIFY_CERT", "true")' in cfg_src
+          or 'env_bool("SMTP_VERIFY_CERT", True)' in cfg_src)
     settings.SMS_WEBHOOK_VERIFY_CERT, settings.SMS_WEBHOOK_CA_BUNDLE = True, ""
     check("alerts: the SMS webhook certificate is checked", notifications._sms_webhook_verify() is True)
     settings.SMS_WEBHOOK_VERIFY_CERT = False
@@ -424,8 +438,14 @@ def main():
     client = TestClient(app)
     r = login(client, "admin", ADMIN_PW)
     assert r.status_code == 200, r.text
-    check("seeded admin: an operator-chosen password needs no forced change", r.json()["must_change_password"] is False)
-    admin = bearer(r.json()["access_token"])
+    token = r.json()["access_token"]
+    if r.json()["must_change_password"]:
+        # The seeded administrator has to choose its own password before anything else works.
+        check("seeded admin: nothing works until its first password is replaced", client.get("/api/jobs", headers=bearer(token)).status_code == 403)
+        r = client.post("/api/auth/change-password", headers=bearer(token), json={"current_password": ADMIN_PW, "new_password": ADMIN_PW + "-chosen"})
+        assert r.status_code == 200, r.text
+        token = r.json()["access_token"]
+    admin = bearer(token)
 
     test_scope_parsing(client, admin)
     test_directory_mapping()

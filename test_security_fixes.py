@@ -177,12 +177,29 @@ def test_api():
 
 
 async def test_run_as_fails_closed(customer_id):
+    # A job whose Run-As credential row is gone. The database now enforces the link between the two, so this
+    # state cannot be created through the application any more; it is what a database from before that (or one
+    # edited by hand) can still contain, so it is produced here with the check off for that one statement.
+    from app.database import engine
+    from app.models import Credential
     with get_db_context() as db:
+        cred = Credential(name="runas-gone", credential_type="domain_account", username="svc_gone")
+        db.add(cred)
+        db.flush()
         job = Job(name="runas-missing", customer_id=customer_id, script_type="python",
-                  script_content="print('SHOULD NOT RUN')", schedule_type="manual", run_as_credential_id=987654)
+                  script_content="print('SHOULD NOT RUN')", schedule_type="manual", run_as_credential_id=cred.id)
         db.add(job)
         db.flush()
-        job_id = job.id
+        job_id, cred_id = job.id, cred.id
+    with engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        conn.exec_driver_sql("DELETE FROM credentials WHERE id = ?", (cred_id,))
+        conn.commit()
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+    with get_db_context() as db:
+        check("run-as: the job still names a credential that no longer exists",
+              db.query(Job).filter(Job.id == job_id).first().run_as_credential_id == cred_id
+              and db.query(Credential).filter(Credential.id == cred_id).first() is None)
     run_id = await scheduler_engine.enqueue_job(job_id, trigger_type="manual")
     with get_db_context() as db:
         db.query(JobRun).filter(JobRun.id == run_id).update({"status": "running"})

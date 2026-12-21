@@ -15,13 +15,31 @@ log.setLevel(logging.INFO)
 _deps = None
 
 
+def _price_table():
+    """Optional {"ENT:1y": 120000, ...} (amounts in the smallest currency unit) from PRICE_TABLE_JSON."""
+    raw = (os.environ.get("PRICE_TABLE_JSON") or "").strip()
+    if not raw:
+        return None
+    table = json.loads(raw)
+    if not isinstance(table, dict):
+        raise ValueError("PRICE_TABLE_JSON must be a JSON object such as {\"ENT:1y\": 120000}.")
+    return table
+
+
 def _build_deps():
+    # Preferred: the signing key never leaves AWS KMS (SIGNING_KMS_KEY_ID); the function can ask KMS to sign
+    # but cannot read the key, and every use is in CloudTrail. Fallback: the PEM in Secrets Manager.
+    kms_key = (os.environ.get("SIGNING_KMS_KEY_ID") or "").strip()
+    signer = adapters.KmsSigner(kms_key) if kms_key else adapters.SecretsManagerSigner(os.environ["SIGNING_SECRET_ARN"])
     return {
         "store": store_mod.DynamoStore(os.environ["TABLE_NAME"]),
-        "signer": adapters.SecretsManagerSigner(os.environ["SIGNING_SECRET_ARN"]),
+        "signer": signer,
         "mailer": adapters.SesMailer(os.environ["SENDER_EMAIL"], bcc=os.environ.get("BCC_EMAIL") or None),
         "alert": adapters.SnsAlert(os.environ["ALERT_TOPIC_ARN"]),
         "webhook_secrets": adapters.load_webhook_secrets(os.environ["STRIPE_WEBHOOK_SECRET_ARN"]),
+        # Only a test stack sets this. In production a test-mode payment never produces a key.
+        "allow_test_events": (os.environ.get("ALLOW_TEST_EVENTS") or "").strip().lower() == "true",
+        "price_table": _price_table(),
     }
 
 
@@ -41,7 +59,8 @@ def process_webhook(raw_body: bytes, signature_header: str, deps: dict) -> dict:
     except (ValueError, UnicodeDecodeError):
         return _resp(400, {"error": "invalid json"})
     try:
-        out = service.handle_event(evt, store=deps["store"], signer=deps["signer"], mailer=deps["mailer"], alert=deps["alert"])
+        out = service.handle_event(evt, store=deps["store"], signer=deps["signer"], mailer=deps["mailer"], alert=deps["alert"],
+                                   allow_test_events=bool(deps.get("allow_test_events")), price_table=deps.get("price_table"))
         log.info("event %s -> %s", evt.get("id"), out.get("result"))
         return _resp(200, out)
     except Exception as e:  # temporary failure: tell Stripe to retry, and tell staff

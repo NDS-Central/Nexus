@@ -4,7 +4,8 @@ Turns a Stripe event into an order request, and decides the license expiry date.
 What we require on the Stripe side (so we never have to guess an edition or a customer):
   * Metadata on the checkout (set it on the Payment Link / Checkout Session; for subscriptions also on the subscription):
         licensee = the customer's short code (2-12 letters/digits). May alternatively come from a required
-                   custom field whose key is "licensee".
+                   custom field whose key is "licensee"; a code the BUYER typed is only trusted for a new
+                   customer, or for the Stripe customer that code is already bound to (see service.py).
         edition  = STD or ENT
         term     = 1y (any whole number of years, e.g. 2y) or perpetual
 Anything missing or invalid is NOT guessed: the event is reported to staff as "needs manual handling".
@@ -39,6 +40,8 @@ class OrderRequest:
     amount_cents: Optional[int]
     currency: Optional[str]
     reference: str            # Stripe object id (session or invoice), for staff to look up
+    stripe_customer: Optional[str] = None   # Stripe customer id (cus_...) that paid; None for a guest checkout
+    licensee_source: str = "metadata"       # "metadata" (set by staff on the link) or "custom_field" (typed by the buyer)
 
 
 def _date_from_epoch(value) -> date:
@@ -53,6 +56,14 @@ def _meta(*sources) -> dict:
                 if v not in (None, "") and k not in merged:
                     merged[k] = v
     return merged
+
+
+def _customer_id(raw) -> Optional[str]:
+    """Stripe sends the customer as an id string, or as an expanded object with an id."""
+    if isinstance(raw, dict):
+        raw = raw.get("id")
+    raw = str(raw or "").strip()
+    return raw or None
 
 
 def _clean_licensee(raw) -> str:
@@ -93,7 +104,9 @@ def parse_event(evt: dict) -> OrderRequest:
         if obj.get("payment_status") != "paid":
             raise Ignore("Checkout is not paid yet (a later async_payment_succeeded event will follow).")
         fields = {f.get("key"): ((f.get("text") or {}).get("value")) for f in (obj.get("custom_fields") or []) if isinstance(f, dict)}
-        meta = _meta(obj.get("metadata"), {"licensee": fields.get("licensee")})
+        staff_meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+        meta = _meta(staff_meta, {"licensee": fields.get("licensee")})
+        source = "metadata" if staff_meta.get("licensee") not in (None, "") else "custom_field"
         details = obj.get("customer_details") or {}
         return OrderRequest(
             event_id=event_id, kind="purchase",
@@ -104,6 +117,7 @@ def parse_event(evt: dict) -> OrderRequest:
             paid_on=_date_from_epoch(obj.get("created") or evt.get("created")),
             amount_cents=obj.get("amount_total"), currency=obj.get("currency"),
             reference=str(obj.get("id", "")),
+            stripe_customer=_customer_id(obj.get("customer")), licensee_source=source,
         )
 
     if etype == "invoice.paid":
@@ -124,6 +138,7 @@ def parse_event(evt: dict) -> OrderRequest:
             paid_on=_date_from_epoch(paid_at),
             amount_cents=obj.get("amount_paid"), currency=obj.get("currency"),
             reference=str(obj.get("id", "")),
+            stripe_customer=_customer_id(obj.get("customer")), licensee_source="metadata",
         )
 
     raise Ignore(f"Event type {etype!r} is not used.")

@@ -74,6 +74,7 @@ This sheet is how we answer "when does ACME expire?" and how we re-send a lost k
 
 - Keys are made with a private signing file named `license_private.key`. Only the licensing PC has it.
 - **Never** copy it to a customer server, helmsdev02, email, chat, or source control. It is intentionally excluded from deploys and git.
+- **Protect the file with a passphrase:** `python scripts/make_license_key.py --protect-key` (run once; it asks for a new passphrase and rewrites the file encrypted). After that, issuing a key asks for the passphrase. Keep the passphrase in the password manager, in a different entry from the key file backup.
 - **Back it up** in the company password manager or secrets vault, in at least two places, and make sure two named people can reach it. If it is lost, no new keys can be issued that existing installs accept, and every customer would need a new build.
 - If it might have been exposed, tell the product owner **immediately**. The fix is a new key pair plus a new build and new keys for every customer.
 - Only staff who issue keys should have the licensing PC folder.
@@ -85,6 +86,7 @@ This sheet is how we answer "when does ACME expire?" and how we re-send a lost k
 | Symptom | Likely cause and fix |
 |---|---|
 | `--verify` line missing or script errors | Check the licensee (2 to 12 letters/digits), the date format `YYYY-MM-DD`, and that `license_private.key` is in the project folder. |
+| Asked for a passphrase, or "wrong passphrase" | The key file is protected (section 6). Type the passphrase from the password manager. For unattended use, `--passphrase-env NAME` reads it from an environment variable |
 | "Private key not found" | You are not on the licensing PC, or the file was moved. Do not make a new one. Restore it from the backup. |
 | Customer: "block N has a typo" | The key was mistyped or an email program changed it. Re-send it as plain text, or as a text file attachment. |
 | Customer: "not genuine, or the licensee, date or edition was changed" | The key was edited, truncated, or belongs to a different build. Re-issue with the same command and compare with what they pasted. |

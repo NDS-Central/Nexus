@@ -3,7 +3,7 @@ Order and customer storage.
 
 MemoryStore is used by tests; DynamoStore is used in AWS (one table, partition key "pk"):
     ORDER#<stripe event id>   one item per payment event (the unique key is what makes webhook retries harmless)
-    CUST#<LICENSEE>           the customer's current expiry and contact email
+    CUST#<LICENSEE>           the customer's current expiry, contact email and the Stripe customer id the code is bound to
 No card or bank data is ever stored here (we never receive it).
 """
 from datetime import date, datetime, timezone
@@ -40,11 +40,12 @@ class MemoryStore:
         c = self.customers.get(licensee)
         return dict(c) if c else None
 
-    def upsert_customer(self, licensee, expiry: date, edition, email):
+    def upsert_customer(self, licensee, expiry: date, edition, email, stripe_customer=None):
         cur = self.customers.get(licensee, {})
         newest = max(filter(None, [cur.get("current_expiry"), expiry.isoformat()]))
         self.customers[licensee] = dict(cur, licensee=licensee, current_expiry=newest, edition=edition,
-                                        email=email or cur.get("email"), updated_at=_now())
+                                        email=email or cur.get("email"),
+                                        stripe_customer=cur.get("stripe_customer") or stripe_customer, updated_at=_now())
 
 
 class DynamoStore:
@@ -95,10 +96,12 @@ class DynamoStore:
     def get_customer(self, licensee):
         return self._clean(self.table.get_item(Key={"pk": f"CUST#{licensee}"}, ConsistentRead=True).get("Item"))
 
-    def upsert_customer(self, licensee, expiry: date, edition, email):
+    def upsert_customer(self, licensee, expiry: date, edition, email, stripe_customer=None):
         """
         One atomic update. The expiry only ever moves forward: two payment events for the same customer handled
         at the same moment can no longer overwrite each other's result (read-then-write could lose one).
+        The Stripe customer id is written when the caller passes one; the caller (service.py) has already
+        refused a purchase whose payer differs from the customer this code is bound to.
         """
         key = {"pk": f"CUST#{licensee}"}
         sets = ["licensee = :l", "edition = :ed", "updated_at = :t"]
@@ -106,6 +109,9 @@ class DynamoStore:
         if email:
             sets.append("email = :m")
             vals[":m"] = email
+        if stripe_customer:
+            sets.append("stripe_customer = :sc")
+            vals[":sc"] = stripe_customer
         try:
             self.table.update_item(
                 Key=key,

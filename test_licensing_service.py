@@ -39,17 +39,18 @@ def epoch(d: date) -> int:
     return int(datetime(d.year, d.month, d.day, 12, tzinfo=timezone.utc).timestamp())
 
 
-def checkout_event(eid="evt_1", licensee="acme", edition="ENT", term="1y", paid=date(2026, 12, 8), email="boss@acme.com", payment_status="paid", meta=None):
+def checkout_event(eid="evt_1", licensee="acme", edition="ENT", term="1y", paid=date(2026, 12, 8), email="boss@acme.com", payment_status="paid", meta=None,
+                   customer=None, livemode=True, amount=120000):
     md = {"licensee": licensee, "edition": edition, "term": term} if meta is None else meta
-    return {"id": eid, "type": "checkout.session.completed", "created": epoch(paid), "data": {"object": {
+    return {"id": eid, "type": "checkout.session.completed", "created": epoch(paid), "livemode": livemode, "data": {"object": {
         "id": "cs_" + eid, "mode": "payment", "payment_status": payment_status, "created": epoch(paid), "metadata": md,
-        "customer_details": {"email": email}, "amount_total": 120000, "currency": "usd"}}}
+        "customer": customer, "customer_details": {"email": email}, "amount_total": amount, "currency": "usd"}}}
 
 
-def renewal_event(eid="evt_r1", licensee="ACME", edition="ENT", term="1y", paid=date(2027, 11, 1), reason="subscription_cycle"):
-    return {"id": eid, "type": "invoice.paid", "created": epoch(paid), "data": {"object": {
+def renewal_event(eid="evt_r1", licensee="ACME", edition="ENT", term="1y", paid=date(2027, 11, 1), reason="subscription_cycle", customer=None):
+    return {"id": eid, "type": "invoice.paid", "created": epoch(paid), "livemode": True, "data": {"object": {
         "id": "in_" + eid, "billing_reason": reason, "customer_email": "boss@acme.com", "amount_paid": 120000, "currency": "usd",
-        "created": epoch(paid), "status_transitions": {"paid_at": epoch(paid)},
+        "customer": customer, "created": epoch(paid), "status_transitions": {"paid_at": epoch(paid)},
         "subscription_details": {"metadata": {"licensee": licensee, "edition": edition, "term": term}}, "lines": {"data": []}}}}
 
 
@@ -77,8 +78,8 @@ def make_deps(fail_sign_times=0, fail_mail_times=0):
     return dict(store=store_mod.MemoryStore(), signer=signer, mailer=mailer, alert=adapters.ListAlert(), webhook_secrets=[SECRET]), priv
 
 
-def run(evt, deps):
-    return service.handle_event(evt, store=deps["store"], signer=deps["signer"], mailer=deps["mailer"], alert=deps["alert"])
+def run(evt, deps, **extra):
+    return service.handle_event(evt, store=deps["store"], signer=deps["signer"], mailer=deps["mailer"], alert=deps["alert"], **extra)
 
 
 def sign_header(payload: bytes, secret=SECRET, ts=None):
@@ -227,7 +228,7 @@ def main():
         check(f"{label}: no key is guessed, staff are alerted", out["result"] == "needs_manual" and not deps5["mailer"].sent, out)
     check("alerts were raised", len(deps5["alert"].items) == 3)
     check("unpaid checkout ignored", run(checkout_event("e4", payment_status="unpaid"), deps5)["result"] == "ignored")
-    check("unrelated event ignored", run({"id": "e5", "type": "customer.created", "data": {"object": {}}}, deps5)["result"] == "ignored")
+    check("unrelated event ignored", run({"id": "e5", "type": "customer.created", "livemode": True, "data": {"object": {}}}, deps5)["result"] == "ignored")
 
     # licensee from a custom field
     ev = checkout_event("e6", meta={"edition": "STD", "term": "1y"})
@@ -305,6 +306,138 @@ def main():
     out = run(checkout_event("evt_flaky", licensee="GAMMA"), deps10)
     cust = deps10["store"].get_customer("GAMMA")
     check("customer: retry issues the key and records the expiry", out["result"] == "issued" and cust and cust["current_expiry"] == out["expiry"] and len(deps10["mailer"].sent) == 1, (out, cust))
+
+    # --- a test-mode payment is not money: it never produces a key
+    deps11, _ = make_deps()
+    out = run(checkout_event("evt_test", licensee="TESTCO", livemode=False), deps11)
+    check("livemode: a test-mode event is refused, no key, no email, staff told",
+          out["result"] == "ignored" and not deps11["mailer"].sent and deps11["store"].get_customer("TESTCO") is None
+          and len(deps11["alert"].items) == 1 and "TEST-MODE" in deps11["alert"].items[0][0], (out, deps11["alert"].items))
+    ev = checkout_event("evt_nomode", licensee="TESTCO"); del ev["livemode"]
+    check("livemode: an event with no livemode flag is refused too", run(ev, deps11)["result"] == "ignored" and not deps11["mailer"].sent)
+    out = run(checkout_event("evt_test2", licensee="TESTCO", livemode=False), deps11, allow_test_events=True)
+    check("livemode: a test stack that allows test events still works", out["result"] == "issued", out)
+    deps11b, _ = make_deps()
+    deps11b["allow_test_events"] = False
+    payload = json.dumps(checkout_event("evt_wt", livemode=False)).encode()
+    r = handler.process_webhook(payload, sign_header(payload), deps11b)
+    check("livemode: the webhook answers 200 (no retry) and issues nothing for a test-mode event",
+          r["statusCode"] == 200 and json.loads(r["body"])["result"] == "ignored" and not deps11b["mailer"].sent, r)
+
+    # --- a licensee code is bound to the Stripe customer that first paid for it
+    deps12, _ = make_deps()
+    out = run(checkout_event("evt_b1", licensee="OMEGA", customer="cus_A"), deps12)
+    check("binding: the first purchase binds the code to the paying Stripe customer",
+          out["result"] == "issued" and deps12["store"].get_customer("OMEGA")["stripe_customer"] == "cus_A", out)
+    before = deps12["store"].get_customer("OMEGA")
+    out = run(checkout_event("evt_b2", licensee="OMEGA", customer="cus_EVIL", email="thief@evil.example", edition="STD",
+                             paid=date(2027, 1, 5)), deps12)
+    after = deps12["store"].get_customer("OMEGA")
+    check("binding: another Stripe customer using the same code gets no key and changes nothing",
+          out["result"] == "needs_manual" and len(deps12["mailer"].sent) == 1
+          and (after["current_expiry"], after["edition"], after["email"]) == (before["current_expiry"], before["edition"], before["email"]),
+          (out, after))
+    out = run(checkout_event("evt_b3", licensee="OMEGA", customer=None, paid=date(2027, 1, 6)), deps12)
+    check("binding: a guest checkout cannot extend a bound customer", out["result"] == "needs_manual", out)
+    out = run(renewal_event("evt_b4", licensee="OMEGA", customer="cus_A"), deps12)
+    check("binding: the same Stripe customer renews normally", out["result"] == "issued" and out["expiry"] == "2028-12-07", out)
+
+    deps13, _ = make_deps()
+    run(checkout_event("evt_c1", licensee="LEGACY"), deps13)   # an older record: no Stripe customer stored
+    ev = checkout_event("evt_c2", meta={"edition": "ENT", "term": "1y"}, customer="cus_X", paid=date(2027, 2, 1))
+    ev["data"]["object"]["custom_fields"] = [{"key": "licensee", "text": {"value": "legacy"}}]
+    out = run(ev, deps13)
+    check("binding: a code TYPED BY THE BUYER cannot take over an existing unbound customer", out["result"] == "needs_manual" and len(deps13["mailer"].sent) == 1, out)
+    out = run(checkout_event("evt_c3", licensee="LEGACY", customer="cus_L", paid=date(2027, 2, 2)), deps13)
+    check("binding: a code set by staff on the payment link binds an older record",
+          out["result"] == "issued" and deps13["store"].get_customer("LEGACY")["stripe_customer"] == "cus_L", out)
+
+    # --- a lower edition while the higher one is still valid needs a person
+    deps14, _ = make_deps()
+    run(checkout_event("evt_d1", licensee="DELTA", edition="ENT", customer="cus_D"), deps14)
+    out = run(checkout_event("evt_d2", licensee="DELTA", edition="STD", customer="cus_D", paid=date(2027, 3, 1)), deps14)
+    check("downgrade: STD bought while ENT is still valid is not applied automatically",
+          out["result"] == "needs_manual" and deps14["store"].get_customer("DELTA")["edition"] == "ENT", out)
+
+    # --- optional price check
+    prices = {"ENT:1y": 120000, "STD:1y": 60000}
+    deps15, _ = make_deps()
+    out = run(checkout_event("evt_p1", licensee="PRICEY", amount=100), deps15, price_table=prices)
+    check("price: an amount that is not the price of the edition and term gets no key", out["result"] == "needs_manual" and not deps15["mailer"].sent, out)
+    out = run(checkout_event("evt_p2", licensee="PRICEY", amount=120000), deps15, price_table=prices)
+    check("price: the right amount is issued", out["result"] == "issued", out)
+    out = run(checkout_event("evt_p3", licensee="PRICEY2", term="3y", amount=120000), deps15, price_table=prices)
+    check("price: an edition / term with no configured price gets no key", out["result"] == "needs_manual", out)
+
+    # --- an order with no e-mail address: staff are told (without the key), and a lost alert is retried
+    deps16, _ = make_deps()
+    out = run(checkout_event("evt_n1", licensee="NOMAIL", email=None), deps16)
+    key = deps16["store"].get_order("evt_n1")["key"]
+    subject, message = deps16["alert"].items[-1]
+    check("no email: key issued, staff alerted, and the key is NOT in the alert",
+          out["result"] == "issued" and out["emailed"] is False and key not in message and "ORDER#evt_n1" in message, (out, message))
+    deps17, _ = make_deps()
+    deps17["alert"] = lambda subject, message: False
+    try:
+        run(checkout_event("evt_n2", licensee="NOMAIL2", email=None), deps17)
+        raised = False
+    except RuntimeError:
+        raised = True
+    check("no email: an undeliverable alert raises (Stripe retries) and the order is not closed",
+          raised and deps17["store"].get_order("evt_n2")["status"] == "issued")
+    deps17["alert"] = adapters.ListAlert()
+    out = run(checkout_event("evt_n2", licensee="NOMAIL2", email=None), deps17)
+    check("no email: the retry tells staff once and closes the order",
+          out["result"] == "issued" and len(deps17["alert"].items) == 1 and deps17["store"].get_order("evt_n2")["status"] == "emailed", out)
+
+    # --- signing without an exportable key: AWS KMS holds it (a fake KMS client here)
+    from cryptography.hazmat.primitives import serialization as ser
+
+    class FakeKms:
+        def __init__(self):
+            self.key = Ed25519PrivateKey.generate()
+            self.calls = []
+
+        def get_public_key(self, KeyId):
+            return {"PublicKey": self.key.public_key().public_bytes(ser.Encoding.DER, ser.PublicFormat.SubjectPublicKeyInfo)}
+
+        def sign(self, KeyId, Message, MessageType, SigningAlgorithm):
+            self.calls.append((KeyId, MessageType, SigningAlgorithm))
+            return {"Signature": self.key.sign(Message)}
+
+    kms = FakeKms()
+    ksigner = adapters.KmsSigner("arn:aws:kms:us-east-1:111122223333:key/abc", client=kms)
+    k = ksigner.sign("ACME", date(2027, 12, 7), "ENT")
+    lic = LC.parse_key(k, public_key_b64=ksigner.public_key_b64)
+    check("kms: a key signed through KMS verifies with the KMS public key", (lic.licensee, lic.edition, lic.expires_on) == ("ACME", "ENT", date(2027, 12, 7)), lic)
+    check("kms: signing is one raw Ed25519 call to KMS", kms.calls == [("arn:aws:kms:us-east-1:111122223333:key/abc", "RAW", "ED25519_SHA_512")], kms.calls)
+    deps18, _ = make_deps()
+    deps18["signer"] = ksigner
+    out = run(checkout_event("evt_k1", licensee="KMSCO"), deps18)
+    check("kms: the whole purchase flow works with the KMS signer", out["result"] == "issued" and len(deps18["mailer"].sent) == 1, out)
+
+    class FakeSecrets:
+        def __init__(self, value):
+            self.value = value
+
+        def get_secret_value(self, SecretId):
+            return {"SecretString": self.value}
+
+    priv = Ed25519PrivateKey.generate()
+    locked = priv.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.BestAvailableEncryption(b"pass phrase")).decode()
+    s1 = adapters.SecretsManagerSigner("x", client=FakeSecrets(json.dumps({"pem": locked, "passphrase": "pass phrase"})))
+    plain = priv.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()).decode()
+    s2 = adapters.SecretsManagerSigner("x", client=FakeSecrets(plain))
+    check("secret: a passphrase-protected PEM (JSON secret) and a plain PEM both load", s1.public_key_b64 == s2.public_key_b64)
+
+    # --- the deployment template: test events off, access logs and throttling on, pinned dependencies
+    template = (ROOT / "licensing_service" / "template.yaml").read_text(encoding="utf-8")
+    check("template: test-mode events are off unless a parameter turns them on", "AllowTestModeEvents" in template and "ALLOW_TEST_EVENTS" in template)
+    check("template: the API writes access logs and is throttled", "AccessLogSettings" in template and "ThrottlingRateLimit" in template)
+    check("template: signing through KMS is supported", "SIGNING_KMS_KEY_ID" in template and "kms:Sign" in template)
+    reqs = [ln.strip() for ln in (ROOT / "licensing_service" / "src" / "requirements.txt").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
+    check("requirements: every Lambda dependency is pinned to an exact version", reqs and all("==" in ln for ln in reqs), reqs)
 
     # --- packaging safety: nothing secret can be uploaded with the function
     bad = [p.name for p in (ROOT / "licensing_service").rglob("*") if p.is_file() and (p.suffix in (".key", ".pem") or p.name.startswith(".env"))]

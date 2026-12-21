@@ -107,6 +107,7 @@ The admin view can be as small as a command-line tool at first. A web page can c
 
 1. **Managed secret store (recommended to start).** Uses the existing private key, so the public key inside every shipped scheduler stays valid. The key is exposed only to the signing function.
 2. **Hardware-backed key manager (AWS KMS or Google Cloud KMS).** The key can sign but never be read out, which is stronger. It means generating a new key pair, so a new public key must ship in a scheduler release. To avoid a flag day, the scheduler would be changed to trust a list of public keys and the key format would carry a key id. I have not confirmed current Ed25519 support or import options in each cloud's KMS; check before choosing this.
+   Status: the service in `licensing_service/` supports both. Set `SigningKmsKeyArn` for option 2, or `SigningSecretArn` for option 1 (see its README for the protections option 1 needs). Option 2 has not been run against a real account.
 3. In every case, keep an offline backup of the signing material under the same two-person rule as in the runbook.
 
 ## 8. Known limits and decisions

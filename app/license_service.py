@@ -10,6 +10,7 @@ from app.config import settings
 from app.database import get_db_context
 from app.models import LicenseKey
 from app.security import vault_crypto
+from app.vault import PLAIN_LICENSE_PREFIX
 
 logger = logging.getLogger("scheduler.license")
 
@@ -18,16 +19,24 @@ _cache: dict = {"at": 0.0, "status": None}
 _last_block_log = 0.0
 
 
-def current_license(db: Session) -> Optional[L.License]:
-    """The newest active key that still verifies against the public key (a tampered DB row is ignored)."""
-    row = db.query(LicenseKey).filter(LicenseKey.is_active == True).order_by(LicenseKey.id.desc()).first()  # noqa: E712
-    if not row:
+def license_from_row(row) -> Optional[L.License]:
+    """The licence a stored row holds, if it still verifies against the public key (a tampered row is ignored).
+    New rows hold the key as it is (it is signed, not secret); rows from earlier releases hold it encrypted."""
+    if row is None:
         return None
     try:
-        return L.parse_key(vault_crypto.decrypt_secret(row.encrypted_key) or "")
+        stored = row.encrypted_key or ""
+        text = stored[len(PLAIN_LICENSE_PREFIX):] if stored.startswith(PLAIN_LICENSE_PREFIX) else (vault_crypto.decrypt_secret(stored) or "")
+        return L.parse_key(text)
     except Exception as exc:
         logger.warning("Stored license key failed verification and is ignored: %s", exc)
         return None
+
+
+def current_license(db: Session) -> Optional[L.License]:
+    """The newest active key that still verifies against the public key."""
+    row = db.query(LicenseKey).filter(LicenseKey.is_active == True).order_by(LicenseKey.id.desc()).first()  # noqa: E712
+    return license_from_row(row)
 
 
 def get_status(db: Optional[Session] = None, use_cache: bool = True) -> L.LicenseStatus:
