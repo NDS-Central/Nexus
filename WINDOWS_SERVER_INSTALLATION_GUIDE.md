@@ -360,7 +360,13 @@ Use this for a friendly name on port 443 with a corporate certificate. Set `HOST
 
 To serve NexusOrchestrator on **`https://scheduler.yourcompany.com` (Port 443)** using a corporate TLS certificate:
 1. Install **IIS** on the Windows Server along with the **IIS URL Rewrite** and **Application Request Routing (ARR)** modules.
-2. In `.env`, set `HOST=127.0.0.1` so Uvicorn listens only locally while IIS handles external TLS.
+2. In `.env`, set these three lines, then restart the server (`.\restart_nexus.ps1`):
+   ```
+   HOST=127.0.0.1
+   TLS_TERMINATED_BY_PROXY=true
+   TRUSTED_PROXY_IPS=127.0.0.1
+   ```
+   `HOST=127.0.0.1` keeps Uvicorn reachable from this machine only while IIS handles external TLS. `TLS_TERMINATED_BY_PROXY=true` tells the app that browsers arrive over HTTPS (it then sends the HSTS header). `TRUSTED_PROXY_IPS=127.0.0.1` names the only proxy the app serves: a request that reaches the port from any other address is refused instead of being answered in clear text. A proxy on this same machine is always believed about the client's address and scheme, so the audit trail and the sign-in lockout see the real client either way. Do not set `SSL_CERTFILE` / `SSL_KEYFILE` (see below). If `HOST` is left at `0.0.0.0` with no certificate, the server logs a start-up error and listens on `127.0.0.1` only: that still works behind a local proxy, but it is the setting above that says so on purpose.
 3. In **IIS Manager**:
    - Open **Application Request Routing Cache** &rarr; *Server Proxy Settings* &rarr; check **Enable proxy**.
    - Create an IIS Site bound to `https` (`443` or custom HTTPS port such as `8090`) with your server's FQDN SSL certificate. **Give the site a folder of its own that holds only `web.config` (for example `C:\inetpub\nexus-proxy`). Do not use the install folder as the site's physical path.** The install folder is locked down to Administrators and the service account (section 3), so IIS cannot read a `web.config` there and answers every request with `HTTP 500.19 ... Cannot read configuration file due to insufficient permissions`. Opening the folder to IIS to make that error go away would also open `.env`, the vault key and the database to the IIS worker identity. The lock-down is re-applied by every installer and upgrade run, so a site that pointed at the install folder stops working the first time one of them runs.
