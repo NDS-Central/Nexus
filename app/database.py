@@ -833,8 +833,10 @@ def init_db() -> None:
             conn.exec_driver_sql("UPDATE jobs SET version = 1 WHERE version IS NULL")
             conn.commit()
 
-        for table_name in rebuild_tables_with_autoincrement():
-            logger.info("Schema upgrade: rebuilt %s with AUTOINCREMENT (ids are no longer reused)", table_name)
+        # Order matters. Duplicates go first (the unique index made below would refuse them); then every model
+        # column is added; only then are tables rebuilt. A rebuild copies the old table's columns into a table made
+        # from the model, so a NOT NULL column the old table lacked would fail that copy and silently leave the
+        # table without AUTOINCREMENT.
         with engine.connect() as conn:
             renumbered = dedupe_job_revisions(conn)
             conn.commit()
@@ -847,6 +849,9 @@ def init_db() -> None:
             for change in sync_schema_with_models(conn):
                 logger.info("Schema upgrade: %s", change)
             conn.commit()
+
+        for table_name in rebuild_tables_with_autoincrement():
+            logger.info("Schema upgrade: rebuilt %s with AUTOINCREMENT (ids are no longer reused)", table_name)
 
         # The write-once guard goes on last: the repairs above (and the table rebuilds) legitimately rewrite rows.
         try:

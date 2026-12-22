@@ -171,6 +171,31 @@ async def test_upgrade_from_older_database():
         check("upgrade: a job that existed before can be edited", db.query(Job).filter(Job.id == job_id).first().description == "edited after the upgrade")
 
 
+def test_old_table_gets_autoincrement_and_new_columns():
+    """A table from before AUTOINCREMENT that also lacks a NOT NULL column is brought up in the right order."""
+    import re
+    with db_engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        conn.execute(text("INSERT INTO batch_queues (name, max_concurrency, is_paused, created_at) VALUES ('old-queue', 2, 0, CURRENT_TIMESTAMP)"))
+        sql = conn.execute(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='batch_queues'")).scalar()
+        old_sql = re.sub(r"\s+AUTOINCREMENT", "", sql)
+        old_sql = re.sub(r"\n?\s*is_paused[^,\n]*,", "", old_sql, count=1).replace("batch_queues", "batch_queues_old", 1)
+        conn.execute(text(old_sql))
+        conn.execute(text("INSERT INTO batch_queues_old (id, name, max_concurrency, created_at) SELECT id, name, max_concurrency, created_at FROM batch_queues"))
+        conn.execute(text("DROP TABLE batch_queues"))
+        conn.execute(text("ALTER TABLE batch_queues_old RENAME TO batch_queues"))
+        conn.execute(text("PRAGMA foreign_keys=ON"))
+    check("migration order: the test table is old (no AUTOINCREMENT, no is_paused)",
+          "is_paused" not in columns_of("batch_queues"))
+    init_db()
+    with db_engine.connect() as conn:
+        sql = conn.execute(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='batch_queues'")).scalar()
+        names = [r[0] for r in conn.execute(text("SELECT name FROM batch_queues")).fetchall()]
+    check("migration order: the missing column is added and the table is still rebuilt with AUTOINCREMENT",
+          "is_paused" in columns_of("batch_queues") and "AUTOINCREMENT" in sql.upper(), sql[:200])
+    check("migration order: its rows survive", "old-queue" in names, str(names))
+
+
 def test_schema_level_and_foreign_keys():
     with get_db_context() as db:
         db.query(SystemState).filter(SystemState.key == "schema_version").update({"value": str(database.SCHEMA_VERSION + 5)})
@@ -611,6 +636,7 @@ def test_state_files():
 async def main_async():
     await test_upgrade_from_older_database()
     test_schema_level_and_foreign_keys()
+    test_old_table_gets_autoincrement_and_new_columns()
     test_time_zone()
     await test_stop_rules()
     test_result_fencing()
