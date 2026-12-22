@@ -302,6 +302,20 @@ def get_run(
     return resp
 
 
+def stored_run_payload(run_id: int) -> Optional[dict]:
+    """A run that is not in memory (finished, or on another instance), as the stream sends it. Blocking: call it with asyncio.to_thread."""
+    tail = settings.LIVE_OUTPUT_TAIL_CHARS
+    with get_db_context() as sdb:
+        r = sdb.query(JobRun).filter(JobRun.id == run_id).first()
+        if not r:
+            return None
+        return {
+            "run_id": r.id, "job_id": r.job_id, "status": r.status, "is_live": r.status in ("running", "queued"),
+            "elapsed_seconds": r.duration_seconds, "exit_code": r.exit_code,
+            "stdout": (r.stdout or "")[-tail:], "stderr": (r.stderr or "")[-tail:],
+        }
+
+
 @router.get("/{run_id}/live")
 def get_live_run_console(
     run_id: int,
@@ -415,23 +429,12 @@ async def stream_live_run_sse(
                 else:
                     await asyncio.sleep(0.5)
             else:
-                with get_db_context() as sdb:
-                    r = sdb.query(JobRun).filter(JobRun.id == run_id).first()
-                    if not r:
-                        break
-                    payload = {
-                        "run_id": r.id,
-                        "job_id": r.job_id,
-                        "status": r.status,
-                        "is_live": r.status in ("running", "queued"),
-                        "elapsed_seconds": r.duration_seconds,
-                        "exit_code": r.exit_code,
-                        "stdout": r.stdout or "",
-                        "stderr": r.stderr or "",
-                    }
-                    yield f"data: {json.dumps(payload)}\n\n"
-                    if r.status not in ("running", "queued"):
-                        break
+                payload = await asyncio.to_thread(stored_run_payload, run_id)
+                if payload is None:
+                    break
+                yield f"data: {json.dumps(payload)}\n\n"
+                if not payload["is_live"]:
+                    break
                 await asyncio.sleep(0.8)
 
     return StreamingResponse(_event_gen(), media_type="text/event-stream")

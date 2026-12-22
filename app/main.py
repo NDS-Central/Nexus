@@ -233,8 +233,9 @@ async def lifespan(app: FastAPI):
             key_check(db)
     # Key files: this is the server process (never an installer or an administrator's shell), so it is the
     # right account to bind them to.
+    from app.audit import protect_audit_chain_key
     from app.config import protect_auth_signing_key
-    for protect in (getattr(security_module, "apply_master_key_protection", None), protect_auth_signing_key):
+    for protect in (getattr(security_module, "apply_master_key_protection", None), protect_auth_signing_key, protect_audit_chain_key):
         if protect is None:
             continue
         try:
@@ -413,7 +414,9 @@ def _is_trusted_proxy(address: Optional[str]) -> bool:
     except ValueError:
         return False
     if ip.is_loopback:
-        return True   # a proxy on this machine (IIS, nginx) is always believed
+        # A proxy on this machine (IIS, nginx) is believed once a proxy is declared at all. With none declared a
+        # local process could otherwise put any address in X-Forwarded-For and dodge the sign-in lockout.
+        return bool(settings.TLS_TERMINATED_BY_PROXY or _TRUST_ANY_PROXY or _TRUSTED_PROXY_NETWORKS)
     if _TRUST_ANY_PROXY:
         return True
     return any(ip in net for net in _TRUSTED_PROXY_NETWORKS)
@@ -472,8 +475,12 @@ class RequestGuardMiddleware:
             await send({"type": "websocket.close", "code": 4403})
             return
         body = json.dumps({"detail": detail}).encode("utf-8")
+        # This middleware sits outside SecurityHeadersMiddleware, so a refusal made here needs the headers itself.
         await send({"type": "http.response.start", "status": status,
-                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                                (b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"),
+                                (b"referrer-policy", b"same-origin"), (b"cache-control", b"no-store"),
+                                (b"content-security-policy", _CONTENT_SECURITY_POLICY.encode("latin-1"))]})
         await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope, receive, send):
@@ -505,7 +512,10 @@ class RequestGuardMiddleware:
                 if _TRUST_ANY_PROXY:
                     # With "*" there is no telling how many proxies there are; the last hop is the address
                     # the nearest proxy saw, which a client cannot forge.
-                    chosen = hops[-1] if hops else None
+                    # TRUSTED_PROXY_HOPS = how many of the last hops are proxies (Cloud Run behind IAP: the load
+                    # balancer's address is appended after the client's, so 2).
+                    n = max(1, int(settings.TRUSTED_PROXY_HOPS or 1))
+                    chosen = (hops[-n] if len(hops) >= n else hops[0]) if hops else None
                 else:
                     for hop in reversed(hops):
                         if not _is_trusted_proxy(hop):
@@ -749,7 +759,7 @@ def get_system_status(
     queues_cnt = db.query(BatchQueue).count()
     creds_cnt = db.query(Credential).count()
     mw_cnt = db.query(MaintenanceWindow).count()
-    active_mws = list_active_maintenance_window_names(db)
+    active_mws = list_active_maintenance_window_names(db, principal=principal)
 
     is_windows = platform.system().lower() == "windows"
     ps_detected = find_powershell_executable() is not None
@@ -884,24 +894,14 @@ async def websocket_live_run_console(websocket: WebSocket, run_id: int):
                 else:
                     await asyncio.sleep(0.5)
             else:
-                with get_db_context() as db:
-                    r = db.query(JobRun).filter(JobRun.id == run_id).first()
-                    if not r:
-                        await websocket.send_text(json.dumps({"error": "Run not found"}))
-                        break
-                    payload = {
-                        "run_id": r.id,
-                        "job_id": r.job_id,
-                        "status": r.status,
-                        "is_live": r.status in ("running", "queued"),
-                        "elapsed_seconds": r.duration_seconds,
-                        "exit_code": r.exit_code,
-                        "stdout": r.stdout or "",
-                        "stderr": r.stderr or "",
-                    }
-                    await websocket.send_text(json.dumps(payload))
-                    if r.status not in ("running", "queued"):
-                        break
+                from app.api.runs import stored_run_payload
+                payload = await asyncio.to_thread(stored_run_payload, run_id)
+                if payload is None:
+                    await websocket.send_text(json.dumps({"error": "Run not found"}))
+                    break
+                await websocket.send_text(json.dumps(payload))
+                if not payload["is_live"]:
+                    break
                 await asyncio.sleep(0.8)
     except WebSocketDisconnect:
         pass

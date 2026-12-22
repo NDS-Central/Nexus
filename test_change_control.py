@@ -147,6 +147,8 @@ def test_validation(client, admin, oper):
     check("conflict: a duplicate Client Folder name is a 409", r.status_code == 409, r.text[:200])
     r = client.post("/api/customers", json={"name": "NotGeneric", "code": "NG", "is_generic": True, "is_paused": True}, headers=admin)
     check("built-in: a new folder cannot make itself 'generic' or start paused", r.status_code == 201 and r.json()["is_generic"] is False and r.json()["is_paused"] is False, r.text[:200])
+    r = client.post("/api/queues", json={"name": "StartsPaused", "max_concurrency": 1, "is_paused": True}, headers=admin)
+    check("queue: one made paused is paused at once (not left active behind a 202)", r.status_code == 201 and r.json()["is_paused"] is True, r.text[:200])
     r = client.put(f"/api/customers/{dup_id}", json={"name": None}, headers=admin)
     check("conflict: an update cannot blank a required field", r.status_code in (400, 422), r.text[:200])
     r = client.put(f"/api/customers/{dup_id}", json={"default_queue_id": 98765}, headers=admin)

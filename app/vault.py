@@ -163,6 +163,13 @@ class CredentialVaultCrypto:
             return raw_32, cleaned.encode("utf-8"), mode, cleaned
         except Exception:
             # Arbitrary passphrase -> 256-bit key via PBKDF2-HMAC-SHA512 (legacy 200k SHA-256 kept for v1 Fernet).
+            from app.config import INSECURE_PLACEHOLDERS
+            if cleaned.lower() in INSECURE_PLACEHOLDERS or cleaned.lower().startswith(("change-this", "changeme", "your-")):
+                raise VaultKeyError(f"The master key from {source_label} is a placeholder, not a secret. Set a random "
+                                    "value (python -m app.vault_admin export-key shows the format) before the vault can be used.")
+            if len(cleaned) < 16:
+                logger.warning("The master key from %s is a short passphrase (%d characters); use at least 16 random "
+                               "characters, or a 32-byte key.", source_label, len(cleaned))
             legacy_kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=b"nexus-orchestrator-vault-kdf-salt",
                                     iterations=200_000)
             legacy_b64 = base64.urlsafe_b64encode(legacy_kdf.derive(cleaned.encode("utf-8")))

@@ -1,3 +1,4 @@
+from app.version import APP_VERSION
 import math
 import os
 import shutil
@@ -47,7 +48,7 @@ FONT_MONO_SM = _load_font(["consola.ttf", "cour.ttf"], 19)
 SCENES: List[Dict[str, Any]] = [
     {
         "chapter": "EXECUTIVE OVERVIEW",
-        "step_badge": "INTRO • PLATFORM SUMMARY (v2.4.0)",
+        "step_badge": f"INTRO • PLATFORM SUMMARY (v{APP_VERSION})",
         "title": "NexusOrchestrator Enterprise Automation Platform",
         "narration": (
             "Welcome to the executive overview of Nexus Orchestrator version 2 point 4. "
@@ -63,9 +64,9 @@ SCENES: List[Dict[str, Any]] = [
             "Proactive Governance: Email & SMS Alerts, Auto Log Retention & AD / OIDC SSO",
             "Secure by Default: Encrypted Vault, Role-Based Users, Login Lockout & Valid Schedules",
         ],
-        "window_title": "NexusOrchestrator v2.4.0 — Enterprise Control Plane",
+        "window_title": f"NexusOrchestrator v{APP_VERSION} — Enterprise Control Plane",
         "code_lines": [
-            ("header", "NEXUSORCHESTRATOR v2.4.0 ARCHITECTURE"),
+            ("header", f"NEXUSORCHESTRATOR v{APP_VERSION} ARCHITECTURE"),
             ("ok",     "✓ Script Engines     : PowerShell, Batch, Python, Bash, Perl, sh"),
             ("ok",     "✓ DAG & SLA Engine   : On-Success/Failure Chains + SLA Watchdogs"),
             ("ok",     "✓ Live Operations    : Live Console Stream + 1-Click Process Stop"),
@@ -347,7 +348,7 @@ SCENES: List[Dict[str, Any]] = [
             ("amber",  "IIS HTTPS Proxy : https://server.corp.internal:8090 -> :8091"),
             ("plain",  "----------------------------------------------------------"),
             ("ok",     "✓ Boot Service Active (SERVICE_AUTO_START / SYSTEM)"),
-            ("ok",     "✓ NexusOrchestrator v2.4.0 • Enterprise Production Ready"),
+            ("ok",     f"✓ NexusOrchestrator v{APP_VERSION} • Enterprise Production Ready"),
         ],
     },
 ]

@@ -52,3 +52,6 @@ certs
 .initial_admin_password.txt
 .rotated_passwords.txt
 .shutdown_request
+# vault key rotation files and the server state folder
+.master.key.*
+data/

@@ -72,6 +72,12 @@ function Invoke-Gcloud {
     & gcloud @args
     if ($LASTEXITCODE -ne 0) { throw "gcloud $($args -join ' ') failed (exit code $LASTEXITCODE). Nothing after this step was done." }
 }
+
+# For commands that read a secret from standard input (a password on the command line shows in process listings).
+function Invoke-GcloudStdin([string]$Stdin) {
+    $Stdin | & gcloud @args
+    if ($LASTEXITCODE -ne 0) { throw "gcloud $($args -join ' ') failed (exit code $LASTEXITCODE)." }
+}
 function Test-Gcloud {
     $ErrorActionPreference = "Continue"   # gcloud writes its messages to stderr; that is not an error here
     & gcloud @args 2>$null | Out-Null
@@ -147,9 +153,9 @@ if (-not (Test-Gcloud secrets describe $DbPasswordSecret "--project=$ProjectId")
     $DbPassword = New-RandomHex 24   # hex: safe inside a database URL
     $Users = @((Get-Gcloud sql users list "--instance=$SqlInstanceName" "--project=$ProjectId" "--format=value(name)") -split "\s+")
     if ($Users -contains $DbUser) {
-        Invoke-Gcloud sql users set-password $DbUser "--instance=$SqlInstanceName" "--password=$DbPassword" "--project=$ProjectId"
+        Invoke-GcloudStdin $DbPassword sql users set-password $DbUser "--instance=$SqlInstanceName" "--prompt-for-password" "--project=$ProjectId"
     } else {
-        Invoke-Gcloud sql users create $DbUser "--instance=$SqlInstanceName" "--password=$DbPassword" "--project=$ProjectId"
+        Invoke-GcloudStdin $DbPassword sql users create $DbUser "--instance=$SqlInstanceName" "--prompt-for-password" "--project=$ProjectId"
     }
     $SecretTmp = [System.IO.Path]::GetTempFileName()
     try {

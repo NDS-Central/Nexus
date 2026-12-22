@@ -164,6 +164,15 @@ try {
     }
     Expand-Archive -Path $ZipPath -DestinationPath $TargetDir -Force
     Remove-Item $ZipPath -Force
+    # A package made from a release folder holds one wrapper folder (NexusOrchestrator_<version>_<commit>\); the
+    # installer expects run.py directly in $TargetDir, so the contents are moved up one level.
+    if (-not (Test-Path (Join-Path $TargetDir "run.py"))) {
+        $Wrapper = @(Get-ChildItem -Path $TargetDir -Directory -Force | Where-Object { Test-Path (Join-Path $_.FullName "run.py") })
+        if ($Wrapper.Count -eq 1) {
+            Get-ChildItem -Path $Wrapper[0].FullName -Force | Move-Item -Destination $TargetDir -Force
+            Remove-Item -LiteralPath $Wrapper[0].FullName -Recurse -Force
+        }
+    }
     foreach ($Needed in @("run.py", "install_windows_server.ps1", "requirements.txt", "constraints.txt")) {
         if (-not (Test-Path (Join-Path $TargetDir $Needed))) { throw "The package is incomplete: $Needed is missing." }
     }

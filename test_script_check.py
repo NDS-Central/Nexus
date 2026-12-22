@@ -182,7 +182,16 @@ def test_endpoint():
     check("viewers do not have that permission", "manage_jobs" not in ROLE_PERMISSIONS.get("viewer", ()))
 
 
+def test_using_load_bypass():
+    from app.script_check import _neutralise_using_lines
+    for text in ("a;using module \\\\h\\s\\m", "<#c#>using module x", "using`\nmodule x", "USING ASSEMBLY y"):
+        out, n = _neutralise_using_lines(text)
+        check(f"using-load: {text!r} cannot reach the parser", n == 1 and "using" not in out.lower(), out)
+    check("using-load: $using:x is untouched", _neutralise_using_lines("$using:x")[0] == "$using:x")
+
+
 def main() -> int:
+    test_using_load_bypass()
     test_python()
     test_powershell()
     test_shell()

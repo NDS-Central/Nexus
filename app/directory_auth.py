@@ -146,6 +146,7 @@ def account_key(username: str) -> str:
         raw = raw.split("\\", 1)[1]
     elif "@" in raw:
         raw = raw.split("@", 1)[0]
+    raw = raw.strip()   # "DOMAIN\\ name" and "name @domain" are the same account split_account looks up
     return raw if len(raw) <= 64 else "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
 
 
@@ -164,9 +165,13 @@ def identity_from_token(handle) -> Tuple[str, str, str, List[str]]:
     """
     sid, domain, name = secret_files.token_user(handle)
     local = machine_names()
+    allowed = allowed_ad_domains()
     groups: List[str] = []
     for group_sid, group_domain, group_name in secret_files.token_groups(handle):
         if not group_sid.startswith("S-1-5-21-") or group_domain.lower() in local:
+            continue
+        # A group of a domain that may not sign in here (a trusted forest's, via SID history) counts for nothing.
+        if allowed and group_domain.lower() not in allowed:
             continue
         groups.append(f"{group_domain.upper()}\\{group_name}")
     return sid, domain, name, groups
@@ -232,8 +237,18 @@ def _ldap_logon(domain: str, name: str, password: str) -> DirectoryResult:
         if not base_dn:
             return DirectoryResult(False, typed, name, [], "The account authenticated, but AD_LDAP_BASE_DN is not set, so "
                                    "its groups cannot be read.", lookup_failed=True)
-        found = conn.search(base_dn, f"(sAMAccountName={escape_filter_chars(name)})",
-                            attributes=["memberOf", "objectSid", "displayName", "sAMAccountName"])
+        wanted_attrs = ["memberOf", "objectSid", "displayName", "sAMAccountName"]
+        found = False
+        if domain and "." in domain:
+            # Bound with name@domain: that is a userPrincipalName, so look up that exact account. The UPN prefix can
+            # equal a DIFFERENT user's sAMAccountName, and the first hit of that search is not who just signed in.
+            found = conn.search(base_dn, f"(userPrincipalName={escape_filter_chars(name + '@' + domain)})", attributes=wanted_attrs)
+        if not found or not conn.entries:
+            found = conn.search(base_dn, f"(sAMAccountName={escape_filter_chars(name)})", attributes=wanted_attrs)
+        if found and len(conn.entries) > 1:
+            return DirectoryResult(False, typed, name, [], f"The account authenticated, but {len(conn.entries)} directory entries "
+                                   f"match '{name}' under {base_dn}; the right one cannot be told apart. Narrow AD_LDAP_BASE_DN.",
+                                   lookup_failed=True)
         if not found or not conn.entries:
             return DirectoryResult(False, typed, name, [], "The account authenticated, but it was not found under "
                                    f"{base_dn}, so its groups cannot be read.", lookup_failed=True)
@@ -243,7 +258,12 @@ def _ldap_logon(domain: str, name: str, password: str) -> DirectoryResult:
         for dn in attrs.get("memberOf") or []:
             first = str(dn).split(",", 1)[0]
             if first.upper().startswith("CN="):
-                groups.append(f"{domain.upper()}\\{first[3:]}")
+                # A group of a trusted domain is named after ITS domain (the DC= parts of its DN), not the signing-in
+                # user's, so a same-named group elsewhere cannot match a mapping written for this domain's group.
+                group_domain = ".".join(p.strip()[3:] for p in str(dn).split(",") if p.strip().upper().startswith("DC="))
+                own = (domain or "").lower().split(".")[0]
+                shown = domain.upper() if (not group_domain or group_domain.lower().split(".")[0] == own) else group_domain.split(".")[0].upper()
+                groups.append(f"{shown}\\{first[3:]}")
         sid_raw = (attrs.get("objectSid") or [None])[0]
         sid = sid_raw if isinstance(sid_raw, str) else (_sid_bytes_to_string(sid_raw) if sid_raw else None)
         display = str((attrs.get("displayName") or [name])[0])
@@ -273,8 +293,9 @@ def recheck_active_directory_account(canonical_username: str, directory_id: Opti
     'unsupported' = no LDAP URL or no service account configured (nothing can be checked); 'unreachable' = the
     directory did not answer (the caller decides; it must not treat that as 'account gone').
     """
-    if not settings.AD_LDAP_URL or not settings.AD_LDAP_BIND_USER:
-        return DirectoryRecheck("unsupported", detail="No AD_LDAP_URL / AD_LDAP_BIND_USER configured.")
+    if not settings.AD_LDAP_URL or not settings.AD_LDAP_BIND_USER or not settings.AD_LDAP_BIND_PASSWORD:
+        # An empty password would be an unauthenticated bind, which some directories accept and answer with nothing.
+        return DirectoryRecheck("unsupported", detail="No AD_LDAP_URL / AD_LDAP_BIND_USER / AD_LDAP_BIND_PASSWORD configured.")
     domain, name = split_account(canonical_username)
     url = settings.AD_LDAP_URL
     secure = url.lower().startswith("ldaps://")
@@ -313,7 +334,12 @@ def recheck_active_directory_account(canonical_username: str, directory_id: Opti
         for dn in attrs.get("memberOf") or []:
             first = str(dn).split(",", 1)[0]
             if first.upper().startswith("CN="):
-                groups.append(f"{domain.upper()}\\{first[3:]}")
+                # A group of a trusted domain is named after ITS domain (the DC= parts of its DN), not the signing-in
+                # user's, so a same-named group elsewhere cannot match a mapping written for this domain's group.
+                group_domain = ".".join(p.strip()[3:] for p in str(dn).split(",") if p.strip().upper().startswith("DC="))
+                own = (domain or "").lower().split(".")[0]
+                shown = domain.upper() if (not group_domain or group_domain.lower().split(".")[0] == own) else group_domain.split(".")[0].upper()
+                groups.append(f"{shown}\\{first[3:]}")
         return DirectoryRecheck("ok", groups, "The directory account is present and enabled.")
     except Exception as exc:
         return DirectoryRecheck("unreachable", detail=f"The directory could not be asked ({exc}).")
@@ -412,10 +438,16 @@ def verify_id_token(id_token: str, jwks: Dict[str, Any], issuer: str, client_id:
                 ).public_key()
                 pad = padding.PKCS1v15() if alg[:2] == "RS" else padding.PSS(
                     mgf=padding.MGF1(digest), salt_length=digest.digest_size)
+                if public.key_size < 2048:
+                    continue   # a provider key that small can be factored
                 public.verify(signature, signing_input, pad, digest)
                 verified = True
             elif alg[:2] == "ES" and jwk.get("kty") == "EC":
                 curve = {"P-256": ec.SECP256R1(), "P-384": ec.SECP384R1(), "P-521": ec.SECP521R1()}[jwk["crv"]]
+                # The curve must be the one the algorithm names, and the signature must be exactly r || s for it.
+                expected_crv, size = {"256": ("P-256", 32), "384": ("P-384", 48), "512": ("P-521", 66)}[alg[2:]]
+                if jwk["crv"] != expected_crv or len(signature) != 2 * size:
+                    continue
                 public = ec.EllipticCurvePublicNumbers(
                     int.from_bytes(_b64url_decode(jwk["x"]), "big"), int.from_bytes(_b64url_decode(jwk["y"]), "big"), curve
                 ).public_key()

@@ -811,7 +811,7 @@ def approver_set_up_by_requester(db, principal, req: JobChangeRequest) -> Option
         db.query(AuditLog)
         .filter(
             AuditLog.actor == req.requested_by,
-            AuditLog.action.in_(["USER_CREATED", "USER_UPDATED", "USER_PASSWORD_RESET", "API_KEY_CREATED", "API_KEY_ROTATED"]),
+            AuditLog.action.in_(["USER_CREATED", "USER_UPDATED", "USER_PASSWORD_RESET", "USER_ROLE_RAISED", "TOTP_RESET", "SSO_MAPPING_CREATED", "API_KEY_CREATED", "API_KEY_ROTATED"]),
             AuditLog.target_name.in_([t for t in targets if t]),
             AuditLog.timestamp >= since,
         )

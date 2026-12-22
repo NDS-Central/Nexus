@@ -53,13 +53,14 @@ function Get-NexusServerProcess {
     #>
     param([Parameter(Mandatory = $true)][string]$ProjectDir)
     $dir = $ProjectDir.TrimEnd('\')
+    $likeDir = [WildcardPattern]::Escape($dir)   # [ ] * ? in a folder name are not wildcards here
     $venv = Join-Path $dir ".venv"
     return @(Get-CimInstance Win32_Process -Filter "Name like 'python%' or Name = 'cmd.exe'" -ErrorAction SilentlyContinue | Where-Object {
         if ($_.Name -like "python*") {
             ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($venv, [StringComparison]::OrdinalIgnoreCase)) -or
-            ($_.CommandLine -and $_.CommandLine -like "*$dir*run.py*")
+            ($_.CommandLine -and $_.CommandLine -like "*$likeDir*run.py*")
         } else {
-            $_.CommandLine -and ($_.CommandLine -like "*$dir*run.py*" -or $_.CommandLine -like "*$dir*start_nexus_task.cmd*")
+            $_.CommandLine -and ($_.CommandLine -like "*$likeDir*run.py*" -or $_.CommandLine -like "*$likeDir*start_nexus_task.cmd*")
         }
     })
 }

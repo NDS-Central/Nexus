@@ -22,6 +22,8 @@ RUN case "${PYTHON_IMAGE}" in *@sha256:*) ;; *) if [ "${REQUIRE_DIGEST_PIN}" = "
 RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates \
     && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
        | gpg --dearmor -o /microsoft-archive-keyring.gpg \
+    && gpg --show-keys --with-colons /microsoft-archive-keyring.gpg | grep -q '^fpr:::::::::BC528686B50D79E339D3721CEB3E94ADBE1229CF:' \
+    || { echo "ERROR: the key downloaded from packages.microsoft.com is not Microsoft's package signing key" >&2; exit 1; } \
     && rm -rf /var/lib/apt/lists/*
 
 # ------------------------------------------------------------------------------

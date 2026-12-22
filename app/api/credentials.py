@@ -28,7 +28,7 @@ class RevealRequest(BaseModel):
 
 def _public_settings(c: Credential) -> dict:
     try:
-        extra = vault_crypto.decrypt_json(c.encrypted_extra) or {}
+        extra = vault_crypto.decrypt_json(c.encrypted_extra, credential_context(c.id, "extra")) or {}
     except Exception:
         return {}
     return {k: extra[k] for k in PUBLIC_EXTRA_KEYS if k in extra}
@@ -59,7 +59,7 @@ def _audit_view(c: Credential) -> dict:
     view = {field: getattr(c, field) for field in _AUDITED_FIELDS}
     view["has_secret"] = bool(c.encrypted_secret)
     try:
-        view["extra_settings"] = sorted((vault_crypto.decrypt_json(c.encrypted_extra) or {}).keys())
+        view["extra_settings"] = sorted((vault_crypto.decrypt_json(c.encrypted_extra, credential_context(c.id, "extra")) or {}).keys())
     except Exception:
         view["extra_settings"] = "(unreadable)"
     return view
@@ -274,7 +274,7 @@ def update_credential(
             cred.encrypted_extra = None
         else:
             try:
-                merged = dict(vault_crypto.decrypt_json(cred.encrypted_extra, strict=True) or {})
+                merged = dict(vault_crypto.decrypt_json(cred.encrypted_extra, credential_context(cred.id, "extra"), strict=True) or {})
             except ValueError:
                 # Merging into nothing would replace the stored key or passphrase with only what this form
                 # sent, which is exactly what the merge exists to prevent.
@@ -433,15 +433,26 @@ def delete_credential(
 ):
     cred = _scoped_credential(db, principal, cred_id=cred_id, to_change=True)
     from app.models import Job, Customer
-    used_by = [f"job '{j.name}'" for j in db.query(Job).all()
-               if (j.run_as_credential_id == cred.id or cred.id in j.get_credential_ids_list())
-               and principal.can_access_customer(j.customer_id)]
-    used_by += [f"client folder '{c.name}'" for c in
-                db.query(Customer).filter(Customer.default_run_as_credential_id == cred.id).all()
-                if principal.can_access_customer(c.id)]
-    if used_by:
+    # Everything that uses it counts, in folders this person cannot see too; those are only counted, not named.
+    users = [(j.customer_id, f"job '{j.name}'") for j in db.query(Job).all()
+             if j.run_as_credential_id == cred.id or cred.id in j.get_credential_ids_list()]
+    users += [(c.id, f"client folder '{c.name}'") for c in
+              db.query(Customer).filter(Customer.default_run_as_credential_id == cred.id).all()]
+    used_by = [label for cid, label in users if principal.can_access_customer(cid)]
+    hidden = sum(1 for cid, _ in users if not principal.can_access_customer(cid))
+    from app.config import settings as _settings
+    for in_use, what in (
+        (_settings.JOB_DEFAULT_RUN_AS_CREDENTIAL, "the server's default Run-As account (JOB_DEFAULT_RUN_AS_CREDENTIAL)"),
+        ((_settings.SMTP_CREDENTIAL_NAME or "SMTP_RELAY") if _settings.SMTP_ENABLED else None, "the alert e-mail relay"),
+        ((_settings.SMS_CREDENTIAL_NAME or "SMS_GATEWAY") if _settings.SMS_ENABLED else None, "the SMS gateway"),
+    ):
+        if in_use and str(in_use).strip().lower() == cred.name.strip().lower():
+            used_by.append(what)
+    if used_by or hidden:
         # Deleting a Run-As credential would make its jobs run as the scheduler's own service account instead.
         shown = ", ".join(used_by[:5]) + (f" and {len(used_by) - 5} more" if len(used_by) > 5 else "")
+        if hidden:
+            shown += (", " if shown else "") + f"{hidden} item(s) in Client Folders outside yours"
         raise HTTPException(status_code=409, detail=f"Credential '{cred.name}' is still used by {shown}. Remove it from those first.")
 
     log_audit_event(

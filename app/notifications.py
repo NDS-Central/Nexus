@@ -192,6 +192,11 @@ def _load_smtp_runtime_config(db) -> Dict[str, Any]:
 
     cred_name = settings.SMTP_CREDENTIAL_NAME or "SMTP_RELAY"
     cred = db.query(Credential).filter(Credential.name == cred_name).first()
+    if cred and cred.host and cfg["host"] and cred.host.strip().lower() != str(cfg["host"]).strip().lower():
+        # The mail server comes from .env but the vault credential is for another one: its password must not be
+        # sent to a server it was not stored for.
+        logger.warning("The %s credential is for %s but SMTP_HOST is %s; the credential's login is not used.", cred_name, cred.host, cfg["host"])
+        cred = None
     if cred:
         try:
             dec_pw = vault_crypto.decrypt_secret(cred.encrypted_secret, credential_context(cred.id, "secret")) or ""
