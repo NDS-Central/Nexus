@@ -116,7 +116,7 @@ def usable_credential_ids(db: Session, principal: Principal) -> Optional[set]:
 
 
 def assert_may_attach_credentials(db: Session, principal: Principal, credential_ids: Iterable[Optional[int]],
-                                  customer_id: Optional[int]) -> None:
+                                  customer_id: Optional[int], require_permission: bool = True) -> None:
     """
     Raises 403 unless this principal may put these credentials on a job (or Client Folder default) of the given
     Client Folder. Attaching a credential to a job hands its secret to that job's script, so this is the check
@@ -129,7 +129,7 @@ def assert_may_attach_credentials(db: Session, principal: Principal, credential_
     wanted = sorted({int(c) for c in credential_ids if c is not None})
     if not wanted:
         return
-    if not principal.has_permission("use_credentials"):
+    if require_permission and not principal.has_permission("use_credentials"):
         raise HTTPException(
             status_code=403,
             detail=f"Access denied: role '{principal.role}' may not attach vault credentials to jobs (permission 'use_credentials').",

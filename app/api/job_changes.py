@@ -405,6 +405,7 @@ def _approver_scope_checks(db: Session, principal: Principal, job: Optional[Job]
             _assert_credentials_usable(
                 db, principal, job.id if job is not None else None,
                 payload.get("run_as_credential_id"), payload.get("credential_ids"), customer_id,
+                reviewing=True,
             )
         if "on_success_job_ids" in payload or "on_failure_job_ids" in payload:
             _assert_dag_targets_in_scope(
@@ -527,7 +528,9 @@ def _approve_request(req_id: int, body: Optional[DecisionBody], principal: Princ
             elif req.kind == "delete":
                 _approver_scope_checks(db, principal, job, {})
                 # Deleting a job removes its run logs, so the person who makes it happen must be allowed to.
-                assert_job_deletable(db, job, principal)
+                # Deleting a job removes its run logs: someone in the decision must be allowed to purge them. In
+                # production the approver role never holds that right, so the requester's right counts too.
+                assert_job_deletable(db, job, requester if requester is not None and requester.has_permission("purge_run_history") else principal)
                 record_revision(db, job, "deleted", before=before, author=author, approver=approver, change_request_id=req.id, note=req.note)
                 strip_job_from_chains(db, job.id, author, f"Job '{job.name}' was deleted (change request #{req.id})")
                 db.delete(job)

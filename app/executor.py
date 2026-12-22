@@ -495,8 +495,9 @@ class RunAsAccount:
 # Runs ON the remote Windows server for an inline/uploaded .bat: writes the text to a temp .bat, runs it with
 # cmd, deletes it, and returns the output plus a final marker line carrying the batch file's exit code.
 _WINRM_BATCH_REMOTE_BLOCK = r"""
-param($code, [string[]]$batchArgs)
+param($code, [string[]]$batchArgs, $jobEnv)
 "__NEXUS_PID__:$PID"
+if ($jobEnv) { foreach ($k in @($jobEnv.Keys)) { [Environment]::SetEnvironmentVariable([string]$k, [string]$jobEnv[$k], 'Process') } }
 $f = Join-Path $env:TEMP ('nexus_' + [guid]::NewGuid().ToString('N') + '.bat')
 try {
     [IO.File]::WriteAllText($f, $code, [Text.Encoding]::Default)
@@ -543,6 +544,12 @@ if ($env:_NEXUS_WINRM_ARGS_LIST) {
     $parsedArgs = ConvertFrom-Json -InputObject $env:_NEXUS_WINRM_ARGS_LIST
     foreach ($oneArg in $parsedArgs) { $jobArgs += [string]$oneArg }
 }
+# The job's variables (NEXUS_CRED_*, PARAM_*, TRIGGER_FILE_*, its own) travel in a private file, never on a command line.
+$jobEnv = @{}
+if ($env:_NEXUS_WINRM_ENV_FILE) {
+    $envObj = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($env:_NEXUS_WINRM_ENV_FILE))
+    foreach ($p in $envObj.PSObject.Properties) { $jobEnv[$p.Name] = [string]$p.Value }
+}
 """
 
 # Runs ON the remote Windows server for PowerShell text or a script that already exists there. The script is
@@ -553,9 +560,10 @@ if ($env:_NEXUS_WINRM_ARGS_LIST) {
 # a profile or temp folder. The first line reports the remote host process, so a stop or a timeout here can
 # end the work there; the last line carries the exit code.
 _WINRM_PS_REMOTE_BLOCK = r"""
-param([string]$kind, [string]$text, [string[]]$scriptArgs)
+param([string]$kind, [string]$text, [string[]]$scriptArgs, $jobEnv)
 $ErrorActionPreference = 'Continue'
 "__NEXUS_PID__:$PID"
+if ($jobEnv) { foreach ($k in @($jobEnv.Keys)) { [Environment]::SetEnvironmentVariable([string]$k, [string]$jobEnv[$k], 'Process') } }
 $exe = if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh' } else { Join-Path $PSHOME 'powershell.exe' }
 $global:LASTEXITCODE = 0
 if ($kind -eq 'inline') {
@@ -605,7 +613,7 @@ $sb = [ScriptBlock]::Create($env:_NEXUS_WINRM_BLOCK)
 $invokeParams = @{
     ComputerName = $env:_NEXUS_WINRM_HOST
     ScriptBlock  = $sb
-    ArgumentList = @($code, [string[]]$jobArgs)
+    ArgumentList = @($code, [string[]]$jobArgs, $jobEnv)
 }
 """ + _WINRM_LOCAL_TAIL
 
@@ -614,7 +622,7 @@ _WINRM_WRAPPER_INLINE = _WINRM_CRED_PREAMBLE + r"""
 $invokeParams = @{
     ComputerName = $env:_NEXUS_WINRM_HOST
     ScriptBlock  = {""" + _WINRM_PS_REMOTE_BLOCK + r"""}
-    ArgumentList = @('inline', $code, [string[]]$jobArgs)
+    ArgumentList = @('inline', $code, [string[]]$jobArgs, $jobEnv)
 }
 """ + _WINRM_LOCAL_TAIL
 
@@ -623,7 +631,7 @@ _WINRM_WRAPPER_REMOTE_PATH = _WINRM_CRED_PREAMBLE + r"""
 $invokeParams = @{
     ComputerName = $env:_NEXUS_WINRM_HOST
     ScriptBlock  = {""" + _WINRM_PS_REMOTE_BLOCK + r"""}
-    ArgumentList = @('path', $env:_NEXUS_WINRM_REMOTE_PATH, [string[]]$jobArgs)
+    ArgumentList = @('path', $env:_NEXUS_WINRM_REMOTE_PATH, [string[]]$jobArgs, $jobEnv)
 }
 """ + _WINRM_LOCAL_TAIL
 
@@ -823,7 +831,7 @@ class ExecutionResult:
 # that could read AUTH_SECRET_KEY could forge an administrator session, and ENCRYPTION_MASTER_KEY opens the vault.
 _SERVER_SECRET_ENV_NAMES = frozenset({
     "ENCRYPTION_MASTER_KEY", "AUTH_SECRET_KEY", "AGENT_SHARED_SECRET", "AGENT_SECRETS", "DEFAULT_ADMIN_PASSWORD",
-    "DATABASE_URL", "ANTHROPIC_API_KEY", "OIDC_CLIENT_SECRET",
+    "DATABASE_URL", "ANTHROPIC_API_KEY", "OIDC_CLIENT_SECRET", "ENCRYPTION_MASTER_KEY_PREVIOUS", "AD_LDAP_BIND_PASSWORD",
     "SMTP_USERNAME", "SMTP_PASSWORD", "SMS_TWILIO_ACCOUNT_SID", "SMS_TWILIO_AUTH_TOKEN", "SMS_WEBHOOK_TOKEN",
 })
 
@@ -852,7 +860,11 @@ def build_batch_command_line(target_script: str, args_list: List[str]) -> str:
     parts = ['"' + target_script.replace('"', '') + '"']
     for a in args_list:
         a = str(a)
-        if a == "" or _CMD_NEEDS_QUOTING.search(a):
+        if "%" in a:
+            # cmd expands %NAME% even inside double quotes (an argument could read NEXUS_CRED_* from the
+            # environment); ^% outside the quotes is a literal percent sign.
+            parts.append("^%".join('"' + piece.replace('"', '""') + '"' for piece in a.split("%")))
+        elif a == "" or _CMD_NEEDS_QUOTING.search(a):
             parts.append('"' + a.replace('"', '""') + '"')
         else:
             parts.append(a)
@@ -1556,6 +1568,10 @@ async def run_script(
                 execution_env["_NEXUS_WINRM_USER"] = run_as.qualified_name
                 execution_env["_NEXUS_WINRM_PASS"] = run_as.password
             winrm_stop_env = dict(execution_env)
+            ef = _private_temp_file(run_dir, mode="w", suffix=".winrm-env.json", encoding="utf-8", newline="")
+            ef.write(_json.dumps({str(k): str(v) for k, v in merged_env_overrides.items() if v is not None}))
+            ef.close()
+            execution_env["_NEXUS_WINRM_ENV_FILE"] = str(Path(ef.name).resolve())
             stopper = _OnceStopper(lambda: _winrm_remote_stop(ps_exe, winrm_stop_env, pid_file))
 
             if remote_script_body:
@@ -1621,27 +1637,47 @@ async def run_script(
                 if local_cand.exists():
                     ssh_inline_body = local_cand.read_text(encoding="utf-8")
 
+            import base64 as _b64
             import shlex as _shlex
             quoted_args = " ".join(_shlex.quote(a) for a in args_list)
-            if ssh_inline_body is not None:
-                stdin_payload = ssh_inline_body.replace("\r\n", "\n").encode("utf-8")
-                if stype_low == "perl":
-                    remote_cmd = f"perl - {quoted_args}".strip()
-                elif stype_low == "python":
-                    remote_cmd = f"python3 - {quoted_args}".strip()
-                elif stype_low in ("bash", "shell"):
-                    # The remote shell first reports its process id (taken out of the output again), so that a
-                    # stop or a timeout here can end the script there instead of only the local ssh.
-                    shell = "bash" if stype_low == "bash" else "sh"
-                    remote_cmd = (
-                        f"sh -c 'echo {_LeadingMarkerFilter.PREFIX}$$ >&2; exec {shell} -s -- \"$@\"' nexus {quoted_args}"
-                    ).strip()
-                    holder: Dict[str, Any] = {}
-                    stderr_filter = _LeadingMarkerFilter(holder)
-                    ssh_stop_base = list(ssh_base)
-                    stopper = _OnceStopper(lambda: _ssh_remote_stop(ssh_stop_base, holder))
-                else:
-                    remote_cmd = f"sh -s -- {quoted_args}".strip() if quoted_args else "sh -s"
+            # The job's variables (NEXUS_CRED_*, PARAM_*, TRIGGER_FILE_*, its own) are not carried by ssh, so they go
+            # to the remote shell as the first line of its standard input, never on a command line. shortcut: assumes
+            # a POSIX remote shell with base64 (the same assumption bash/shell jobs already made); a Windows
+            # OpenSSH target without sh only works for jobs that carry no variables.
+            env_exports = "".join(
+                f"export {k}={_shlex.quote(str(v))}\n" for k, v in merged_env_overrides.items()
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k)) and v is not None
+            )
+            if ssh_inline_body is not None or env_exports or stype_low in ("bash", "shell"):
+                remote_path = (script_path or "").strip()
+                if ssh_inline_body is None:
+                    if _SHELL_META.search(remote_path):
+                        raise ValueError(
+                            "The script path for an SSH job may not contain quotes or shell characters "
+                            "(; | & $ ` < >). The run was not started."
+                        )
+                    if " " in remote_path:
+                        remote_path = f'"{remote_path}"'
+                feeds_body = ssh_inline_body is not None
+                inner = {
+                    "perl": "perl -" if feeds_body else f"perl {remote_path}",
+                    "python": "python3 -" if feeds_body else f"python3 {remote_path}",
+                    "bash": 'bash -s --' if feeds_body else f"bash {remote_path}",
+                    "shell": 'sh -s --' if feeds_body else f"sh {remote_path}",
+                }.get(stype_low, "sh -s --" if feeds_body else remote_path)
+                stdin_payload = _b64.b64encode(env_exports.encode("utf-8")) + b"\n"
+                if feeds_body:
+                    stdin_payload += ssh_inline_body.replace("\r\n", "\n").encode("utf-8")
+                # The remote shell reports its process id first (taken out of the output again), so that a stop or a
+                # timeout here can end the script there instead of only the local ssh.
+                remote_cmd = (
+                    f"sh -c 'echo {_LeadingMarkerFilter.PREFIX}$$ >&2; read -r nx_e; "
+                    f"eval \"$(printf %s \"$nx_e\" | base64 -d)\"; exec {inner} \"$@\"' nexus {quoted_args}"
+                ).strip()
+                holder: Dict[str, Any] = {}
+                stderr_filter = _LeadingMarkerFilter(holder)
+                ssh_stop_base = list(ssh_base)
+                stopper = _OnceStopper(lambda: _ssh_remote_stop(ssh_stop_base, holder))
             else:
                 remote_path = (script_path or "").strip()
                 if _SHELL_META.search(remote_path):
@@ -1864,6 +1900,10 @@ async def run_script(
             confirmed = await asyncio.to_thread(stopper)
             if not confirmed and live_session is not None:
                 live_session.stop_confirmed = False
+        elif force_kill_leftovers and mode == "remote_ssh" and not runs_here and live_session is not None:
+            # Python, Perl and remote-file runs have no remote stopper: killing the local ssh does not end the
+            # script on the other server, so the stop is not confirmed and no retry may start beside it.
+            live_session.stop_confirmed = False
 
         # Collect what is left in the pipes. They normally close with the process; give up once nothing has
         # arrived for a few seconds, which means something the script started is holding them open.

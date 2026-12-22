@@ -47,19 +47,22 @@ from app.config import settings
 SHUTDOWN_REQUEST_FILE = os.path.join(PROJECT_ROOT, ".shutdown_request")
 
 
-PROCESS_STARTED = time.time()
+def _request_mtime():
+    try:
+        return os.path.getmtime(SHUTDOWN_REQUEST_FILE)
+    except OSError:
+        return None
+
+
+# A request file already there at start (left by the request that stopped the previous process, which a
+# locked-down folder keeps this account from deleting) is not a new request. Only a file touched after
+# this point is. (A fixed "started minus 2 seconds" window stopped a fast restart straight away.)
+_STALE_REQUEST_MTIME = _request_mtime()
 
 
 def _shutdown_requested() -> bool:
-    """
-    True when a request file written AFTER this process started is present. Once the install folder is locked
-    down the server cannot delete the file (the scripts that create it remove it), so its age is what tells a
-    new request from one that stopped the previous process. Two seconds of slack cover coarse file times.
-    """
-    try:
-        return os.path.getmtime(SHUTDOWN_REQUEST_FILE) >= PROCESS_STARTED - 2.0
-    except OSError:
-        return False
+    mtime = _request_mtime()
+    return mtime is not None and (_STALE_REQUEST_MTIME is None or mtime > _STALE_REQUEST_MTIME)
 
 
 def _watch_for_shutdown_request(server: "uvicorn.Server") -> None:

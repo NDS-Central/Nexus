@@ -156,7 +156,7 @@ Write-Host "  job account(s)  : $(if ($JobAccount.Count) { $JobAccount -join ', 
 
 # 1. Administrators own everything, so the service account cannot re-grant itself what step 3 takes away.
 if ($Elevated -or $WhatIfPreference) {
-    Invoke-Icacls @($InstallDir, "/setowner", "*$AdminSid", "/T", "/C", "/Q") "make Administrators the owner of the install folder and everything in it"
+    Invoke-Icacls @($InstallDir, "/setowner", "*$AdminSid", "/T", "/L", "/C", "/Q") "make Administrators the owner of the install folder and everything in it"
 }
 
 # 2. The folder itself: no inherited permissions; Administrators and SYSTEM full control, the service account
@@ -186,7 +186,7 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "remove every other account's access to
 
 #    Everything inside: drop every explicit grant (to anyone) so it carries exactly the folder's three entries.
 if (@(Get-ChildItem -LiteralPath $InstallDir -Force).Count -gt 0) {
-    Invoke-Icacls @((Join-Path $InstallDir "*"), "/reset", "/T", "/C", "/Q") "remove every other grant from the files and folders inside (Users, Everyone, Domain Users, named accounts...)"
+    Invoke-Icacls @((Join-Path $InstallDir "*"), "/reset", "/T", "/L", "/C", "/Q") "remove every other grant from the files and folders inside (Users, Everyone, Domain Users, named accounts...)"
 }
 
 # 3. Where the server writes. Nothing else is writable for the service account.

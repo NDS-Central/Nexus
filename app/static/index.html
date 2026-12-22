@@ -175,7 +175,7 @@
             <!-- Job changes waiting for a second person's approval -->
             <div id="job-approval-banner" class="hidden bg-amber-950/60 border border-amber-600/60 rounded-xl p-3 flex items-center justify-between flex-wrap gap-2 text-xs text-amber-100">
                 <div><i aria-hidden="true" class="fa-solid fa-user-check mr-1.5 text-amber-300"></i><span id="job-approval-banner-text"></span></div>
-                <button type="button" data-action="openChangeRequests" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium">Review changes</button>
+                <button type="button" data-action="openChangeRequests" class="px-3 py-1 rounded-lg bg-amber-700 hover:bg-amber-600 text-white font-medium">Review changes</button>
             </div>
             <!-- Customer Folder Pills Bar -->
             <div class="bg-slate-800/70 border border-slate-700/80 rounded-xl p-3 flex items-center justify-between flex-wrap gap-2">
@@ -234,7 +234,7 @@
                 <div class="flex items-center space-x-3">
                     <button type="button" id="btn-change-requests" data-action="openChangeRequests" title="Change requests: waiting, approved, rejected and withdrawn; history of deleted jobs" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-amber-500/60 text-xs text-amber-200 flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-user-check mr-1.5"></i> Change requests
-                        <span id="change-requests-count" class="hidden ml-1.5 px-1.5 rounded-full bg-amber-600 text-white text-[10px] font-bold" aria-label="waiting for approval"></span>
+                        <span id="change-requests-count" class="hidden ml-1.5 px-1.5 rounded-full bg-amber-700 text-white text-[10px] font-bold" aria-label="waiting for approval"></span>
                     </button>
                     <button data-requires="operate" data-action="scanMissedJobs" title="Scan for jobs missed during server downtime" class="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-amber-500/60 text-xs text-amber-300 flex items-center">
                         <i aria-hidden="true" class="fa-solid fa-clock-rotate-left mr-1.5"></i> Check Missed Runs
@@ -495,8 +495,8 @@
                         <button type="submit" class="bg-amber-700 hover:bg-amber-600 text-white rounded-lg px-3 py-1.5 font-semibold">+ Add Blackout Window</button>
                     </div>
                     <div id="mw-onetime-fields" class="hidden grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <input type="datetime-local" id="mw-form-start-at" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
-                        <input type="datetime-local" id="mw-form-end-at" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
+                        <input type="datetime-local" id="mw-form-start-at" aria-label="Blackout starts at" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
+                        <input type="datetime-local" id="mw-form-end-at" aria-label="Blackout ends at" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono">
                         <button type="submit" class="bg-amber-700 hover:bg-amber-600 text-white rounded-lg px-3 py-1.5 font-semibold">+ Add One-Time Blackout</button>
                     </div>
                 </form>
@@ -648,6 +648,10 @@
                             <span id="sso-status-pill" class="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800 text-[10px]">AD Enabled</span>
                         </div>
                         <form data-requires="manage_users" data-action-submit="handleCreateSsoMapping" data-args-submit='["$event"]' class="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs bg-slate-900/60 p-2.5 rounded-xl border border-slate-700/70">
+                            <select id="sso-map-provider" aria-label="Sign-in provider" class="sm:col-span-2 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
+                                <option value="active_directory">Active Directory</option>
+                                <option value="oidc">OIDC</option>
+                            </select>
                             <select id="sso-map-type" aria-label="Mapping type" class="sm:col-span-3 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200">
                                 <option value="group">AD / OIDC Group</option>
                                 <option value="user">AD / OIDC User</option>
@@ -1133,7 +1137,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-slate-300 font-medium mb-1">
                             Job Name *
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Job Name</strong><br/>Unique identifier for this job (e.g. <code>partner-ftp-poll</code>, <code>software1-daily-export</code>).</span>
                             </span>
                         </label>
@@ -1142,7 +1146,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-slate-300 font-medium mb-1">
                             Customer Job Folder
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Customer Job Folder</strong><br/>Assigns the job to a specific Customer folder or <b>Generic / Internal Support</b>. Blank server/path/permission fields automatically inherit from the Customer!</span>
                             </span>
                         </label>
@@ -1151,7 +1155,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-slate-300 font-medium mb-1">
                             Batch Queue
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Batch Queue</strong><br/>Choose <b>Single-Thread-Serial</b> (1 job at a time) to prevent overloading/collisions, or <b>Default-MultiThread</b> for parallel execution.</span>
                             </span>
                         </label>
@@ -1164,7 +1168,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-slate-300 font-medium mb-1">
                             Script Type *
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Script Interpreter</strong><br/>Supports PowerShell (<code>.ps1</code> including WinSCP/FTP modules), Windows Batch (<code>.bat/.cmd</code>), Python (<code>.py</code>), Bash (<code>.sh/.bash</code>), Perl (<code>.pl</code>), and POSIX Shell (<code>.sh</code>).</span>
                             </span>
                         </label>
@@ -1180,7 +1184,7 @@ cd C:\NexusOrchestrator
                     <div class="md:col-span-2">
                         <label class="block text-slate-300 font-medium mb-1">
                             Description
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Description</strong><br/>Business notes, SLA details, or downstream dependencies.</span>
                             </span>
                         </label>
@@ -1194,7 +1198,7 @@ cd C:\NexusOrchestrator
                         <div class="flex items-center space-x-4">
                             <label class="text-slate-300 font-medium">
                                 Script Storage:
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Disk vs Inline</strong><br/>• <b>Hard Drive File Path:</b> Stores zero code in the database; runs directly from disk or UNC share.<br/>• <b>Inline Code:</b> Stores script text inside the database.</span>
                                 </span>
                             </label>
@@ -1215,7 +1219,7 @@ cd C:\NexusOrchestrator
                     <div id="source-file-block">
                         <label class="block text-slate-400 mb-1">
                             Script Path on Hard Drive (relative to Customer script folder, <code>scripts/</code>, or full path)
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Script File Path</strong><br/>Examples: <code>sample_winscp_ftp_poll.ps1</code>, <code>D:\Jobs\CustA\import.ps1</code>, or <code>\\fileshare\scripts\job.bat</code>. Supports <code>{{VAR}}</code> tokens!</span>
                             </span>
                         </label>
@@ -1225,7 +1229,7 @@ cd C:\NexusOrchestrator
                     <div id="source-inline-block" class="hidden">
                         <label class="block text-slate-400 mb-1">
                             Inline Script Content
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Inline Script</strong><br/>Code stored in DB and executed in an isolated temp script. Supports <code>{{VARIABLE}}</code> placeholders and <code>$env:PARAM_Name</code>!</span>
                             </span>
                         </label>
@@ -1243,7 +1247,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-slate-300 font-medium mb-1">
                                 Arguments (supports <code>{{VAR}}</code> &amp; <code>{file}</code>)
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Parameters &amp; Pre-Setup Variables</strong><br/>Pass pre-setup variables like <code>-Server {{PRIMARY_FTP_HOST}}</code>, runtime prompt values like <code>-Date {{TargetDate}}</code>, or file trigger <code>{file}</code>.</span>
                                 </span>
                             </label>
@@ -1252,7 +1256,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-slate-300 font-medium mb-1">
                                 Working Directory
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Working Directory</strong><br/>Leave blank to inherit the Customer's default working folder automatically.</span>
                                 </span>
                             </label>
@@ -1270,7 +1274,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-slate-300 mb-1">
                                 Execution Mode
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Local or Remote Server</strong><br/>Run locally on this scheduler host, or dispatch remotely via PowerShell WinRM, OpenSSH, or a remote Nexus Worker Agent.</span>
                                 </span>
                             </label>
@@ -1285,7 +1289,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-slate-300 mb-1">
                                 Target Server Name / Host
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Target Server</strong><br/>Hostname, FQDN, or IP:Port for remote execution. Leave blank to inherit the Customer's Default Server Name.</span>
                                 </span>
                             </label>
@@ -1294,7 +1298,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-slate-300 mb-1">
                                 Run-As Domain Account
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Job Permissions (Domain Account)</strong><br/>Windows Domain credential used to run the job. Leave as Inherit to use the Customer's Default Domain Account.</span>
                                 </span>
                             </label>
@@ -1305,7 +1309,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-slate-300 mb-1">
                             Attach Encrypted Vault Credentials (FTP/SFTP Logins, Encryption Keys, Secrets)
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Injected Vault Secrets</strong><br/>Selected credentials are decrypted in memory at runtime and injected as <code>$env:NEXUS_CRED_&lt;NAME&gt;_USERNAME</code> &amp; <code>$env:NEXUS_CRED_&lt;NAME&gt;_SECRET</code> (and automatically redacted from logs!).</span>
                             </span>
                         </label>
@@ -1322,7 +1326,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-slate-300 font-medium mb-1">
                                 Trigger / Schedule Type
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Schedule Type</strong><br/>Supports Every X Minutes, Every X Hours, Daily at HH:MM, 5-part Cron, File Arrival Triggers, or Manual.</span>
                                 </span>
                             </label>
@@ -1348,7 +1352,7 @@ cd C:\NexusOrchestrator
                         <div class="flex items-center justify-between flex-wrap gap-2">
                             <label class="text-slate-300 font-medium">
                                 Allowed Days of the Week
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>M–F &amp; Specific Days</strong><br/>Restricts execution to checked days. Click <b>M–F Only</b> for Monday–Friday business schedules, or pick specific days like Tue/Thu.</span>
                                 </span>
                             </label>
@@ -1373,7 +1377,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-slate-300 mb-1">
                                 Holiday Calendar
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Holiday Logic</strong><br/>Select <b>None</b> for Software 1 (runs on holidays), or select <b>US Federal &amp; Business Holidays</b> to skip or defer holiday runs.</span>
                                 </span>
                             </label>
@@ -1382,7 +1386,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-slate-300 mb-1">
                                 On Holiday Action
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Holiday Behavior</strong><br/>• <b>Skip Run:</b> Do not run on the holiday.<br/>• <b>Next Business Day:</b> Shift the run to the next valid non-holiday weekday.<br/>• <b>Ignore:</b> Run normally.</span>
                                 </span>
                             </label>
@@ -1395,7 +1399,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-slate-300 mb-1">
                                 Server Downtime / Missed Policy
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Missed Job Recovery</strong><br/>Controls what happens if the server was down when this job (especially a once-per-day job) was supposed to run!</span>
                                 </span>
                             </label>
@@ -1416,7 +1420,7 @@ cd C:\NexusOrchestrator
                             <div>
                                 <label class="block text-slate-300 mb-1">
                                     Watch Folder Path
-                                    <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                    <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                         <span class="tooltip-box"><strong>Watch Folder</strong><br/>Directory monitored for incoming files. Leave blank to inherit the Customer's Default Watch Folder!</span>
                                     </span>
                                 </label>
@@ -1425,7 +1429,7 @@ cd C:\NexusOrchestrator
                             <div>
                                 <label class="block text-slate-300 mb-1">
                                     File Pattern
-                                    <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                    <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                         <span class="tooltip-box"><strong>Wildcard Pattern</strong><br/>e.g. <code>*.csv</code>, <code>*.edi</code>, <code>*.*</code>. Waits for copy-lock completion before firing.</span>
                                     </span>
                                 </label>
@@ -1454,7 +1458,7 @@ cd C:\NexusOrchestrator
                     <div class="flex items-center justify-between">
                         <label class="text-amber-300 font-semibold flex items-center">
                             <i aria-hidden="true" class="fa-solid fa-comment-dots mr-2"></i> Interactive Runtime Prompt Parameters
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Ask User for Input at Run Time</strong><br/>Define parameters that pop up and prompt the operator when clicking <b>Run</b>. Injected into <code>{{ParamName}}</code> and <code>$env:PARAM_ParamName</code>! Scheduled runs use the Default value.</span>
                             </span>
                         </label>
@@ -1470,28 +1474,28 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-slate-300 font-medium mb-1">
                             Timeout (Sec)
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i><span class="tooltip-box">Kills runaway process tree if exceeded.</span></span>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i><span class="tooltip-box">Kills runaway process tree if exceeded.</span></span>
                         </label>
                         <input type="number" id="form-timeout" value="3600" min="1" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                     </div>
                     <div>
                         <label class="block text-slate-300 font-medium mb-1">
                             Max Retries
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i><span class="tooltip-box">Automatic retries on non-zero exit code.</span></span>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i><span class="tooltip-box">Automatic retries on non-zero exit code.</span></span>
                         </label>
                         <input type="number" id="form-retries" value="0" min="0" max="10" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                     </div>
                     <div>
                         <label class="block text-slate-300 font-medium mb-1">
                             Retry Delay (Sec)
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i><span class="tooltip-box">Seconds to wait before retrying.</span></span>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i><span class="tooltip-box">Seconds to wait before retrying.</span></span>
                         </label>
                         <input type="number" id="form-retry-delay" value="10" min="1" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-200">
                     </div>
                     <div>
                         <label class="block text-cyan-300 font-medium mb-1">
                             Keep Logs (Days)
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Log Retention — Max Age in Days</strong><br/>Automatically prunes finished run logs older than N days.<br/>&bull; <b>Blank:</b> Inherit Client Folder / System default (30d).<br/>&bull; <b>0:</b> Keep unlimited days.</span>
                             </span>
                         </label>
@@ -1500,7 +1504,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-cyan-300 font-medium mb-1">
                             Max Log Runs Kept
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Log Retention — Max Iterations Kept</strong><br/>Ideal for frequent file-mover or FTP-polling jobs! Keeps only the newest N finished run logs for this job and prunes older iterations automatically.<br/>&bull; <b>Blank:</b> Inherit Client / System default (200).<br/>&bull; <b>0:</b> Unlimited runs.</span>
                             </span>
                         </label>
@@ -1521,7 +1525,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-emerald-300 font-medium mb-1">
                                 <i aria-hidden="true" class="fa-solid fa-circle-check mr-1"></i> On Success &rarr; Trigger Downstream Job(s)
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>On-Success Workflow Chain</strong><br/>Checked jobs are automatically queued when this job exits <code>0</code>. Upstream context (<code>UPSTREAM_JOB_NAME</code>, <code>UPSTREAM_RUN_ID</code>, <code>UPSTREAM_FILE</code>) is passed automatically.</span>
                                 </span>
                             </label>
@@ -1530,7 +1534,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-rose-300 font-medium mb-1">
                                 <i aria-hidden="true" class="fa-solid fa-triangle-exclamation mr-1"></i> On Failure / Timeout &rarr; Trigger Rollback / Cleanup Job(s)
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>On-Failure Workflow Chain</strong><br/>Checked cleanup/recovery jobs are automatically queued if this job fails or times out (after retries are exhausted).</span>
                                 </span>
                             </label>
@@ -1541,7 +1545,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-amber-300 font-medium mb-1">
                                 <i aria-hidden="true" class="fa-solid fa-stopwatch mr-1"></i> Long-Running SLA Warning (Seconds)
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>SLA Duration Watchdog (Non-Destructive)</strong><br/>Sends an Email &amp; SMS warning if the job runs longer than N seconds <b>without killing it</b> (unlike Timeout above). Leave blank to disable.</span>
                                 </span>
                             </label>
@@ -1550,7 +1554,7 @@ cd C:\NexusOrchestrator
                         <div>
                             <label class="block text-amber-300 font-medium mb-1">
                                 <i aria-hidden="true" class="fa-regular fa-bell mr-1"></i> Daily SLA Completion Deadline (24h HH:MM)
-                                <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                     <span class="tooltip-box"><strong>Missed-Deadline SLA Watchdog</strong><br/>Sends an Email &amp; SMS alert if this job has not completed a <code>SUCCESS</code> run today by <code>HH:MM</code> local time (respects M&ndash;F weekdays, Holidays, and Blackout Windows).</span>
                                 </span>
                             </label>
@@ -1568,7 +1572,7 @@ cd C:\NexusOrchestrator
                             <div class="flex items-center justify-between flex-wrap gap-1">
                                 <label class="text-slate-200 font-medium flex items-center">
                                     <i aria-hidden="true" class="fa-regular fa-envelope text-rose-400 mr-1.5"></i> Error Alert Email(s)
-                                    <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                    <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                         <span class="tooltip-box"><strong>Job &amp; Client Error Email Routing</strong><br/>&bull; <b>If set here:</b> Emails this job-specific address (comma-separated for multiple) when the job fails or times out.<br/>&bull; <b>If left blank:</b> Automatically emails the <b>Client Folder's Error Alert Email</b>!</span>
                                     </span>
                                 </label>
@@ -1580,7 +1584,7 @@ cd C:\NexusOrchestrator
                             <div class="flex items-center justify-between flex-wrap gap-1">
                                 <label class="text-slate-200 font-medium flex items-center">
                                     <i aria-hidden="true" class="fa-solid fa-comment-sms text-emerald-400 mr-1.5"></i> Error Alert SMS / Text Number(s)
-                                    <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                                    <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                         <span class="tooltip-box"><strong>Job &amp; Client Error SMS Text Routing</strong><br/>&bull; <b>If set here:</b> Texts this job-specific phone number(s) on failure/timeout.<br/>&bull; <b>If left blank:</b> Automatically texts the <b>Client Folder's Error Alert SMS Number(s)</b>!<br/>Accepts <code>+14025550199</code>, <code>402-555-0199</code>, or <code>4025550199@vtext.com</code> (comma-separated).</span>
                                     </span>
                                 </label>
@@ -1659,7 +1663,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-rose-300 font-medium mb-1">
                             <i aria-hidden="true" class="fa-regular fa-envelope mr-1"></i> Client Error Alert Email(s)
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Client-Level Fallback Alert Email</strong><br/>Notified automatically whenever a job in this Client Folder errors—unless the job specifies its own Job-Level Error Alert Email. Separate multiple addresses with commas.</span>
                             </span>
                         </label>
@@ -1668,7 +1672,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-emerald-300 font-medium mb-1">
                             <i aria-hidden="true" class="fa-solid fa-comment-sms mr-1"></i> Client Error Alert SMS Number(s)
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Client-Level Fallback SMS / Text</strong><br/>Texted automatically whenever a job in this Client Folder errors—unless the job specifies its own Job-Level SMS Number. Accepts <code>+14025550199</code>, <code>402-555-0123</code>, or <code>number@carrier-gateway</code>.</span>
                             </span>
                         </label>
@@ -1726,7 +1730,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-cyan-300 font-medium mb-1">
                             <i aria-hidden="true" class="fa-solid fa-recycle mr-1"></i> Default Log Retention (Days)
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Client Default Log Age</strong><br/>Prunes finished logs older than N days for jobs in this Client Folder (unless overridden on the job). Leave blank for System default; <code>0</code> = Unlimited.</span>
                             </span>
                         </label>
@@ -1735,7 +1739,7 @@ cd C:\NexusOrchestrator
                     <div>
                         <label class="block text-cyan-300 font-medium mb-1">
                             <i aria-hidden="true" class="fa-solid fa-list-ol mr-1"></i> Default Max Log Runs Kept / Job
-                            <span class="help-bubble"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
+                            <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
                                 <span class="tooltip-box"><strong>Client Default Max Iterations</strong><br/>Keeps at most the newest N finished run logs per job in this Client Folder (prevents frequent file-mover log buildup). Leave blank for System default; <code>0</code> = Unlimited.</span>
                             </span>
                         </label>

@@ -14,6 +14,10 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+class ExpiryConflict(Exception):
+    """The customer's expiry is no longer the one this order was worked out from (a parallel payment moved it)."""
+
+
 class MemoryStore:
     def __init__(self):
         self.orders = {}
@@ -40,10 +44,15 @@ class MemoryStore:
         c = self.customers.get(licensee)
         return dict(c) if c else None
 
-    def upsert_customer(self, licensee, expiry: date, edition, email, stripe_customer=None):
+    def rebase_order(self, event_id, expiry: date, base_expiry):
+        self.orders[event_id].update(expiry=expiry.isoformat(), base_expiry=base_expiry)
+
+    def upsert_customer(self, licensee, expiry: date, edition, email, stripe_customer=None, prior="any", event_id=None):
         cur = self.customers.get(licensee, {})
+        if prior != "any" and cur.get("current_expiry") != prior and cur.get("last_event") != event_id:
+            raise ExpiryConflict(licensee)
         newest = max(filter(None, [cur.get("current_expiry"), expiry.isoformat()]))
-        self.customers[licensee] = dict(cur, licensee=licensee, current_expiry=newest, edition=edition,
+        self.customers[licensee] = dict(cur, licensee=licensee, current_expiry=newest, edition=edition, last_event=event_id or cur.get("last_event"),
                                         email=email or cur.get("email"),
                                         stripe_customer=cur.get("stripe_customer") or stripe_customer, updated_at=_now())
 
@@ -96,7 +105,16 @@ class DynamoStore:
     def get_customer(self, licensee):
         return self._clean(self.table.get_item(Key={"pk": f"CUST#{licensee}"}, ConsistentRead=True).get("Item"))
 
-    def upsert_customer(self, licensee, expiry: date, edition, email, stripe_customer=None):
+    def rebase_order(self, event_id, expiry: date, base_expiry):
+        names, vals = "expiry = :e", {":e": expiry.isoformat()}
+        if base_expiry:
+            names += ", base_expiry = :b"
+            vals[":b"] = base_expiry
+        else:
+            names += " REMOVE base_expiry"
+        self.table.update_item(Key={"pk": f"ORDER#{event_id}"}, UpdateExpression="SET " + names, ExpressionAttributeValues=vals)
+
+    def upsert_customer(self, licensee, expiry: date, edition, email, stripe_customer=None, prior="any", event_id=None):
         """
         One atomic update. The expiry only ever moves forward: two payment events for the same customer handled
         at the same moment can no longer overwrite each other's result (read-then-write could lose one).
@@ -112,6 +130,24 @@ class DynamoStore:
         if stripe_customer:
             sets.append("stripe_customer = :sc")
             vals[":sc"] = stripe_customer
+        if prior != "any":
+            # Only when the expiry is still the one this order was worked out from (or already this order's own,
+            # for a retry): a parallel renewal that moved it first makes the caller recompute from the new date.
+            cond = "(attribute_not_exists(current_expiry) OR last_event = :ev)" if prior is None \
+                else "(current_expiry = :p OR last_event = :ev)"
+            vals[":ev"] = event_id or ""
+            if prior is not None:
+                vals[":p"] = prior
+            sets.append("last_event = :ev")
+            try:
+                self.table.update_item(
+                    Key=key, UpdateExpression="SET " + ", ".join(sets + ["current_expiry = :e"]),
+                    ConditionExpression=cond, ExpressionAttributeValues=dict(vals, **{":e": expiry.isoformat()}))
+                return
+            except Exception as e:
+                if getattr(e, "response", {}).get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+                raise ExpiryConflict(licensee)
         try:
             self.table.update_item(
                 Key=key,

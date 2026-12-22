@@ -39,6 +39,7 @@ agent_router = APIRouter(prefix="/api/agent", tags=["Remote Execution Worker Age
 logger = logging.getLogger("nexus.agent")
 
 OIDC_STATE_COOKIE = "nexus_oidc_state"
+OIDC_TICKET_COOKIE = "nexus_oidc_ticket"
 OIDC_NONCE_COOKIE = "nexus_oidc_nonce"
 OIDC_VERIFIER_COOKIE = "nexus_oidc_verifier"
 
@@ -824,6 +825,8 @@ def update_user(
     if force_change is not None and (u.auth_provider or "local") == "local":
         u.must_change_password = bool(force_change)
 
+    if updates.get("auth_provider") not in (None, "local"):
+        u.must_change_password = False   # a directory account has no local password to change
     # Re-enabling a directory account that was disabled is an administrator's explicit decision to keep it, so
     # it stops being tied to a mapping until a mapping matches it again at sign-in.
     kept_by_admin = bool(updates.get("is_active")) and not u.is_active and u.directory_provisioned
@@ -1265,13 +1268,17 @@ def _oidc_refuse(db: Session, request: Request, status_code: int, public: str, r
 
 
 @router.get("/oidc/callback", name="oidc_callback")
-async def oidc_callback(code: str, request: Request, state: str = "", db: Session = Depends(get_db)):
+async def oidc_callback(request: Request, code: str = "", state: str = "", error: str = "", db: Session = Depends(get_db)):
     """Completes OIDC code exchange, resolves role/folder mappings, and signs the user into the console."""
     if not (settings.OIDC_ENABLED and settings.OIDC_ISSUER_URL and settings.OIDC_CLIENT_ID):
         raise HTTPException(status_code=400, detail="OIDC SSO is not enabled.")
     from app.directory_auth import verify_id_token
     client_ip = _client_ip(request)
     _backfill_directory_provisioned(db)
+    if error or not code:
+        # The provider sent the person back with an error (for example they declined: ?error=access_denied).
+        raise _oidc_refuse(db, request, 400, "OIDC sign-in was not completed. Start the sign-in again.",
+                           f"The identity provider returned an error instead of a code: {error[:80] or 'no code'}")
     # Reject a callback this browser did not start (login CSRF: an attacker's code signing the victim in as them).
     expected_state = request.cookies.get(OIDC_STATE_COOKIE, "")
     nonce = request.cookies.get(OIDC_NONCE_COOKIE, "")
@@ -1283,6 +1290,15 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
             "Callback without a matching state / one-time value: not started by this browser, or expired.",
         )
     redirect_uri = settings.OIDC_REDIRECT_URI or str(request.url_for("oidc_callback"))
+    try:
+        return await _oidc_exchange_and_sign_in(code, request, db, client_ip, nonce, verifier, redirect_uri)
+    except httpx.HTTPError as exc:
+        raise _oidc_refuse(db, request, 502, "The identity provider could not be reached. Try again shortly.",
+                           f"Identity provider request failed: {type(exc).__name__}")
+
+
+async def _oidc_exchange_and_sign_in(code, request, db, client_ip, nonce, verifier, redirect_uri):
+    from app.directory_auth import verify_id_token
     async with httpx.AsyncClient(timeout=12.0) as client:
         disc = await _oidc_discovery(client)
         tok_resp = await client.post(
@@ -1299,8 +1315,8 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
         if tok_resp.status_code >= 300:
             raise _oidc_refuse(db, request, 401, "OIDC sign-in failed at the identity provider. Start the sign-in again.",
                                f"Token exchange failed: HTTP {tok_resp.status_code} {tok_resp.text[:200]}")
-        tok_data = tok_resp.json()
         try:
+            tok_data = tok_resp.json()
             jwks = (await client.get(disc["jwks_uri"])).json()
             claims = verify_id_token(str(tok_data.get("id_token") or ""), jwks, str(disc["issuer"]),
                                      settings.OIDC_CLIENT_ID, nonce)
@@ -1344,7 +1360,7 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
         user = by_name
     try:
         mapped = resolve_directory_role_and_scope(db, "oidc", display_identity, groups,
-                                                  upn_or_email=str(claims["sub"]), directory_id=directory_id)
+                                                  upn_or_email=str(email or ""), directory_id=directory_id)
     except DirectoryMappingConflict as conflict:
         raise _oidc_refuse(db, request, 403, f"OIDC user '{display_identity}' has no usable NexusOrchestrator role. Ask an administrator.",
                            str(conflict), display_identity)
@@ -1394,15 +1410,24 @@ async def oidc_callback(code: str, request: Request, state: str = "", db: Sessio
             user.directory_id = directory_id
 
     signed_in = _finish_sign_in(db, user, client_ip, "OIDC_SSO_LOGIN_SUCCESS", f"Role='{user.role}'")
-    html = (
-        "<!DOCTYPE html><html><body><script>"
-        f"localStorage.setItem('nexus_auth_token', {json.dumps(signed_in.access_token)});"
-        "window.location.replace('/');"
-        "</script></body></html>"
-    )
-    out = HTMLResponse(content=html)
+    # No inline script (the CSP forbids it): hand the token over in a short-lived HttpOnly cookie that the page
+    # redeems once from /oidc/redeem. shortcut: the cookie is cleared on redeem but is not a server-side one-time value.
+    out = RedirectResponse("/?oidc=1", status_code=303)
+    out.set_cookie(OIDC_TICKET_COOKIE, signed_in.access_token, max_age=120, httponly=True, samesite="lax",
+                   secure=redirect_uri.lower().startswith("https://"), path="/api/auth/oidc")
     for cookie in (OIDC_STATE_COOKIE, OIDC_NONCE_COOKIE, OIDC_VERIFIER_COOKIE):
         out.delete_cookie(cookie, path="/api/auth/oidc")
+    return out
+
+
+@router.post("/oidc/redeem")
+def oidc_redeem(request: Request):
+    """Exchanges the one-shot sign-in cookie set by the OIDC callback for the session token."""
+    token = request.cookies.get(OIDC_TICKET_COOKIE, "")
+    if not token:
+        raise HTTPException(status_code=400, detail="No OIDC sign-in is waiting.")
+    out = Response(content=json.dumps({"access_token": token}), media_type="application/json")
+    out.delete_cookie(OIDC_TICKET_COOKIE, path="/api/auth/oidc")
     return out
 
 

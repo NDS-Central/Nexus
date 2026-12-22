@@ -54,6 +54,7 @@ def _assert_job_scope(principal: Principal, customer_id: Optional[int]) -> None:
 
 def _assert_credentials_usable(
     db, principal: Principal, job_id: Optional[int], run_as_id, cred_ids_raw, customer_id: Optional[int] = None,
+    reviewing: bool = False,
 ) -> None:
     """
     Whether this person may put these credentials on a job. Checked for every principal, not only Client
@@ -80,7 +81,8 @@ def _assert_credentials_usable(
     except ImportError:
         assert_may_attach_credentials = None  # type: ignore[assignment]
     if assert_may_attach_credentials is not None:
-        assert_may_attach_credentials(db, principal, sorted(wanted), customer_id)
+        # An approver reviews a change, they do not attach anything: they need to see the credential, not hold use_credentials.
+        assert_may_attach_credentials(db, principal, sorted(wanted), customer_id, require_permission=not reviewing)
         return
     if not principal.has_permission("use_credentials"):
         raise HTTPException(status_code=403, detail="Insufficient permissions. Role lacks 'use_credentials', which attaching a credential to a job needs.")
@@ -617,6 +619,11 @@ def strip_job_from_chains(db: Session, job_id: int, author: dict, note: str) -> 
         other.on_success_job_ids = json.dumps([i for i in succ if i != job_id]) if [i for i in succ if i != job_id] else None
         other.on_failure_job_ids = json.dumps([i for i in fail if i != job_id]) if [i for i in fail if i != job_id] else None
         record_revision(db, other, "updated", before=before, author=author, note=note)
+        # Only the chain lists changed, not the script, so the file pin still holds for the new version.
+        from app.models import ScriptFilePin
+        pin = db.query(ScriptFilePin).filter(ScriptFilePin.job_id == other.id).first()
+        if pin is not None:
+            pin.job_version = other.version
         touched.append(other.name)
     return touched
 
@@ -634,7 +641,7 @@ def delete_job(
     _assert_job_scope(principal, job.customer_id)
 
     if approval_required():
-        # The requester need not be able to purge history (the approver must be); a running job is refused now.
+        # The requester need not be able to purge history (the approver or the requester must); a running job is refused now.
         assert_job_deletable(db, job, None)
         return submit_change_request(
             db, principal, "delete", job_id=job.id, job_name=job.name, customer_id=job.customer_id,

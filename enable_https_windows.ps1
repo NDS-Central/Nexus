@@ -150,7 +150,7 @@ $CertGrants = @("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
 if ($ServiceSid) { $CertGrants += "*${ServiceSid}:(OI)(CI)RX" }
 & icacls $CertDir /inheritance:r /grant:r @CertGrants | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Could not restrict permissions on $CertDir. HTTPS was NOT switched on; fix the folder's permissions and run this script again." }
-& icacls (Join-Path $CertDir "*") /reset /T /C /Q | Out-Null
+& icacls (Join-Path $CertDir "*") /reset /T /L /C /Q | Out-Null
 if (-not $ServiceSid -and $ServiceAccount) {
     Write-Host "The server runs as $ServiceAccount, which already has access to $CertDir." -ForegroundColor DarkGray
 } elseif (-not $ServiceAccount) {

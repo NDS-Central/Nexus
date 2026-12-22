@@ -2599,7 +2599,9 @@ class JobSchedulerEngine:
             # with approval off, the one the version's first run saw). Paths built from {{variables}} and files
             # that are not on this server are not pinned. The executor checks the hash again as it starts.
             expected_file_hash: Optional[str] = None
-            if (settings.JOB_SCRIPT_FILE_PIN and located_file is not None and effective_exec_mode == "local"
+            # Remote modes count too: remote_agent, remote_winrm and remote_ssh read a script that is on this
+            # server's disk and send it (with the job's secrets) to the other machine.
+            if (settings.JOB_SCRIPT_FILE_PIN and located_file is not None
                     and "{{" not in (job.script_path or "")):
                 from app.models import ScriptFilePin
                 pin = db.query(ScriptFilePin).filter(ScriptFilePin.job_id == job.id).first()

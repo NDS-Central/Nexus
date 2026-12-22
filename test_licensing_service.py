@@ -371,6 +371,27 @@ def main():
     out = run(checkout_event("evt_p3", licensee="PRICEY2", term="3y", amount=120000), deps15, price_table=prices)
     check("price: an edition / term with no configured price gets no key", out["result"] == "needs_manual", out)
 
+    # --- two payments for one licensee handled at the same moment: both years are granted
+    depsc, _ = make_deps()
+    run(checkout_event("evt_c0", licensee="CONC", paid=date(2026, 12, 8)), depsc)
+    base = depsc["store"].get_customer("CONC")["current_expiry"]
+    # evt_c1 was worked out from the same base while evt_c0 was in flight, so its order says the same date
+    depsc["store"].create_order({"event_id": "evt_c1", "status": "pending", "kind": "purchase", "licensee": "CONC", "edition": "ENT",
+                                 "term": "1y", "expiry": "2027-12-07", "email": "boss@acme.com", "reference": "r", "amount_cents": 120000,
+                                 "currency": "usd", "paid_on": "2026-12-08", "stripe_customer": None, "base_expiry": None})
+    out = run(checkout_event("evt_c1", licensee="CONC", paid=date(2026, 12, 8)), depsc)
+    check("concurrent: the second payment is added on top of the first (two years, not one)",
+          out["result"] == "issued" and out["expiry"] == "2028-12-07" and depsc["store"].get_customer("CONC")["current_expiry"] == "2028-12-07", (out, base))
+    out = run(checkout_event("evt_c1", licensee="CONC", paid=date(2026, 12, 8)), depsc)
+    check("concurrent: a repeat of that event adds nothing", out["result"] == "duplicate" and depsc["store"].get_customer("CONC")["current_expiry"] == "2028-12-07", out)
+
+    # --- the currency must be the one the prices are in
+    depsx, _ = make_deps()
+    evt = checkout_event("evt_jpy", licensee="YEN", amount=120000)
+    evt["data"]["object"]["currency"] = "jpy"
+    out = run(evt, depsx, price_table={"ENT:1y": 120000})
+    check("price: 120000 JPY is not 120000 cents of USD", out["result"] == "needs_manual" and not depsx["mailer"].sent, out)
+
     # --- an order with no e-mail address: staff are told (without the key), and a lost alert is retried
     deps16, _ = make_deps()
     out = run(checkout_event("evt_n1", licensee="NOMAIL", email=None), deps16)
