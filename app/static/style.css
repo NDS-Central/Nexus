@@ -151,18 +151,17 @@ pre {
         background: #ffffff !important;
         color: #0f172a !important;
     }
-    header, #view-jobs, #view-runs, .no-print, button, .video-player-container {
+    /* Prints the view that is on screen: only chrome, dialogs and controls are left out. */
+    header, nav, [role="tablist"], [id$="-modal"], .no-print, button, .video-player-container, #a11y-status {
         display: none !important;
     }
-    #view-help {
-        display: block !important;
-    }
-    .bg-slate-800, .bg-slate-900 {
+    .overflow-x-auto, .overflow-y-auto { overflow: visible !important; max-height: none !important; }
+    .bg-slate-800, .bg-slate-900, .bg-slate-950 {
         background: #ffffff !important;
         color: #0f172a !important;
         border-color: #cbd5e1 !important;
     }
-    .text-slate-100, .text-slate-200, .text-slate-300, .text-slate-400 {
+    .text-white, .text-slate-100, .text-slate-200, .text-slate-300, .text-slate-400 {
         color: #1e293b !important;
     }
     .border-slate-700 {
@@ -195,3 +194,11 @@ html { scroll-padding-top: 6rem; }
 
 /* A control the signed-in role cannot use (data-requires in index.html, see applyPermissionVisibility). */
 .perm-hidden { display: none !important; }
+
+/* Accessibility: pointer targets are at least 24 x 24 CSS pixels (WCAG 2.5.8) */
+button, [role="tab"], .help-bubble, select, summary {
+    min-height: 24px;
+}
+button, [role="tab"], .help-bubble {
+    min-width: 24px;
+}

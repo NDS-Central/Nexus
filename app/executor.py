@@ -19,7 +19,7 @@ import httpx
 import json
 import logging
 
-from app.config import settings
+from app.config import settings, PROJECT_DIR
 
 logger = logging.getLogger("scheduler.executor")
 IS_WINDOWS = platform.system().lower() == "windows"
@@ -516,8 +516,8 @@ try {
     $so = $p.StandardOutput.ReadToEndAsync()
     $se = $p.StandardError.ReadToEndAsync()
     $p.WaitForExit()
-    foreach ($t in @($so.Result, $se.Result)) {
-        if ($t) { foreach ($l in ($t -split "`r?`n")) { if ($l -ne '') { $l } } }
+    foreach ($pair in @(@($so.Result, ''), @($se.Result, '__NEXUS_ERR__:'))) {
+        if ($pair[0]) { foreach ($l in ($pair[0] -split "`r?`n")) { if ($l -ne '') { $pair[1] + $l } } }
     }
     "__NEXUS_EXIT__:" + $p.ExitCode
 } finally {
@@ -571,11 +571,11 @@ if ($kind -eq 'inline') {
     $argB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($scriptArgs) -Compress)))
     $boot = "`$nxA=@(); foreach(`$nxI in (ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$argB64'))))){`$nxA+=[string]`$nxI}; " +
             "& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$codeB64')))) @nxA; exit 0"
-    $boot | & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command - 2>&1 | ForEach-Object { "$_" }
+    $boot | & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command - 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { "__NEXUS_ERR__:" + $_ } else { "$_" } }
 } elseif ($text -match '\.ps1$') {
-    & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $text @scriptArgs 2>&1 | ForEach-Object { "$_" }
+    & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $text @scriptArgs 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { "__NEXUS_ERR__:" + $_ } else { "$_" } }
 } else {
-    & $text @scriptArgs 2>&1 | ForEach-Object { "$_" }
+    & $text @scriptArgs 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { "__NEXUS_ERR__:" + $_ } else { "$_" } }
 }
 $code = 0
 if ($null -ne $LASTEXITCODE) { $code = [int]$LASTEXITCODE }
@@ -596,6 +596,8 @@ Invoke-Command @invokeParams | ForEach-Object {
         }
     } elseif ($line -like '__NEXUS_EXIT__:*') {
         $script:nexusExit = [int]($line -replace '__NEXUS_EXIT__:', '')
+    } elseif ($line.StartsWith('__NEXUS_ERR__:')) {
+        [Console]::Error.WriteLine($line.Substring(14))   # the remote's stderr stays on stderr
     } else {
         Write-Output $line
     }
@@ -672,6 +674,11 @@ $psi.CreateNoWindow = $true
 # collection into a list of pairs, and every removal below then silently does nothing.
 $envBlock = $psi.EnvironmentVariables
 foreach ($n in @($envBlock.Keys)) { if ($n -like '_NEXUS_RUNAS_*') { [void]$envBlock.Remove($n) } }
+# This process runs with the server's own search paths; the job's values go to the job's process only.
+foreach ($n in @('PSModulePath', 'PATH', 'PATHEXT', 'COMSPEC')) {
+    $v = [Environment]::GetEnvironmentVariable('_NEXUS_RUNAS_JOB_' + $n)
+    if ($null -ne $v) { $envBlock[$n] = $v }
+}
 if ($env:_NEXUS_RUNAS_USER) {
     if ($env:_NEXUS_RUNAS_DOMAIN) { $psi.Domain = $env:_NEXUS_RUNAS_DOMAIN }
     $psi.UserName = $env:_NEXUS_RUNAS_USER
@@ -1798,6 +1805,22 @@ async def run_script(
                 popen_kwargs["preexec_fn"] = _posix_resource_limits
         else:
             popen_kwargs.update(job_spawn_priority_kwargs(True))
+
+        wrapper_spawn = "_NEXUS_RUNAS_EXE" in execution_env or "_NEXUS_WINRM_HOST" in execution_env
+        if wrapper_spawn:
+            # The wrapper runs as the scheduler: it must not start from a folder or search path the job chose.
+            runas_wrapper = "_NEXUS_RUNAS_EXE" in execution_env
+            for name in ("PSModulePath", "PATH", "PATHEXT", "COMSPEC"):
+                key = next((k for k in execution_env if k.upper() == name.upper()), None)
+                if key is None:
+                    continue
+                if runas_wrapper:
+                    execution_env["_NEXUS_RUNAS_JOB_" + name] = execution_env[key]
+                if name.upper() in {k.upper() for k in os.environ}:
+                    execution_env[key] = next(v for k, v in os.environ.items() if k.upper() == name.upper())
+                else:
+                    del execution_env[key]
+            cwd = str(PROJECT_DIR)
 
         spawn_kwargs: Dict[str, Any] = dict(
             stdin=asyncio.subprocess.PIPE if stdin_payload is not None else None,

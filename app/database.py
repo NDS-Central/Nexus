@@ -558,16 +558,14 @@ def ensure_revision_write_once(conn) -> None:
     if settings.is_postgres:
         # Creating a trigger needs the table's owner. A server that runs under a restricted role (see the
         # append-only role in the deployment guides) leaves this to the owner's upgrade run, and only checks.
-        if conn.exec_driver_sql(
+        has_trigger = bool(conn.exec_driver_sql(
             "SELECT 1 FROM pg_trigger WHERE tgname = 'trg_job_revisions_write_once' AND NOT tgisinternal"
-        ).first():
-            return
+        ).first())
         fixed_old = ", ".join(f"OLD.{c}" for c in _REVISION_FIXED_COLUMNS)
         fixed_new = ", ".join(f"NEW.{c}" for c in _REVISION_FIXED_COLUMNS)
         chain_old = ", ".join(f"OLD.{c}" for c in _REVISION_CHAIN_COLUMNS)
         chain_new = ", ".join(f"NEW.{c}" for c in _REVISION_CHAIN_COLUMNS)
-        conn.exec_driver_sql(f"""
-CREATE OR REPLACE FUNCTION job_revisions_write_once() RETURNS trigger AS $fn$
+        body = f"""
 BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION '{_REVISION_REFUSAL} (delete refused)';
@@ -578,7 +576,13 @@ BEGIN
   END IF;
   RETURN NEW;
 END
-$fn$ LANGUAGE plpgsql""")
+"""
+        stored = conn.exec_driver_sql("SELECT prosrc FROM pg_proc WHERE proname = 'job_revisions_write_once'").scalar()
+        if has_trigger and stored == body:
+            return
+        conn.exec_driver_sql(f"CREATE OR REPLACE FUNCTION job_revisions_write_once() RETURNS trigger AS $fn${body}$fn$ LANGUAGE plpgsql")
+        if has_trigger:
+            return   # the function is refreshed above (a release that adds a column to the fixed list changes it)
         conn.exec_driver_sql("DROP TRIGGER IF EXISTS trg_job_revisions_write_once ON job_revisions")
         conn.exec_driver_sql(
             "CREATE TRIGGER trg_job_revisions_write_once BEFORE UPDATE OR DELETE ON job_revisions "

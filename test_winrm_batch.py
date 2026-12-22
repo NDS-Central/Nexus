@@ -46,7 +46,7 @@ def main():
     check("non-zero exit code is carried back", lines and lines[-1] == "__NEXUS_EXIT__:7", lines)
 
     lines, err = run_block("@echo off\r\necho to-stderr 1>&2\r\nexit /b 0\r\n", [])
-    check("stderr text is captured with the output", any("to-stderr" in l for l in lines), lines)
+    check("stderr text is captured, marked as stderr", any(l.startswith("__NEXUS_ERR__:") and "to-stderr" in l for l in lines), lines)
 
     lines, err = run_block(f"@echo off\r\necho tag-{tag}\r\nexit /b 3\r\n", [])
     after = {f for f in os.listdir(tempfile.gettempdir()) if f.startswith("nexus_") and f.endswith(".bat")}

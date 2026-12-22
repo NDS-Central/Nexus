@@ -16,7 +16,7 @@ Version history and the approval of changes.
 """
 import hashlib
 import json
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
@@ -30,7 +30,7 @@ from app.api.jobs import (
 )
 from app.database import get_db
 from app.job_versions import (
-    GOVERNED_TYPES, JOB_COLUMNS, approval_required, approver_set_up_by_requester, author_of, canonical_sha256,
+    GOVERNED_TYPES, pinnable_script_file, JOB_COLUMNS, approval_required, approver_set_up_by_requester, author_of, canonical_sha256,
     changed_fields, field_diffs, housekeeping, job_snapshot, lifetime_revisions, record_config_revision,
     record_revision, redact_request, redact_text_fields, reference_labels, request_age_problem, same_person,
     supersede_pending, supersede_pending_object, api_error,
@@ -207,9 +207,17 @@ def _review_state(db: Session, req: JobChangeRequest) -> Dict[str, Any]:
             "A record this change refers to (" + ", ".join(changed) + ") was changed, renamed or deleted after the "
             "request was made, so it no longer means what was asked for. Reject it and ask for it to be submitted again."
         )
+    file_hash = None
+    if pending and _object_type(req) == "job":
+        # The script file is part of what is approved: if it is edited after review, the token changes.
+        from types import SimpleNamespace
+        from app.executor import file_sha256
+        eff = lambda k: payload[k] if k in payload else getattr(live, k, None)
+        found = pinnable_script_file(db, SimpleNamespace(script_path=eff("script_path"), customer_id=eff("customer_id")))
+        file_hash = file_sha256(found) if found else None
     token = hashlib.sha256(json.dumps(
         [req.id, req.kind, req.base_definition_sha256, req.payload_sha256, live_refs,
-         canonical_sha256(live_snapshot) if live_snapshot is not None else None],
+         canonical_sha256(live_snapshot) if live_snapshot is not None else None, file_hash],
         sort_keys=True, ensure_ascii=False, default=str,
     ).encode("utf-8")).hexdigest()
     return {
@@ -503,6 +511,17 @@ def _approve_request(req_id: int, body: Optional[DecisionBody], principal: Princ
         and (payload.get("is_enabled") is False or payload.get("is_paused") is True or payload.get("is_active") is False)
     )
 
+    if is_pause_request and payload.get("state_revert_at"):
+        try:
+            when = datetime.fromisoformat(str(payload["state_revert_at"]).replace("Z", "+00:00"))
+            when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+        except ValueError:
+            when = None
+        if when is not None and when <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=409, detail=api_error(
+                "pause_window_over",
+                "The pause asked to end at a time that has already passed, so approving it now would hold things for good. "
+                "Reject it and ask for a new pause."))
     if object_type == "job":
         requester = _requester_principal(db, req, "operate" if is_pause_request else "manage_jobs")
         if req.kind == "create":

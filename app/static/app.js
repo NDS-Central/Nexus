@@ -289,6 +289,10 @@ function resetClientState() {
     const holSel = document.getElementById('holiday-cal-select');
     if (holSel) holSel.innerHTML = '';
     document.getElementById('isolation-card')?.classList.add('hidden');
+    stopHelpMedia();
+    setHtml('system-status-badge', '');
+    ['a11y-status', 'video-sound-status', 'log-modal-status', 'job-approval-banner-text'].forEach(id => setHtml(id, ''));
+    ['overview-video-error'].forEach(id => document.getElementById(id)?.classList.add('hidden'));
     document.getElementById('job-approval-banner')?.classList.add('hidden');
     document.getElementById('active-maintenance-banner')?.classList.add('hidden');
     ['stat-total-jobs', 'stat-active-jobs', 'stat-paused-jobs', 'stat-customers', 'stat-queues', 'stat-queued-runs',
@@ -704,6 +708,7 @@ function toggleShortCodeMenu(scope, event) {
     menu.classList.toggle('hidden', !willOpen);
     if (willOpen) {
         renderShortCodeMenuItems(scope);
+        nameUnlabelledControls(menu);   // named now, not at the observer's next tick, so the focus below announces it
         setTimeout(() => document.getElementById(`${scope}-shortcode-search`)?.focus(), 30);
     }
 }
@@ -1221,7 +1226,7 @@ function renderJobsTable(jobs) {
 
         const serverStr = String(job.effective_server || 'localhost');
         const isRemote = serverStr.toLowerCase() !== 'localhost' && serverStr !== '127.0.0.1';
-        const dimCls = job.is_enabled ? '' : 'opacity-65';
+        const dimCls = job.is_enabled ? '' : 'opacity-80';
 
         return `
             <tr class="hover:bg-slate-800/70 transition" data-row-key="job-${jobId}">
@@ -3139,7 +3144,7 @@ async function loadUsersAndKeys() {
                     ? `<span class="text-[10px] text-amber-300 ml-1">expired ${escapeHtml(formatDateTime(k.expires_at))}</span>`
                     : `<span class="text-[10px] text-slate-400 ml-1">${k.expires_at ? 'expires ' + escapeHtml(formatDateTime(k.expires_at)) : 'never expires'}</span>`;
             return `
-            <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5 ${k.is_active ? '' : 'opacity-60'}">
+            <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5 ${k.is_active ? '' : 'opacity-80'}">
                 <div><span class="font-semibold text-emerald-300">${escapeHtml(k.name)}</span> <code class="text-slate-400 ml-1">${escapeHtml(k.key_prefix)}...</code> <span class="text-[10px] text-indigo-300 ml-1">[${escapeHtml(k.role)}]</span>${formatScopeBadge(k.allowed_customer_ids)}${state}${k.created_by ? `<span class="text-[10px] text-slate-400 ml-1">made by ${escapeHtml(k.created_by)}</span>` : ''}</div>
                 ${k.is_active ? `<div class="whitespace-nowrap"><button data-action="rotateApiKey" data-args="${dataArgs([Number(intArg(k.id)), sArg(k.name)])}" aria-label="Rotate API key ${escapeHtml(k.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 text-cyan-300 hover:text-cyan-200 text-[11px] mr-1">Rotate</button><button data-action="revokeApiKey" data-args="${dataArgs([Number(intArg(k.id)), sArg(k.name)])}" aria-label="Revoke API key ${escapeHtml(k.name)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 text-rose-400 hover:text-rose-300 text-[11px]">Revoke</button></div>` : ''}
             </div>`;
@@ -5614,14 +5619,26 @@ function nameUnlabelledControls(root) {
     });
 }
 nameUnlabelledControls.n = 0;
+// When the control that had the focus is removed (a deleted row or card, a closed dialog's trigger), the focus
+// would fall to the page start; it goes to the current view's tab instead, so keyboard users keep their place.
+let lastFocusedControl = null;
+function rescueLostFocus() {
+    if (!lastFocusedControl || lastFocusedControl.isConnected) return;
+    lastFocusedControl = null;
+    const a = document.activeElement;
+    if (a && a !== document.body) return;
+    if (document.querySelector('[id$="-modal"]:not(.hidden)')) return;
+    document.querySelector('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+}
 document.addEventListener('DOMContentLoaded', () => {
     nameUnlabelledControls();
     let pending = false;
     new MutationObserver(() => {
         if (pending) return;
         pending = true;
-        setTimeout(() => { pending = false; nameUnlabelledControls(); }, 150);
+        setTimeout(() => { pending = false; nameUnlabelledControls(); rescueLostFocus(); }, 150);
     }).observe(document.body, { childList: true, subtree: true });
+    document.addEventListener('focusin', e => { lastFocusedControl = e.target; });
 });
 
 
