@@ -1,6 +1,6 @@
 # NexusOrchestrator Accessibility Conformance Statement
 
-**Product:** NexusOrchestrator web console, version 2.5.1
+**Product:** NexusOrchestrator web console, version 2.5.2
 **Standard:** Web Content Accessibility Guidelines (WCAG) 2.2, Level AA
 **Statement date:** 2026-12-21
 **Conformance status:** **Partially evaluated. Full conformance is not claimed.**

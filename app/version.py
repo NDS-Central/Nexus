@@ -3,8 +3,8 @@ Single canonical version source of truth for NexusOrchestrator.
 Increment APP_VERSION (Semantic Versioning: MAJOR.MINOR.PATCH) and prepend to VERSION_HISTORY on each release.
 """
 
-APP_VERSION = "2.5.1"
-RELEASE_DATE = "2026-12-22"
+APP_VERSION = "2.5.2"
+RELEASE_DATE = "2026-12-23"
 
 
 def build_info() -> dict:
@@ -34,6 +34,14 @@ def build_info() -> dict:
 
 
 VERSION_HISTORY = [
+    {
+        "version": "2.5.2",
+        "date": "2026-12-23",
+        "highlights": [
+            "Documentation only, no change to how the server runs: the PDF manual, the overview video and the sell sheet are rebuilt for the 2.5 line. New manual sections cover HTTPS and the IIS reverse proxy (two ports: public HTTPS in front, Nexus on a local-only port), change control with script pinning and write-once revisions, and start-up troubleshooting; the video gains a change-control chapter",
+            "The release date shown in the About screen and on the manual cover now matches the release (it still showed the 2.5.0 date)",
+        ],
+    },
     {
         "version": "2.5.1",
         "date": "2026-12-22",
