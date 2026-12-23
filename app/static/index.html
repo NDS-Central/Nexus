@@ -1195,7 +1195,7 @@ cd C:\NexusOrchestrator
                 <!-- Script Source (Disk File vs Inline) -->
                 <div class="border border-slate-700/80 rounded-xl p-3 bg-slate-900/40 space-y-3">
                     <div class="flex items-center justify-between flex-wrap gap-2">
-                        <div class="flex items-center space-x-4">
+                        <div class="flex items-center space-x-4" role="radiogroup" aria-label="Script Storage">
                             <label class="text-slate-300 font-medium">
                                 Script Storage:
                                 <span class="help-bubble" tabindex="0" role="note" aria-label="Help for this field"><i aria-hidden="true" class="fa-solid fa-circle-question"></i>
@@ -1361,7 +1361,7 @@ cd C:\NexusOrchestrator
                                 <button type="button" data-action="setWeekdayPreset" data-args='["all"]' class="px-2 py-0.5 rounded bg-slate-700 text-slate-300 hover:bg-slate-600">All 7 Days</button>
                             </div>
                         </div>
-                        <div class="flex flex-wrap gap-3 pt-1" id="weekday-checkboxes">
+                        <div class="flex flex-wrap gap-3 pt-1" id="weekday-checkboxes" role="group" aria-label="Days of the week the job may run">
                             <label class="inline-flex items-center space-x-1.5"><input type="checkbox" value="mon" checked class="day-cb rounded bg-slate-900"><span>Mon</span></label>
                             <label class="inline-flex items-center space-x-1.5"><input type="checkbox" value="tue" checked class="day-cb rounded bg-slate-900"><span>Tue</span></label>
                             <label class="inline-flex items-center space-x-1.5"><input type="checkbox" value="wed" checked class="day-cb rounded bg-slate-900"><span>Wed</span></label>

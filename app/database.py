@@ -558,16 +558,14 @@ def ensure_revision_write_once(conn) -> None:
     if settings.is_postgres:
         # Creating a trigger needs the table's owner. A server that runs under a restricted role (see the
         # append-only role in the deployment guides) leaves this to the owner's upgrade run, and only checks.
-        if conn.exec_driver_sql(
+        has_trigger = bool(conn.exec_driver_sql(
             "SELECT 1 FROM pg_trigger WHERE tgname = 'trg_job_revisions_write_once' AND NOT tgisinternal"
-        ).first():
-            return
+        ).first())
         fixed_old = ", ".join(f"OLD.{c}" for c in _REVISION_FIXED_COLUMNS)
         fixed_new = ", ".join(f"NEW.{c}" for c in _REVISION_FIXED_COLUMNS)
         chain_old = ", ".join(f"OLD.{c}" for c in _REVISION_CHAIN_COLUMNS)
         chain_new = ", ".join(f"NEW.{c}" for c in _REVISION_CHAIN_COLUMNS)
-        conn.exec_driver_sql(f"""
-CREATE OR REPLACE FUNCTION job_revisions_write_once() RETURNS trigger AS $fn$
+        body = f"""
 BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION '{_REVISION_REFUSAL} (delete refused)';
@@ -578,7 +576,13 @@ BEGIN
   END IF;
   RETURN NEW;
 END
-$fn$ LANGUAGE plpgsql""")
+"""
+        stored = conn.exec_driver_sql("SELECT prosrc FROM pg_proc WHERE proname = 'job_revisions_write_once'").scalar()
+        if has_trigger and stored == body:
+            return
+        conn.exec_driver_sql(f"CREATE OR REPLACE FUNCTION job_revisions_write_once() RETURNS trigger AS $fn${body}$fn$ LANGUAGE plpgsql")
+        if has_trigger:
+            return   # the function is refreshed above (a release that adds a column to the fixed list changes it)
         conn.exec_driver_sql("DROP TRIGGER IF EXISTS trg_job_revisions_write_once ON job_revisions")
         conn.exec_driver_sql(
             "CREATE TRIGGER trg_job_revisions_write_once BEFORE UPDATE OR DELETE ON job_revisions "
@@ -829,8 +833,10 @@ def init_db() -> None:
             conn.exec_driver_sql("UPDATE jobs SET version = 1 WHERE version IS NULL")
             conn.commit()
 
-        for table_name in rebuild_tables_with_autoincrement():
-            logger.info("Schema upgrade: rebuilt %s with AUTOINCREMENT (ids are no longer reused)", table_name)
+        # Order matters. Duplicates go first (the unique index made below would refuse them); then every model
+        # column is added; only then are tables rebuilt. A rebuild copies the old table's columns into a table made
+        # from the model, so a NOT NULL column the old table lacked would fail that copy and silently leave the
+        # table without AUTOINCREMENT.
         with engine.connect() as conn:
             renumbered = dedupe_job_revisions(conn)
             conn.commit()
@@ -843,6 +849,9 @@ def init_db() -> None:
             for change in sync_schema_with_models(conn):
                 logger.info("Schema upgrade: %s", change)
             conn.commit()
+
+        for table_name in rebuild_tables_with_autoincrement():
+            logger.info("Schema upgrade: rebuilt %s with AUTOINCREMENT (ids are no longer reused)", table_name)
 
         # The write-once guard goes on last: the repairs above (and the table rebuilds) legitimately rewrite rows.
         try:

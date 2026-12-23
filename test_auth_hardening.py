@@ -721,6 +721,14 @@ def test_oidc(client, admin):
         check("oidc: someone else who obtains the same name does not get the existing account",
               r.status_code == 403 and len(audit("OIDC_LOGIN_FAILED")) >= 1, f"{r.status_code} {r.text[:160]}")
 
+        with get_db_context() as db:
+            db.add(User(username="pre@corp.example", password_hash="external_oidc$x", role="operator", auth_provider="oidc", is_active=True))
+            db.commit()
+        r = sign_in_via_idp(sub="subject-PRE", preferred_username="pre@corp.example")
+        check("oidc: a name claim alone does not take over an account made before identities were recorded", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
+        r = sign_in_via_idp(sub="subject-PRE", preferred_username="pre@corp.example", email="pre@corp.example", email_verified=True)
+        check("oidc: the provider vouching for the matching address binds it", r.status_code == 200, f"{r.status_code} {r.text[:120]}")
+
         client.cookies.clear()
         r = client.get("/api/auth/oidc/login", follow_redirects=False)
         query = dict(p.split("=", 1) for p in r.headers["location"].split("?", 1)[1].split("&"))

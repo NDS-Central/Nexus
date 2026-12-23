@@ -420,6 +420,20 @@ def test_approval_rules(client, admin, oper):
     r = client.post(f"/api/job-changes/requests/{edit_req}/approve", json={"review_token": token}, headers=bob)
     check("token: an approval for a job that changed after it was reviewed is refused", r.status_code == 409, r.text[:200])
 
+    # the script file is part of what was reviewed
+    import tempfile as _tf
+    sf = Path(_tf.mkdtemp()) / "reviewed.ps1"
+    sf.write_text("Write-Output 'reviewed'", encoding="utf-8")
+    r = client.put(f"/api/jobs/{big_id}", json={"script_path": str(sf), "script_content": None}, headers=alice)
+    file_req = req_id_of(r) if r.status_code == 202 else None
+    if file_req:
+        t1 = client.get(f"/api/job-changes/requests/{file_req}", headers=bob).json()["review_token"]
+        sf.write_text("Write-Output 'swapped after review'", encoding="utf-8")
+        t2 = client.get(f"/api/job-changes/requests/{file_req}", headers=bob).json()["review_token"]
+        check("token: editing the script file after review changes the review token", t1 != t2)
+    else:
+        check("token: file-backed change request could be filed", False, r.text[:200])
+
     # --- optimistic locking
     current = client.get(f"/api/jobs/{big_id}", headers=alice).json()["version"]
     r = client.put(f"/api/jobs/{big_id}", json={"description": "late save", "expected_version": current - 1}, headers=alice)

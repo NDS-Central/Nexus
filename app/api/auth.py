@@ -1372,6 +1372,17 @@ async def _oidc_exchange_and_sign_in(code, request, db, client_ip, nonce, verifi
                 f"The name '{display_identity}' already belongs to a different identity at the provider "
                 f"({by_name.directory_id}); this sign-in was {directory_id}.", display_identity,
             )
+        if by_name and not by_name.directory_id:
+            # First sign-in on an account made before identities were recorded: a name claim alone (preferred_username
+            # can be chosen by the person) is not enough; the provider must vouch for an address that matches it.
+            verified = claim("email_verified") is True and bool(email)
+            handle = str(email or "").lower()
+            if not (verified and display_identity.lower() in (handle, handle.split("@")[0])):
+                raise _oidc_refuse(
+                    db, request, 403, f"OIDC user '{display_identity}' could not be signed in. Ask an administrator.",
+                    f"The existing account '{by_name.username}' is not yet tied to an identity at the provider, and this "
+                    f"sign-in ({directory_id}) did not carry a verified email matching it. Sign-in refused.", display_identity,
+                )
         user = by_name
     try:
         mapped = resolve_directory_role_and_scope(db, "oidc", display_identity, groups,
@@ -1670,6 +1681,11 @@ async def execute_remote_agent_task(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"Agent request is not valid: {str(exc)[:300]}")
 
+    from app import isolation
+    bad_env = sorted(n for n in (req.env_vars or {}) if isolation.is_interpreter_control_name(n) and not str(n).upper().startswith(("NEXUS_CRED_", "NEXUS_RUN_AS")))
+    if bad_env:
+        # The primary already refuses these; an agent that took them would let one name redirect its interpreter.
+        raise HTTPException(status_code=422, detail=f"Variables that control the interpreter are not accepted by an agent: {', '.join(bad_env)[:200]}")
     timeout_seconds = max(1, min(86400, int(req.timeout_seconds or 3600)))
     what = req.script_path or f"inline {req.script_type} script (sha256 {(sha256_text(req.script_content) or '')[:16]})"
     if req.run_id is not None:
