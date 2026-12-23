@@ -58,6 +58,7 @@ SECURITY = [
     "Active Directory / OIDC sign-in with group-to-role mapping",
     "Sign-in lockout, authenticated WebSockets, cross-site request protection",
     "Password-rotation API for CyberArk, BeyondTrust or AD scripts",
+    "Change control: a second person approves job changes; edited scripts are refused until re-approved; every change kept",
 ]
 
 FACTS = [

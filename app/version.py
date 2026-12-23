@@ -4,7 +4,7 @@ Increment APP_VERSION (Semantic Versioning: MAJOR.MINOR.PATCH) and prepend to VE
 """
 
 APP_VERSION = "2.5.1"
-RELEASE_DATE = "2026-12-21"
+RELEASE_DATE = "2026-12-22"
 
 
 def build_info() -> dict:
