@@ -426,6 +426,20 @@ def _header(scope, name: bytes) -> Optional[str]:
     return None
 
 
+def _header_all(scope, name: bytes) -> Optional[str]:
+    """Every header of this name joined in order: a proxy that appends its own X-Forwarded-For adds a second one."""
+    values = [v.decode("latin-1") for k, v in scope.get("headers") or [] if k.lower() == name]
+    return ",".join(values) or None
+
+
+def _strip_port(hop: str) -> str:
+    """IIS ARR writes 'ip:port' (and '[v6]:port'); a bare IPv6 address has several colons and is left alone."""
+    hop = hop.strip()
+    if hop.startswith("["):
+        return hop[1:].split("]", 1)[0]
+    return hop.rsplit(":", 1)[0] if hop.count(":") == 1 else hop
+
+
 def _host_without_port(host_header: Optional[str]) -> str:
     host = (host_header or "").strip().lower()
     if host.startswith("["):
@@ -484,9 +498,9 @@ class RequestGuardMiddleware:
 
         client_ip = peer
         if via_proxy:
-            forwarded = _header(scope, b"x-forwarded-for")
+            forwarded = _header_all(scope, b"x-forwarded-for")
             if forwarded:
-                hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+                hops = [_strip_port(h) for h in forwarded.split(",") if h.strip()]
                 chosen = None
                 if _TRUST_ANY_PROXY:
                     # With "*" there is no telling how many proxies there are; the last hop is the address

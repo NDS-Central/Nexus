@@ -293,11 +293,16 @@ function Get-NexusBackupRoot {
     #>
     param([string]$BackupRoot = "")
     if (-not $BackupRoot) { $BackupRoot = Join-Path $env:ProgramData "NexusOrchestratorBackups" }
-    if (-not (Test-Path $BackupRoot)) {
-        New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null
-        & icacls.exe $BackupRoot /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Could not restrict $BackupRoot to Administrators and SYSTEM. No backup was written." }
+    if (-not (Test-Path $BackupRoot)) { New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null }
+    # Locked down every time, not only when created: a folder pre-made by a local user (BUILTIN\Users may create
+    # folders under ProgramData) would otherwise keep its owner and ACEs while the key escrow is written into it.
+    if ((Get-Item -LiteralPath $BackupRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "$BackupRoot is a junction or symbolic link. No backup was written."
     }
+    & icacls.exe $BackupRoot /setowner "*S-1-5-32-544" /T /L /C /Q | Out-Null
+    if ($LASTEXITCODE -eq 0) { & icacls.exe $BackupRoot /reset /T /L /C /Q | Out-Null }
+    if ($LASTEXITCODE -eq 0) { & icacls.exe $BackupRoot /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" | Out-Null }
+    if ($LASTEXITCODE -ne 0) { throw "Could not restrict $BackupRoot to Administrators and SYSTEM. No backup was written." }
     return $BackupRoot
 }
 
@@ -324,10 +329,22 @@ function Backup-NexusInstall {
 
     $settingsDir = Join-Path $dest "settings"
     New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
-    foreach ($f in @(".env", ".master.key", ".auth_signing.key", "install_state.json", "MANIFEST.sha256")) {
+    foreach ($f in @(".env", ".master.key", ".auth_signing.key", ".audit_chain.key", "install_state.json", "MANIFEST.sha256")) {
         $p = Join-Path $ProjectDir $f
         if (Test-Path $p) { Copy-Item $p $settingsDir -Force }
     }
+    # Keys kept in data\ (the state folder) and the retired / next vault keys: without them an audit chain can
+    # not be verified, sessions are re-keyed, and rows under the previous master key stay unreadable.
+    $stateKeys = @(Get-ChildItem -Path (Join-Path $ProjectDir "data") -Force -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in @(".audit_chain.key", ".auth_signing.key") })
+    if ($stateKeys.Count) {
+        $dataDest = Join-Path $settingsDir "data"
+        New-Item -ItemType Directory -Path $dataDest -Force | Out-Null
+        $stateKeys | ForEach-Object { Copy-Item $_.FullName $dataDest -Force }
+    }
+    Get-ChildItem -Path $ProjectDir -Force -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like ".master.key.retired.*" -or $_.Name -eq ".master.key.next" } |
+        ForEach-Object { Copy-Item $_.FullName $settingsDir -Force }
 
     if (Test-Path $py) {
         $ErrorActionPreferenceBefore = $ErrorActionPreference

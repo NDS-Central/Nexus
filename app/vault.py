@@ -539,6 +539,19 @@ def rekey_vault_records(db) -> Dict[str, int]:
                 continue
             setattr(cred, attr, vault_crypto.encrypt_secret(plain, expected))
             counts["rekeyed" if vault_crypto.token_key_id(token) not in (None, current) else "bound"] += 1
+    # Two-factor secrets and encrypted run output are under the same master key: leaving them on the old key
+    # while the old key is retired would lock out every one-time-code account and blank the stored output.
+    from app.models import User
+    for user in db.query(User).filter(User.totp_secret.isnot(None)).all():
+        token, expected = user.totp_secret, f"user:{user.id}:totp"
+        if vault_crypto.token_context(token) == expected and vault_crypto.token_key_id(token) == current:
+            continue
+        try:
+            user.totp_secret = vault_crypto.encrypt_secret(vault_crypto.decrypt_secret(token, expected), expected)
+            counts["rekeyed"] += 1
+        except ValueError:
+            counts["unreadable"] += 1
+    counts["run_outputs"] = _rekey_run_output(db, current)
     # A licence key is a signed, public value. Keeping it under the vault key only meant that losing that key
     # also read as "no licence" and stopped scheduling.
     for row in db.query(LicenseKey).all():
@@ -550,6 +563,28 @@ def rekey_vault_records(db) -> Dict[str, int]:
         except ValueError:
             counts["unreadable"] += 1
     return counts
+
+
+def _rekey_run_output(db, current) -> int:
+    """Moves encrypted run output (nxenc1: values) to the current key. Raw SQL: the column type would hand back plain text."""
+    from sqlalchemy import text
+    from app import output_crypto
+    done = 0
+    for column in ("stdout", "stderr", "runtime_params"):
+        rows = db.execute(text(
+            f"SELECT id, substr({column}, 1, 80) FROM job_runs WHERE {column} LIKE :p"), {"p": output_crypto.PREFIX + "%"}).fetchall()
+        for run_id, head in rows:
+            if vault_crypto.token_key_id(head[len(output_crypto.PREFIX):]) == current:
+                continue
+            value = db.execute(text(f"SELECT {column} FROM job_runs WHERE id = :i"), {"i": run_id}).scalar()
+            try:
+                plain = vault_crypto.decrypt_secret(value[len(output_crypto.PREFIX):], f"job_run:{column}")
+            except ValueError:
+                continue
+            db.execute(text(f"UPDATE job_runs SET {column} = :v WHERE id = :i"),
+                       {"v": output_crypto.PREFIX + vault_crypto.encrypt_secret(plain, f"job_run:{column}"), "i": run_id})
+            done += 1
+    return done
 
 
 def assert_vault_key_usable(db, *, allow_generate: bool = True, rekey: bool = True, record: bool = True) -> Dict[str, Any]:

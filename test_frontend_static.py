@@ -364,6 +364,9 @@ def test_no_inline_script():
     check("C32: no javascript: URL", "javascript:" not in HTML and "javascript:" not in JS)
     inline = re.findall(r"<script(?![^>]*\ssrc=)[^>]*>", HTML)
     check("C33: index.html has no inline <script>", not inline, str(inline))
+    # Ids that reach data-args must be numbers: handlers look records up with ===, and "1" !== 1.
+    str_ids = re.findall(r"const (?:jobId|custId|queueId|mwId|runId|latestRunId) = (?!Number\(|.*\? Number\()intArg\(", JS)
+    check("C32: row ids in data-args are numbers, not strings", not str_ids, str(str_ids))
     registry = re.search(r"const UI_ACTIONS = \{(.*?)\n\};", JS, re.S)
     check("C32: the action registry exists", bool(registry))
     reg_names = set(re.findall(r"^\s+(\w+)[,(]", registry.group(1), re.M)) if registry else set()

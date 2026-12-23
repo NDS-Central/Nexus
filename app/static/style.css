@@ -97,7 +97,7 @@ pre {
     padding: 10px 12px;
     border-radius: 8px;
     box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.7), 0 8px 10px -6px rgba(0, 0, 0, 0.7);
-    pointer-events: none;
+    pointer-events: auto;   /* the pointer can move onto the tooltip without it vanishing (WCAG 1.4.13) */
     z-index: 100;
     transition: opacity 0.2s ease, visibility 0.2s ease;
 }
@@ -114,7 +114,8 @@ pre {
 }
 
 .help-bubble:hover .tooltip-box,
-.help-bubble:focus .tooltip-box {
+.help-bubble:focus .tooltip-box,
+.help-bubble:focus-within .tooltip-box {
     visibility: visible;
     opacity: 1;
 }

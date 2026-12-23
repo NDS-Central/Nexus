@@ -389,6 +389,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 
+    if (new URLSearchParams(location.search).get('oidc')) {
+        // Back from the identity provider: swap the sign-in cookie for the session token, then drop the marker.
+        const redeemed = await apiFetch('/api/auth/oidc/redeem', { method: 'POST' });
+        if (redeemed.ok) storeAuthToken((await readJsonOrText(redeemed)).access_token);
+        history.replaceState(null, '', '/');
+    }
     await refreshAuthSession();
     if (isSignedIn()) {
         await loadReferenceData();
@@ -724,8 +730,8 @@ function renderShortCodeMenuItems(scope) {
                     <span class="text-slate-300 text-[11px] truncate" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
                 </label>
                 <div class="flex items-center space-x-1.5 shrink-0 ml-2">
-                    <button type="button" data-action="selectOnlyShortCode" data-args="${dataArgs([scope, sArg(item.code)])}" class="opacity-0 group-hover:opacity-100 text-[10px] text-indigo-400 hover:text-indigo-300 px-1 transition" title="Select only ${escapeHtml(item.code)}">only</button>
-                    <span class="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">${intArg(item.job_count)}</span>
+                    <button type="button" data-action="selectOnlyShortCode" data-args="${dataArgs([scope, sArg(item.code)])}" class="opacity-0 group-hover:opacity-100 focus:opacity-100 text-[10px] text-indigo-400 hover:text-indigo-300 px-1 transition" title="Select only ${escapeHtml(item.code)}">only</button>
+                    <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">${intArg(item.job_count)}</span>
                 </div>
             </div>
         `;
@@ -853,7 +859,7 @@ function renderCustomerFolderPills() {
                 <i aria-hidden="true" class="fa-solid ${icon} text-[11px]"></i>
                 <span class="font-mono text-[11px] ${active ? 'text-cyan-100 font-bold' : 'text-cyan-400'}">[${escapeHtml(code)}]</span>
                 <span>${escapeHtml(c.name)}</span>
-                <span class="text-[10px] px-1.5 py-0.2 rounded bg-black/40 text-slate-300">${intArg(c.job_count)}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-black/40 text-slate-300">${intArg(c.job_count)}</span>
                 ${pausedTag}
             </button>
         `;
@@ -1071,8 +1077,8 @@ function renderJobsTable(jobs) {
     const mayRun = can('operate'), mayEdit = can('manage_jobs');
 
     replaceHtmlKeepingFocus(tbody, jobs.map(job => {
-        const jobId = intArg(job.id);
-        const latestRunId = job.latest_run && job.latest_run.id ? intArg(job.latest_run.id) : '';
+        const jobId = Number(intArg(job.id));
+        const latestRunId = job.latest_run && job.latest_run.id ? Number(intArg(job.latest_run.id)) : 0;
         const shortCode = getJobShortCode(job);
         const custName = getJobCustomerName(job);
         const effStatus = getJobEffectiveStatus(job);
@@ -1167,7 +1173,7 @@ function renderJobsTable(jobs) {
             <span class="px-2 py-0.5 rounded border text-[11px] font-medium inline-flex items-center ${
                 isSerial ? 'bg-amber-950/50 text-amber-300 border-amber-800/70' : 'bg-purple-950/50 text-purple-300 border-purple-800/70'
             }">
-                <i aria-hidden="true" class="fa-solid ${isSerial ? 'fa-arrow-down-1-9' : 'fa-Timeline fa-arrows-split-up-and-left'} mr-1 text-[10px]"></i>
+                <i aria-hidden="true" class="fa-solid ${isSerial ? 'fa-arrow-down-1-9' : 'fa-arrows-split-up-and-left'} mr-1 text-[10px]"></i>
                 ${escapeHtml(job.effective_queue_name || 'Default')}
             </span>
         `;
@@ -1199,10 +1205,10 @@ function renderJobsTable(jobs) {
         let dayTags = '';
         if (job.allowed_days) {
             const dLabel = job.allowed_days === 'mon,tue,wed,thu,fri' ? 'M–F' : String(job.allowed_days).toUpperCase();
-            dayTags += `<span class="px-1.5 py-0.2 rounded bg-slate-700 text-slate-200 text-[10px] font-mono mr-1">${escapeHtml(dLabel)}</span>`;
+            dayTags += `<span class="px-1.5 py-0.5 rounded bg-slate-700 text-slate-200 text-[10px] font-mono mr-1">${escapeHtml(dLabel)}</span>`;
         }
         if (job.holiday_calendar_id && job.holiday_behavior !== 'ignore') {
-            dayTags += `<span class="px-1.5 py-0.2 rounded bg-rose-950 text-rose-300 border border-rose-800 text-[10px]" title="Holiday Calendar Active (${escapeHtml(job.holiday_behavior)})"><i aria-hidden="true" class="fa-solid fa-calendar-xmark mr-0.5"></i>Hol</span>`;
+            dayTags += `<span class="px-1.5 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-800 text-[10px]" title="Holiday Calendar Active (${escapeHtml(job.holiday_behavior)})"><i aria-hidden="true" class="fa-solid fa-calendar-xmark mr-0.5"></i>Hol</span>`;
         }
 
         const nextRun = job.next_run_at
@@ -1889,7 +1895,7 @@ function renderRunsTable() {
 
     const mayStop = can('operate');
     replaceHtmlKeepingFocus(tbody, sorted.map(run => {
-        const runId = intArg(run.id);
+        const runId = Number(intArg(run.id));
         const runStatus = String(run.status || 'unknown');
         const statusColors = {
             queued: 'bg-purple-900/60 text-purple-300 border-purple-700',
@@ -2220,7 +2226,7 @@ async function loadCustomersTab() {
     const mayPause = can('operate'), mayManage = can('manage_customers');
 
     grid.innerHTML = allCustomers.map(c => {
-        const custId = intArg(c.id);
+        const custId = Number(intArg(c.id));
         const qName = allQueues.find(q => q.id === c.default_queue_id)?.name || 'Default-MultiThread';
         const credName = allCredentials.find(cr => cr.id === c.default_run_as_credential_id)?.name || 'Service Default';
         const holName = allHolidays.find(h => h.id === c.default_holiday_calendar_id)?.name || 'None (Ignore Holidays)';
@@ -2410,7 +2416,7 @@ function renderQueuesPanel() {
 
     replaceHtmlKeepingFocus(container, allQueues.map(q => {
         const isSerial = q.max_concurrency === 1;
-        const queueId = intArg(q.id);
+        const queueId = Number(intArg(q.id));
         return `
             <div data-row-key="queue-${queueId}" class="flex items-center justify-between bg-slate-900/70 border border-slate-700/70 rounded-xl p-3">
                 <div>
@@ -2567,7 +2573,7 @@ function renderMaintenanceWindows() {
     }
     const mayToggle = can('operate') || can('manage_holidays'), mayManage = can('manage_holidays');
     container.innerHTML = allMaintenanceWindows.map(mw => {
-        const mwId = intArg(mw.id);
+        const mwId = Number(intArg(mw.id));
         const schedSummary = mw.window_type === 'one_time'
             ? `${escapeHtml(mw.start_at ? serverDate(mw.start_at).toLocaleString() : '?')} &rarr; ${escapeHtml(mw.end_at ? serverDate(mw.end_at).toLocaleString() : '?')}`
             : `Weekly (${escapeHtml((mw.days_of_week || 'all').toUpperCase())}) ${escapeHtml(mw.start_time || '')}&ndash;${escapeHtml(mw.end_time || '')}`;
@@ -3061,7 +3067,7 @@ function formatScopeBadge(rawScopeJson) {
         const ids = typeof rawScopeJson === 'string' ? JSON.parse(rawScopeJson) : rawScopeJson;
         if (!Array.isArray(ids) || !ids.length) return '<span class="text-[10px] text-slate-400 ml-1">[All Clients]</span>';
         const codes = ids.map(cid => allCustomers.find(c => c.id === cid)?.code || `#${intArg(cid)}`);
-        return `<span class="px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 text-[10px] font-mono ml-1">[Scope: ${escapeHtml(codes.join(','))}]</span>`;
+        return `<span class="px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 text-[10px] font-mono ml-1">[Scope: ${escapeHtml(codes.join(','))}]</span>`;
     } catch (e) {
         return '';
     }
@@ -3088,14 +3094,14 @@ async function loadUsersAndKeys() {
     const users = Array.isArray(usersBody) ? usersBody : [];
     uContainer.innerHTML = users.map(u => {
         const provBadge = u.auth_provider && u.auth_provider !== 'local'
-            ? `<span class="px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-300 text-[10px] ml-1">${escapeHtml(u.auth_provider === 'active_directory' ? 'AD' : String(u.auth_provider).toUpperCase())}</span>`
+            ? `<span class="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 text-[10px] ml-1">${escapeHtml(u.auth_provider === 'active_directory' ? 'AD' : String(u.auth_provider).toUpperCase())}</span>`
             : '';
         const lastSeen = u.last_login_at ? `<span class="text-[10px] text-slate-400 ml-1">last sign-in ${escapeHtml(formatDateTime(u.last_login_at))}</span>` : '';
         return `
             <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5">
                 <div>
                     <span class="font-semibold text-white">${escapeHtml(u.username)}</span>
-                    <span class="px-1.5 py-0.2 rounded bg-indigo-950 text-indigo-300 text-[10px] ml-1">${escapeHtml(u.role)}</span>
+                    <span class="px-1.5 py-0.5 rounded bg-indigo-950 text-indigo-300 text-[10px] ml-1">${escapeHtml(u.role)}</span>
                     ${provBadge}
                     ${formatScopeBadge(u.allowed_customer_ids)}
                     ${lastSeen}
@@ -3132,9 +3138,9 @@ async function loadUsersAndKeys() {
             ssoContainer.innerHTML = mappings.length ? mappings.map(m => `
                 <div class="flex items-center justify-between bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-1.5">
                     <div>
-                        <span class="text-[10px] uppercase text-slate-400 mr-1">${escapeHtml(m.match_type)}:</span>
+                        <span class="text-[10px] uppercase text-slate-400 mr-1">${escapeHtml(m.provider === 'oidc' ? 'OIDC' : 'AD')} ${escapeHtml(m.match_type)}:</span>
                         <code class="text-cyan-300 font-semibold">${escapeHtml(m.match_value)}</code>
-                        <span class="px-1.5 py-0.2 rounded bg-indigo-950 text-indigo-300 text-[10px] ml-1">&rarr; ${escapeHtml(m.role)}</span>
+                        <span class="px-1.5 py-0.5 rounded bg-indigo-950 text-indigo-300 text-[10px] ml-1">&rarr; ${escapeHtml(m.role)}</span>
                         ${formatScopeBadge(m.allowed_customer_ids)}
                     </div>
                     <button data-action="deleteSsoMapping" data-args="${dataArgs([Number(intArg(m.id)), sArg(m.match_type + ' ' + m.match_value + ' -> ' + m.role)])}" aria-label="Delete mapping ${escapeHtml(m.match_value)}" class="inline-flex items-center justify-center min-w-[24px] min-h-[24px] text-slate-400 hover:text-rose-400"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
@@ -3177,7 +3183,7 @@ async function handleCreateSsoMapping(e) {
     const res = await apiFetch('/api/auth/sso/mappings', {
         method: 'POST',
         body: JSON.stringify({
-            provider: 'active_directory',
+            provider: document.getElementById('sso-map-provider').value,
             match_type,
             match_value,
             role,
@@ -3773,7 +3779,7 @@ function addPromptParamRow(param = { name: '', label: '', default: '', required:
         <input type="text" placeholder="Question prompt shown to user" value="${escapeHtml(param.label || '')}" class="pp-label sm:col-span-4 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200">
         <input type="text" placeholder="Default value" value="${escapeHtml(param.default || '')}" class="pp-default sm:col-span-3 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 font-mono">
         <label class="sm:col-span-1 inline-flex items-center text-[10px] text-slate-400"><input type="checkbox" class="pp-req mr-1" ${param.required !== false ? 'checked' : ''}>Req</label>
-        <button type="button" data-action="removeParentElement" class="sm:col-span-1 text-rose-400 hover:text-rose-300 text-right"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
+        <button type="button" data-action="removeParentElement" aria-label="Remove parameter" class="sm:col-span-1 text-rose-400 hover:text-rose-300 text-right"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
     `;
     // The editor has no fields for these, so carry them on the row and write them back unchanged on save.
     row.dataset.ppType = param.type || 'text';
@@ -5499,7 +5505,7 @@ function buildAboutHtml() {
             <div class="flex items-center justify-between">
                 <div class="flex items-center gap-2">
                     <span class="px-2 py-0.5 rounded bg-indigo-950 border border-indigo-700 text-indigo-300 font-mono font-bold text-[11px]">v${escapeHtml(entry.version)}</span>
-                    ${idx === 0 ? '<span class="px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-300 border border-emerald-800 text-[10px] font-semibold">CURRENT</span>' : ''}
+                    ${idx === 0 ? '<span class="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800 text-[10px] font-semibold">CURRENT</span>' : ''}
                 </div>
                 <span class="text-[11px] font-mono text-slate-400">${escapeHtml(entry.date || '')}</span>
             </div>
@@ -5617,7 +5623,7 @@ document.addEventListener('keydown', (e) => {
     }
 });
 
-const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], summary, button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const dialogReturnFocus = new Map();
 
 function setupDialogs() {
@@ -6178,3 +6184,12 @@ const UI_ACTIONS = {
         });
     });
 })();
+
+
+// Escape on a focused field-help bubble dismisses only its tooltip, not the dialog the field is in (WCAG 1.4.13).
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && e.target.closest && e.target.closest('.help-bubble')) {
+        e.stopPropagation();
+        e.target.closest('.help-bubble').blur();
+    }
+}, true);

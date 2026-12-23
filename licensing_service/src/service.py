@@ -10,6 +10,7 @@ from datetime import date
 from typing import Optional
 
 import orders
+from store import ExpiryConflict
 from license_core import License, NEVER_EXPIRES, parse_key  # noqa: F401  (parse_key used for the safety check)
 
 log = logging.getLogger("licensing")
@@ -65,10 +66,31 @@ def _price_problem(req, price_table: Optional[dict]) -> Optional[str]:
     expected = price_table.get(f"{req.edition}:{req.term}")
     if expected is None:
         return f"No price is configured for {req.edition} / {req.term}."
+    expected_currency = str(price_table.get("currency", "usd")).lower()
+    if (req.currency or "").lower() != expected_currency:
+        return f"The payment is in {req.currency or 'an unknown currency'}, the configured prices are in {expected_currency.upper()}."
     if req.amount_cents is None or int(req.amount_cents) != int(expected):
         return (f"The amount paid ({req.amount_cents} {req.currency or ''}) is not the configured price for "
                 f"{req.edition} / {req.term} ({expected}).")
     return None
+
+
+def _record_customer(store, order: dict, expiry: date) -> date:
+    """Writes the order's expiry to the customer; returns the expiry that was recorded (it moves when a parallel payment got there first)."""
+    for _ in range(5):
+        base = order.get("base_expiry") if "base_expiry" in order else "any"   # orders from before this field keep the old rule
+        try:
+            store.upsert_customer(order["licensee"], expiry, order["edition"], order.get("email"),
+                                  stripe_customer=order.get("stripe_customer"), prior=base,
+                                  event_id=order["event_id"])
+            return expiry
+        except ExpiryConflict:
+            customer = store.get_customer(order["licensee"]) or {}
+            current = date.fromisoformat(customer["current_expiry"]) if customer.get("current_expiry") else None
+            expiry = orders.compute_expiry(order["term"], date.fromisoformat(order["paid_on"]), current)
+            store.rebase_order(order["event_id"], expiry, current.isoformat() if current else None)
+            order = store.get_order(order["event_id"])
+    raise RuntimeError(f"Could not record the renewal for {order['licensee']}: the customer record kept changing. It will be retried.")
 
 
 def handle_event(evt: dict, *, store, signer, mailer, alert, today: Optional[date] = None,
@@ -120,6 +142,7 @@ def handle_event(evt: dict, *, store, signer, mailer, alert, today: Optional[dat
             "edition": req.edition, "term": req.term, "expiry": expiry.isoformat(), "email": req.email,
             "reference": req.reference, "amount_cents": req.amount_cents, "currency": req.currency,
             "paid_on": req.paid_on.isoformat(), "stripe_customer": req.stripe_customer,
+            "base_expiry": current.isoformat() if current else None,
         }
         store.create_order(new_order)  # if a parallel delivery got there first, its order is the one we read next
         order = store.get_order(req.event_id)
@@ -129,14 +152,16 @@ def handle_event(evt: dict, *, store, signer, mailer, alert, today: Optional[dat
 
     expiry = date.fromisoformat(order["expiry"])
     if order["status"] == "pending":
+        # Customer record first: if this fails the order is still "pending", so the retry does it again.
+        # (The other way round, a failure here left the order "issued" and the new expiry was never recorded.)
+        # It is also what makes parallel renewals stack: the write only succeeds from the expiry the order was
+        # worked out from; otherwise the order is moved onto the new expiry and the key is signed for that date.
+        expiry = _record_customer(store, order, expiry)
+        order = store.get_order(order["event_id"])
         key = signer.sign(order["licensee"], expiry, order["edition"])
         issued = parse_key(key, public_key_b64=signer.public_key_b64)  # never store or send a key that does not verify
         if (issued.licensee, issued.edition, issued.expires_on) != (order["licensee"], order["edition"], expiry):
             raise RuntimeError("Signed key does not match the order; refusing to send it.")
-        # Customer record first: if this fails the order is still "pending", so the retry does it again.
-        # (The other way round, a failure here left the order "issued" and the new expiry was never recorded.)
-        store.upsert_customer(order["licensee"], expiry, order["edition"], order.get("email"),
-                              stripe_customer=order.get("stripe_customer"))
         store.mark_issued(order["event_id"], key)
         order = store.get_order(order["event_id"])
 

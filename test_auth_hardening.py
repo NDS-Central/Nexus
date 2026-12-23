@@ -695,10 +695,14 @@ def test_oidc(client, admin):
             query = dict(p.split("=", 1) for p in r.headers["location"].split("?", 1)[1].split("&"))
             idp["claims"] = dict(base, nonce=query["nonce"], **claim_changes)
             idp["last_query"] = query
-            return client.get(f"/api/auth/oidc/callback?code=abc&state={query['state']}")
+            r = client.get(f"/api/auth/oidc/callback?code=abc&state={query['state']}", follow_redirects=False)
+            if r.status_code == 303:  # the callback hands the token over in a cookie; the page redeems it
+                assert r.headers["location"] == "/?oidc=1"
+                r = client.post("/api/auth/oidc/redeem")
+            return r
 
         r = sign_in_via_idp()
-        token = (re.search(r"setItem\('nexus_auth_token', \"([^\"]+)\"\)", r.text) or [None, None])[1]
+        token = r.json().get("access_token") if r.status_code == 200 else None
         check("oidc: the request sends a nonce and a PKCE challenge", idp["last_query"].get("code_challenge_method") == "S256" and idp["last_query"].get("nonce"))
         check("oidc: the code is exchanged together with the PKCE verifier", bool(idp["token_posts"][-1].get("code_verifier")))
         check("oidc: sign-in succeeds, with the role from a group in the ID token", r.status_code == 200 and token
