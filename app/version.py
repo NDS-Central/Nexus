@@ -3,7 +3,7 @@ Single canonical version source of truth for NexusOrchestrator.
 Increment APP_VERSION (Semantic Versioning: MAJOR.MINOR.PATCH) and prepend to VERSION_HISTORY on each release.
 """
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 RELEASE_DATE = "2026-12-21"
 
 
@@ -34,6 +34,20 @@ def build_info() -> dict:
 
 
 VERSION_HISTORY = [
+    {
+        "version": "2.5.1",
+        "date": "2026-12-22",
+        "highlights": [
+            "Upgrade note: behind a proxy on the same machine (IIS), set TRUSTED_PROXY_IPS or TLS_TERMINATED_BY_PROXY or forwarded client addresses are ignored; behind Cloud Run with IAP set TRUSTED_PROXY_HOPS=2. Windows OpenSSH targets without sh cannot run jobs that carry variables",
+            "Sign-in and sessions: OIDC sign-in hands the token over in a short-lived cookie (no inline script); an existing account binds to an OIDC identity only with a verified matching email; password, TOTP and API-key attempts are throttled; sessions are re-checked for key expiry, folder scope and directory changes; Active Directory lookups refuse ambiguous matches",
+            "Change control: approvals are tied to the script file as reviewed, a timed pause whose end has passed cannot be approved, new queues are created paused through the normal path, and deleting a credential checks every place it is used",
+            "Jobs and secrets: remote runs receive the job's variables, Run-As and WinRM wrapper processes no longer start from job-chosen search paths or folders, the agent endpoint refuses interpreter-control variables, vault credentials are bound to their record, and key and state files are protected on disk",
+            "Console: live logs follow the run without duplicate or stale output, the print view shows the current view, sign-out clears help media and status text, and accessibility is improved (tab semantics, dialogs make the page behind them inert, labelled groups, focus is kept when a row is removed, 24 px targets, contrast)",
+            "Database: missing columns are added before SQLite tables are rebuilt for AUTOINCREMENT, and the PostgreSQL write-once trigger function is refreshed when it changes",
+            "Licensing service: the signing key is reloaded after a rotation, one signing key is enforced in the template, and duplicate or out-of-order payment events cannot shorten or double a licence",
+            "Build: CI actions are pinned to commit SHAs, the Docker build verifies the Microsoft package key and requires a pinned base image digest",
+        ],
+    },
     {
         "version": "2.5.0",
         "date": "2026-12-21",
