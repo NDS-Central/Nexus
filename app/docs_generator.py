@@ -226,7 +226,7 @@ def generate_pdf_manual(output_path: str = PDF_OUTPUT_PATH) -> str:
     <b>Target Environments:</b> Windows Server (2016/2019/2022/2025), Linux, Google Cloud (GCP), Amazon Web Services (AWS), Docker<br/>
     <b>Supported Script Runtimes:</b> PowerShell 5.1/7+ (pwsh), Windows Batch (cmd.exe), Python 3.11+, Bash (.sh/.bash), Perl (.pl), POSIX Shell<br/>
     <b>Vault Cryptography:</b> AES-256-GCM Per-Secret Envelope Encryption + HKDF-SHA512 + Windows DPAPI + 600k PBKDF2-HMAC-SHA256<br/>
-    <b>Web Interface &amp; API Docs:</b> https://&lt;server-fqdn&gt;:8090/ (IIS HTTPS) or http://localhost:8080/ &bull; /docs
+    <b>Web Interface &amp; API Docs:</b> https://&lt;server-fqdn&gt;[:&lt;port&gt;]/ (built-in HTTPS or an IIS reverse proxy; see 8.I) &bull; /docs
     """
     story.append(Paragraph(meta_text, meta_style))
     story.append(PageBreak())
@@ -283,7 +283,7 @@ def generate_pdf_manual(output_path: str = PDF_OUTPUT_PATH) -> str:
         [Paragraph("Script Type *", table_cell_code), Paragraph("Select", table_cell_style), Paragraph("Target interpreter: <b>powershell</b> (.ps1), <b>batch</b> (.bat/.cmd), <b>python</b> (.py), <b>bash</b> (.sh/.bash), <b>perl</b> (.pl), or <b>shell</b> (.sh).", table_cell_style)],
         [Paragraph("Script Source", table_cell_code), Paragraph("Radio", table_cell_style), Paragraph("Choose between an external file path or storing inline code directly in the database.", table_cell_style)],
         [Paragraph("Inline Script", table_cell_code), Paragraph("Text", table_cell_style), Paragraph("Script text stored with the job. <b>Check syntax</b> parses it without running it (PowerShell, Python, Bash/Shell; Batch gets common-mistake warnings; Perl is not checked). The same check runs on save and asks before saving a script with errors.", table_cell_style)],
-        [Paragraph("Script Path", table_cell_code), Paragraph("Path", table_cell_style), Paragraph("Path relative to scripts/ folder or absolute path. e.g. <i>C:\\neldevsrc\\scripts\\process.ps1</i>.", table_cell_style)],
+        [Paragraph("Script Path", table_cell_code), Paragraph("Path", table_cell_style), Paragraph("Path relative to scripts/ folder or absolute path. e.g. <i>D:\\Jobs\\scripts\\process.ps1</i>.", table_cell_style)],
         [Paragraph("Arguments", table_cell_code), Paragraph("String", table_cell_style), Paragraph("Command-line arguments. Supports <i>{file}</i> token replacement during file triggers.", table_cell_style)],
         [Paragraph("Working Directory", table_cell_code), Paragraph("Path", table_cell_style), Paragraph("Execution working directory (CWD). Defaults to project root if left blank.", table_cell_style)],
         [Paragraph("Environment Variables", table_cell_code), Paragraph("JSON", table_cell_style), Paragraph("Custom environment variables in JSON format. e.g. <i>{\"ENV\": \"prod\", \"DEBUG\": \"1\"}</i>.", table_cell_style)],
@@ -448,14 +448,17 @@ try {
         "To ensure the scheduler starts automatically when the Windows machine boots, run the included setup script:",
         body_style
     ))
-    story.append(Paragraph("powershell -ExecutionPolicy Bypass -File C:\\neldevsrc\\AntiGravity\\JobScheduler\\setup_windows_startup.ps1", code_style))
+    story.append(Paragraph(
+        "On a server, <code>install_windows_server.ps1</code> (section 7.C) registers the service or boot task for you. To register the "
+        "boot task by hand, run from the install folder:", body_style))
+    story.append(Paragraph("powershell -ExecutionPolicy Bypass -File .\\setup_windows_startup.ps1 -ServiceAccount 'CORP\\svc_nexus_orch'", code_style))
 
     story.append(Paragraph("PostgreSQL Database Configuration:", h2_style))
     story.append(Paragraph(
         "To switch from SQLite to PostgreSQL (such as Google Cloud SQL or local PostgreSQL):",
         body_style
     ))
-    story.append(Paragraph("Edit <code>C:\\neldevsrc\\AntiGravity\\JobScheduler\\.env</code>:<br/>"
+    story.append(Paragraph("Edit <code>.env</code> in the install folder:<br/>"
                            "<code>DATABASE_URL=postgresql+psycopg2://username:password@localhost:5432/scheduler_db</code>", code_style))
     story.append(Paragraph(
         "<b>Backing up SQLite.</b> While the service runs, the SQLite database is three files: <code>scheduler.db</code>, "
@@ -559,25 +562,27 @@ aws ecs create-service --cluster scheduler-cluster --service-name scheduler-app 
     ))
 
     story.append(Spacer(1, 10))
-    story.append(Paragraph("C. On-Premises &amp; Dedicated Windows Server Installation (2019 / 2022 / 2025)", h2_style))
+    story.append(Paragraph("C. On-Premises &amp; Dedicated Windows Server Installation (2016 / 2019 / 2022 / 2025)", h2_style))
     story.append(Paragraph(
-        "<b>Prerequisites:</b> Windows Server 2019/2022/2025 (64-bit, local Admin), 64-bit Python 3.11–3.13 on PATH, "
+        "<b>Prerequisites:</b> Windows Server 2016/2019/2022/2025 (64-bit, local Admin), 64-bit Python 3.11–3.13 on PATH, "
         "PowerShell 5.1/7, WinSCP (for internal FTP/SFTP jobs), NSSM (recommended service wrapper), PostgreSQL 16 (or local SQLite), "
-        "inbound TCP port 8080/443, and an Active Directory Service Account (e.g. <code>CORP\\svc_nexus_orch</code>) granted "
+        "inbound TCP on the port users connect to (see 8.I), a second low-privilege account that jobs run as, and an Active Directory Service Account (e.g. <code>CORP\\svc_nexus_orch</code>) granted "
         "<b>Log on as a service</b> (<code>SeServiceLogonRight</code>) plus Modify NTFS/SMB access to <code>C:\\NexusOrchestrator</code> "
         "and watched UNC shares (<code>\\\\fileshare\\incoming</code>).",
         body_style
     ))
-    win_steps = """# 1. Clone or extract repository into C:\\NexusOrchestrator (Elevated PowerShell)
-git clone git@gitlab.com:nelnet-group3/nexus-orchestrator.git C:\\NexusOrchestrator
+    win_steps = """# 1. Build the release package on a workstation, copy the .zip to the server, check its SHA-256 (Get-FileHash)
+#    and extract it to C:\\NexusOrchestrator. Servers run a package, never a git clone, and never a copied .env or .venv.
+.\\prepare_server_copy.ps1 -Ref v<version>
+
+# 2. Elevated PowerShell on the server: run the production installer (builds .venv from pinned packages, writes .env with the
+#    production controls on, generates the vault master key, registers the service, locks down the folder, verifies /health)
 cd C:\\NexusOrchestrator
+.\\install_windows_server.ps1 -ServiceAccount 'CORP\\svc_nexus_orch' -JobAccount 'CORP\\svc_nexus_jobs' -PromptDatabaseUrl
 
-# 2. Run Turnkey Production Installer (creates .venv, generates the vault master key, requires sign-in, opens firewall & registers service)
-.\\install_windows_server.ps1 -Port 8080 -DatabaseUrl "postgresql+psycopg2://scheduler_app:Pass!@pg-host:5432/scheduler_db"
-
-# 3. Verify Windows Service & Health Endpoint (Optional: front with IIS Reverse Proxy for HTTPS :443)
+# 3. Verify (replace <port> with the PORT in .env). Upgrades of an existing server use .\\upgrade_nexus.ps1.
 Get-Service NexusOrchestrator
-Invoke-RestMethod -Uri "http://localhost:8080/health" """
+Invoke-RestMethod -Uri "http://localhost:<port>/health" """
     story.append(Paragraph(win_steps.replace('\n', '<br/>').replace(' ', '&nbsp;'), code_style))
 
     # =========================================================================
@@ -686,6 +691,14 @@ Invoke-RestMethod -Uri "http://localhost:8080/health" """
         [Paragraph("SECURITY_HEADERS", table_cell_code), Paragraph("Browser protection headers (content security policy, no framing, no sniffing; HSTS over https). Default <code>true</code>; turn off only if a reverse proxy already sets them.", table_cell_style)],
         [Paragraph("MAX_JOB_OUTPUT_CHARS / LIVE_OUTPUT_TAIL_CHARS", table_cell_code), Paragraph("Most characters kept per output stream of a run (default 2,000,000; 0 = no limit), and how much of the end the live console shows while a job runs (default 200,000).", table_cell_style)],
         [Paragraph("SQLITE_WAL / SQLITE_BUSY_TIMEOUT_MS", table_cell_code), Paragraph("SQLite only. Write-ahead logging (default <code>true</code>; set <code>false</code> for a database on a network share) and how long a writer waits for a lock (default 5000 ms).", table_cell_style)],
+        [Paragraph("JOB_CHANGE_APPROVAL_REQUIRED", table_cell_code), Paragraph("A change to a job, Client Folder defaults, global variable, queue, blackout window or holiday date takes effect only when a different person with the <code>approve_jobs</code> permission approves it (8.J). Default <code>true</code> with <code>APP_ENV=production</code>.", table_cell_style)],
+        [Paragraph("JOB_SCRIPT_FILE_PIN / JOB_SCRIPT_PIN_ADOPT_UNPINNED", table_cell_code), Paragraph("The script file is hashed when a run starts and refused if it is not the file that was approved. Default on in production. Set <code>JOB_SCRIPT_PIN_ADOPT_UNPINNED=true</code> for one pass after an upgrade so jobs approved before pinning record their current file on the next run; turn it off again afterwards.", table_cell_style)],
+        [Paragraph("JOB_RUN_AS_REQUIRED / JOB_DEFAULT_RUN_AS_CREDENTIAL", table_cell_code), Paragraph("Local jobs must run as a separate low-privilege job account, never as the service. <code>JOB_DEFAULT_RUN_AS_CREDENTIAL</code> names the Vault credential used when a job names none.", table_cell_style)],
+        [Paragraph("JOB_ENV_MODE", table_cell_code), Paragraph("<code>allowlist</code> gives a job only a short list of system variables instead of the server's environment. <code>inherit</code> passes everything.", table_cell_style)],
+        [Paragraph("RUN_OUTPUT_ENCRYPTION", table_cell_code), Paragraph("Encrypts run output and prompt values in the database with the vault master key. Default <code>false</code>. While on, that text cannot be searched in SQL and losing the master key loses the output. Script text and variables are not covered; use the Vault for secrets.", table_cell_style)],
+        [Paragraph("HOST / TLS_TERMINATED_BY_PROXY / TRUSTED_PROXY_IPS", table_cell_code), Paragraph("For a reverse proxy such as IIS (8.I): bind the app to <code>127.0.0.1</code>, tell it browsers arrive over HTTPS, and name the proxy addresses it may believe about the client address. Without them, forwarded client addresses are ignored.", table_cell_style)],
+        [Paragraph("ALLOW_INSECURE_HTTP", table_cell_code), Paragraph("Lets the server answer the network over plain HTTP. Passwords and session tokens then cross the network unencrypted; use only on an isolated lab network. Default <code>false</code>.", table_cell_style)],
+        [Paragraph("SCHEDULER_TIMEZONE", table_cell_code), Paragraph("IANA time zone schedules are read in, for example <code>America/Chicago</code>. Default: the server's own time zone.", table_cell_style)],
     ]
     t_env = Table(env_data, colWidths=[2.2*inch, 4.8*inch])
     t_env.setStyle(TableStyle([
@@ -714,6 +727,62 @@ Invoke-RestMethod -Uri "http://localhost:8080/health" """
         "should take their own database backup first.",
         body_style
     ))
+
+    # --- I. HTTPS and the IIS reverse proxy -------------------------------------------------------------------------
+    story.append(Paragraph("I. HTTPS, Ports &amp; the IIS Reverse Proxy", h2_style))
+    story.append(Paragraph(
+        "The console answers other machines only over HTTPS. There are two ways to provide it. <b>Built-in:</b> run "
+        "<code>enable_https_windows.ps1</code> and the server serves TLS itself on its own port. <b>IIS reverse proxy:</b> IIS holds the "
+        "certificate and the port users connect to, and forwards to the Nexus server on a different, local-only port:",
+        body_style
+    ))
+    story.append(Paragraph("browser &rarr; <code>https://&lt;server-fqdn&gt;:&lt;public-port&gt;</code> (IIS) &rarr; <code>http://127.0.0.1:&lt;backend-port&gt;</code> (Nexus)", code_style))
+    story.append(Paragraph("• <b>Two different ports.</b> The IIS site and the Nexus server cannot share one. Set <code>PORT=</code> in <code>.env</code> to the backend port and bind the IIS site to the public port. Open only the public port in the firewall; the backend port stays local.", bullet_style))
+    story.append(Paragraph("• <b>.env for a proxy.</b> <code>HOST=127.0.0.1</code>, <code>TLS_TERMINATED_BY_PROXY=true</code>, <code>TRUSTED_PROXY_IPS=127.0.0.1</code>. Leave <code>SSL_CERTFILE</code> and <code>SSL_KEYFILE</code> unset: if they are set the app serves TLS itself and IIS is answered with a dropped connection. Do not run <code>enable_https_windows.ps1</code> on a proxied server.", bullet_style))
+    story.append(Paragraph("• <b>IIS.</b> Install <b>URL Rewrite</b> and <b>Application Request Routing</b>. At the <i>server</i> level open Application Request Routing Cache &rarr; Server Proxy Settings and tick <b>Enable proxy</b>. Create an HTTPS site with the server's certificate, and add an inbound rule: pattern <code>(.*)</code>, action <b>Rewrite</b> to <code>http://127.0.0.1:&lt;backend-port&gt;/{R:1}</code>.", bullet_style))
+    story.append(Paragraph("• <b>Give the IIS site a folder of its own</b> that holds only <code>web.config</code>, for example <code>C:\\inetpub\\nexus-proxy</code>. Never point it at the install folder: the folder is locked down, so IIS answers HTTP 500.19, and opening it to IIS would expose <code>.env</code>, the vault key and the database.", bullet_style))
+    story.append(Paragraph("• <b>Browsing a custom port.</b> Type <code>https://</code> and the full server name, for example <code>https://server.example.com:8090/</code>. A browser defaults a custom port to plain HTTP, which IIS resets on a port bound to SSL.", bullet_style))
+
+    # --- J. Change control, script pinning and run evidence ---------------------------------------------------------
+    story.append(Paragraph("J. Change Control, Script Pinning &amp; Run Evidence", h2_style))
+    story.append(Paragraph(
+        "With <code>APP_ENV=production</code> these controls are on. They make a job's behaviour something a second person has seen, "
+        "and let anyone prove later what ran.",
+        body_style
+    ))
+    story.append(Paragraph("• <b>Second-person approval.</b> Creating, changing or deleting a job, and the settings a job depends on (Client Folder defaults, global variables, queue limits, blackout windows, holiday dates), is saved as a change request. It is applied only when a <i>different</i> person holding <code>approve_jobs</code> (roles admin or job_approver) approves it. Nobody approves their own change; an API key cannot approve; a request not decided within 30 days can no longer be approved; and an approver whose account was created or reset by the requester within 7 days is refused.", bullet_style))
+    story.append(Paragraph("• <b>Pausing.</b> Pausing a Client Folder or a job follows the same rule as a queue: it needs approval, or ends by itself at a set time. A timed pause whose end has already passed cannot be approved.", bullet_style))
+    story.append(Paragraph("• <b>Script-file pinning.</b> The script file is hashed when a run starts. If the hash is not the one recorded when the current job version was approved, the run is refused, so editing the file means approving the job again. The hash is stored in the run record and run ledger. Jobs approved before pinning existed are refused until approved again, or until <code>JOB_SCRIPT_PIN_ADOPT_UNPINNED=true</code> is set for one pass after the upgrade (audit event <code>SCRIPT_PIN_ADOPTED</code>).", bullet_style))
+    story.append(Paragraph("• <b>Write-once revisions.</b> Every change writes an immutable revision holding the complete definition, who made it, who approved it and a fingerprint of the script. Revisions of a deleted job are kept. On PostgreSQL a database trigger enforces the write-once rule.", bullet_style))
+    story.append(Paragraph("• <b>Evidence.</b> Server start and stop, the control settings in force, credential use by jobs, blackout overrides and skipped occurrences are recorded. Missed, skipped and license-blocked runs appear in the run ledger. <code>/health</code> reports degraded states with HTTP 503.", bullet_style))
+    story.append(Paragraph("• <b>Job isolation.</b> Local jobs run as a separate job account in a Windows Job Object, with a private temporary folder per run and a short allow-list of environment variables. Jobs never receive the server's own secrets.", bullet_style))
+
+    # --- K. Troubleshooting start-up -------------------------------------------------------------------------------
+    story.append(Paragraph("K. Troubleshooting a Server That Will Not Start", h2_style))
+    story.append(Paragraph(
+        "A service that flips between <b>Paused</b> and <b>Running</b> is a server that starts and exits straight away; the service wrapper is "
+        "restarting it. Read the end of <code>logs\\service-stderr.log</code> and <code>logs\\nexus_server.log</code>, or stop the service and run "
+        "<code>.\\.venv\\Scripts\\python.exe run.py</code> in the install folder to see the error directly.",
+        body_style
+    ))
+    ts_data = [
+        [Paragraph("Symptom in the log or browser", table_header_style), Paragraph("Cause and fix", table_header_style)],
+        [Paragraph("WinError 10013, &ldquo;forbidden by its access permissions&rdquo;, on bind", table_cell_style), Paragraph("The port is reserved. Windows (Hyper-V, Docker) or a kernel-HTTP application such as an IIS site holds it. Check <code>netsh int ipv4 show excludedportrange protocol=tcp</code> and <code>netstat -ano | findstr :&lt;port&gt;</code> (PID 4, &ldquo;System&rdquo;, means HTTP.sys). Choose another <code>PORT</code>, and open that port in the firewall.", table_cell_style)],
+        [Paragraph("WinError 10048, address already in use", table_cell_style), Paragraph("Another program is listening on that port. Find its PID with <code>netstat -ano</code> and choose another <code>PORT</code>.", table_cell_style)],
+        [Paragraph("HTTP 502 from IIS", table_cell_style), Paragraph("IIS and ARR work but nothing answers on the backend port. Confirm <code>PORT</code> in <code>.env</code>, restart the service, and test <code>http://127.0.0.1:&lt;backend-port&gt;/health</code>. If the rule says <code>localhost</code> and the server listens on IPv4 only, use <code>127.0.0.1</code>.", table_cell_style)],
+        [Paragraph("HTTP 500.19 from IIS", table_cell_style), Paragraph("The IIS site points at the locked-down install folder. Give it a folder of its own (8.I).", table_cell_style)],
+        [Paragraph("Browser resets or no answer on a custom port", table_cell_style), Paragraph("Use <code>https://</code> and the full server name; do not set <code>SSL_CERTFILE</code> behind a proxy.", table_cell_style)],
+        [Paragraph("Jobs refused: Run-As required or script not approved", table_cell_style), Paragraph("Set a Run-As credential on the job or <code>JOB_DEFAULT_RUN_AS_CREDENTIAL</code>; approve the job again after editing its script file (8.J).", table_cell_style)],
+    ]
+    t_ts = Table(ts_data, colWidths=[2.4*inch, 4.6*inch])
+    t_ts.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1e293b')),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#cbd5e1')),
+        ('PADDING', (0, 0), (-1, -1), 3.5),
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#f8fafc')])
+    ]))
+    story.append(t_ts)
 
     doc.build(story, canvasmaker=NumberedCanvas)
     return output_path

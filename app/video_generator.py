@@ -19,6 +19,7 @@ VIDEO_OUTPUT_PATH = os.path.join(
 
 WIDTH = 1920
 HEIGHT = 1080
+SPOKEN_VERSION = APP_VERSION.replace(".", " point ")  # the synthesized voice reads "2.5.1" badly
 FPS = 2  # Crisp UI showcase framerate keeping 1080p MP4 compact (~5-8 MB) for Outlook/Teams email sharing
 SAMPLE_RATE = 22050
 
@@ -51,18 +52,20 @@ SCENES: List[Dict[str, Any]] = [
         "step_badge": f"INTRO • PLATFORM SUMMARY (v{APP_VERSION})",
         "title": "NexusOrchestrator Enterprise Automation Platform",
         "narration": (
-            "Welcome to the executive overview of Nexus Orchestrator version 2 point 4. "
+            f"Welcome to the executive overview of Nexus Orchestrator version {SPOKEN_VERSION}. "
             "Nexus Orchestrator is a unified, cloud-agnostic enterprise batch scheduling and workflow orchestration platform. "
             "It consolidates PowerShell, Windows Batch, Python, Bash, Perl, and POSIX Shell automation into one control plane, "
             "with Customer Folders, Batch Queues, Multi-Step DAG Workflows, SLA Watchdogs, Live Console Streaming, "
             "Email and SMS Alerting, Log Retention, an AES 256 GCM Encrypted Vault, and Active Directory Single Sign-On. "
-            "Version 2 point 4 hardens security by default, with required sign-in, role-based users, login lockout, and validated schedules."
+            "It is secure by default, with required sign-in, role-based users, login lockout, validated schedules, "
+            "and change control that needs a second person to approve every job change."
         ),
         "bullets": [
             "6 Native Script Runtimes: PowerShell, Batch, Python, Bash, Perl & Shell",
             "Enterprise Orchestration: DAG Chains, SLA Watchdogs, Live Tail/Stop & Blackouts",
             "Proactive Governance: Email & SMS Alerts, Auto Log Retention & AD / OIDC SSO",
             "Secure by Default: Encrypted Vault, Role-Based Users, Login Lockout & Valid Schedules",
+            "Change Control: Second-Person Approval, Script Pinning & Write-Once Revisions",
         ],
         "window_title": f"NexusOrchestrator v{APP_VERSION} — Enterprise Control Plane",
         "code_lines": [
@@ -76,7 +79,7 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 1 OF 10",
+        "chapter": "CHAPTER 1 OF 11",
         "step_badge": "VIDEO 1 • 6 SCRIPT RUNTIMES & INTERNAL FTP",
         "title": "Multi-Language Disk Scripts & WinSCP FTP Polling",
         "narration": (
@@ -106,7 +109,7 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 2 OF 10",
+        "chapter": "CHAPTER 2 OF 11",
         "step_badge": "VIDEO 2 • SCHEDULING & HOLIDAYS",
         "title": "M–F Weekdays, Intervals, Daily Schedules & Holiday Logic",
         "narration": (
@@ -134,7 +137,7 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 3 OF 10",
+        "chapter": "CHAPTER 3 OF 11",
         "step_badge": "VIDEO 3 • FILE ARRIVAL TRIGGERS",
         "title": "Automated File Arrival Triggers & Safe Archiving",
         "narration": (
@@ -161,7 +164,7 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 4 OF 10",
+        "chapter": "CHAPTER 4 OF 11",
         "step_badge": "VIDEO 4 • FOLDERS, QUEUES & DEFAULTS",
         "title": "Customer Job Folders, Inherited Defaults & Batch Queues",
         "narration": (
@@ -189,7 +192,7 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 5 OF 10",
+        "chapter": "CHAPTER 5 OF 11",
         "step_badge": "VIDEO 5 • VAULT, ROTATION & PROMPTS",
         "title": "AES-256-GCM + DPAPI Vault, Rotation & Runtime Prompts",
         "narration": (
@@ -216,7 +219,7 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 6 OF 10",
+        "chapter": "CHAPTER 6 OF 11",
         "step_badge": "VIDEO 6 • RECOVERY & REMOTE SERVERS",
         "title": "Downtime Missed-Job Recovery & Remote Server Execution",
         "narration": (
@@ -242,7 +245,7 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 7 OF 10",
+        "chapter": "CHAPTER 7 OF 11",
         "step_badge": "VIDEO 7 • DAG WORKFLOWS, SLAS & LIVE STOP",
         "title": "Multi-Step DAG Workflows, SLA Watchdogs, Live Tail & Blackouts",
         "narration": (
@@ -269,7 +272,7 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 8 OF 10",
+        "chapter": "CHAPTER 8 OF 11",
         "step_badge": "VIDEO 8 • EMAIL/SMS, LOG RETENTION & AD SSO",
         "title": "Email & SMS Alerting, Log Retention & Active Directory SSO",
         "narration": (
@@ -297,11 +300,41 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 9 OF 10",
-        "step_badge": "VIDEO 9 • CLOUD DEPLOYMENT (GCP & AWS)",
+        "chapter": "CHAPTER 9 OF 11",
+        "step_badge": "VIDEO 9 • CHANGE CONTROL & RUN EVIDENCE",
+        "title": "Change Control: Approval, Script Pinning & Run Evidence",
+        "narration": (
+            "Chapter Nine: Change Control and Run Evidence. "
+            "In production, a change to a job, or to a folder default, variable, queue, blackout window or holiday date, "
+            "does not take effect until a different person with the approve jobs permission approves it. Nobody approves their own change. "
+            "The script file is hashed when a run starts, and a run is refused if the file is not the one that was approved, "
+            "so editing a script means approving the job again. "
+            "Every change is kept as a write-once revision, and local jobs run as a separate low-privilege account "
+            "with only a short list of environment variables. Optionally, run output can be encrypted in the database."
+        ),
+        "bullets": [
+            "Second-person approval: a change applies only when a different approver signs off",
+            "Script-file pinning: an edited script is refused until the job is approved again",
+            "Write-once revisions of every job and the settings it depends on, even after delete",
+            "Jobs run as a separate job account with an environment allow-list",
+        ],
+        "window_title": "Change Requests, Approvals & the Run Ledger",
+        "code_lines": [
+            ("header", "CHANGE CONTROL (APP_ENV=production)"),
+            ("info",   "JOB_CHANGE_APPROVAL_REQUIRED = true   # 2nd person approves"),
+            ("info",   "JOB_SCRIPT_FILE_PIN          = true   # hash checked at run"),
+            ("amber",  "JOB_RUN_AS_REQUIRED          = true   # not the service"),
+            ("plain",  "----------------------------------------------------------"),
+            ("ok",     "✓ Every change kept as an immutable revision"),
+            ("ok",     "✓ Missed, skipped & license-blocked runs in the run ledger"),
+        ],
+    },
+    {
+        "chapter": "CHAPTER 10 OF 11",
+        "step_badge": "VIDEO 10 • CLOUD DEPLOYMENT (GCP & AWS)",
         "title": "Multi-Cloud Portability: Google Cloud & AWS",
         "narration": (
-            "Chapter Nine: Multi-Cloud Portability on Google Cloud and Amazon Web Services. "
+            "Chapter Ten: Multi-Cloud Portability on Google Cloud and Amazon Web Services. "
             "Built on open standards with FastAPI, SQLAlchemy, and PostgreSQL 16, "
             "Nexus Orchestrator deploys cleanly to Google Cloud Run and Cloud SQL, or to AWS ECS Fargate, "
             "EC2 Windows Server, and Amazon RDS PostgreSQL with zero vendor lock-in."
@@ -324,30 +357,32 @@ SCENES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "chapter": "CHAPTER 10 OF 10",
-        "step_badge": "VIDEO 10 • WINDOWS SERVER & IIS HTTPS SETUP",
+        "chapter": "CHAPTER 11 OF 11",
+        "step_badge": "VIDEO 11 • WINDOWS SERVER & IIS HTTPS",
         "title": "Windows Server Installation, IIS HTTPS & Safe Upgrades",
         "narration": (
-            "Chapter Ten: Dedicated Windows Server Installation and Safe Upgrades. "
-            "On Windows Server 2016 through 2025, run install windows server dot P S 1 to build the virtual environment, "
-            "bind the D P A P I encryption key, preserve custom ports, and register the boot-time service. "
-            "Front local HTTP Uvicorn with IIS 10 HTTPS Reverse Proxy, and use prepare server copy dot P S 1 for clean upgrades. "
+            "Chapter Eleven: Dedicated Windows Server Installation and Safe Upgrades. "
+            "On Windows Server 2016 through 2025, copy the release package to the server and run install windows server dot P S 1 "
+            "with a dedicated service account. It builds the virtual environment from pinned packages, protects the encryption key, "
+            "locks down the install folder, registers the service, and checks that the server is healthy. "
+            "For HTTPS, put IIS in front as a reverse proxy on one port and run Nexus on a different, local-only port. "
+            "Use upgrade nexus dot P S 1 for safe upgrades. "
             "Thank you for watching this complete overview of Nexus Orchestrator."
         ),
         "bullets": [
-            "Supports Windows Server 2016, 2019, 2022 & 2025 (NSSM or Boot Scheduled Task)",
-            "IIS 10.0 + ARR HTTPS Reverse Proxy fronts local Uvicorn cleanly with TLS",
-            "install_windows_server.ps1 preserves existing PORT, .env & DPAPI Vault keys",
-            "prepare_server_copy.ps1 builds clean update bundles excluding local secrets",
+            "Supports Windows Server 2016, 2019, 2022 & 2025 (NSSM service or boot task)",
+            "IIS + ARR reverse proxy: public HTTPS port in front, Nexus on a local-only port",
+            "install_windows_server.ps1: dedicated service account, folder lock-down, health check",
+            "prepare_server_copy.ps1 builds the release package; upgrade_nexus.ps1 upgrades safely",
         ],
         "window_title": "Windows Server 2016–2025 Production Setup & Upgrade",
         "code_lines": [
             ("header", "TURNKEY WINDOWS SERVER INSTALL & SAFE UPGRADE"),
-            ("info",   "PS> .\\prepare_server_copy.ps1   # Clean server update package"),
-            ("ok",     "PS> .\\install_windows_server.ps1 # Preserves PORT & .master.key"),
+            ("info",   "PS> .\\prepare_server_copy.ps1   # Release package + SHA-256"),
+            ("ok",     "PS> .\\install_windows_server.ps1 -ServiceAccount CORP\\svc"),
             ("amber",  "IIS HTTPS Proxy : https://server.corp.internal:8090 -> :8091"),
             ("plain",  "----------------------------------------------------------"),
-            ("ok",     "✓ Boot Service Active (SERVICE_AUTO_START / SYSTEM)"),
+            ("ok",     "✓ Service Active under a dedicated non-admin account"),
             ("ok",     f"✓ NexusOrchestrator v{APP_VERSION} • Enterprise Production Ready"),
         ],
     },
@@ -549,14 +584,14 @@ def _render_scene_frame(
     draw.rectangle((0, 955, WIDTH, HEIGHT), fill=(15, 23, 42))
     draw.line((0, 955, WIDTH, 955), fill=(51, 65, 85), width=2)
 
-    # Chapter Pills Row (11 pills: Intro + 10 Chapters)
+    # Chapter Pills Row (12 pills: Intro + 11 Chapters). One pill per scene, in SCENES order.
     pill_labels = [
         "Intro", "1. Scripts", "2. M-F/Hol", "3. FileDrop",
         "4. Queues", "5. Vault", "6. Recovery", "7. DAG/SLA",
-        "8. SMS/SSO", "9. Cloud", "10. WinSrv"
+        "8. SMS/SSO", "9. Change", "10. Cloud", "11. WinSrv"
     ]
     px = 56
-    pill_w = 155
+    pill_w = 141
     for idx, plabel in enumerate(pill_labels):
         is_curr = idx == scene_idx
         is_done = idx < scene_idx
