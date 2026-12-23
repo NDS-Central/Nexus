@@ -387,6 +387,10 @@ def protected_server_paths() -> List[Path]:
     ]
     # Files the server creates for itself go to its data folder when the install folder is read-only for it.
     protected.extend(state_dir() / name for name in _SELF_CREATED_FILES)
+    # The whole state folder (key files, database) and the vault's next / retired master keys, not three names in it.
+    protected.append(state_dir())
+    protected.append(PROJECT_DIR / ".master.key.next")
+    protected.extend(PROJECT_DIR.glob(".master.key.retired.*"))
     for name in (settings.SSL_KEYFILE, settings.SSL_CERTFILE):
         if name:
             protected.append(Path(name) if Path(name).is_absolute() else PROJECT_DIR / name)

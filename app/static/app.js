@@ -10,6 +10,7 @@ let allVariables = [];
 let activeLogRunId = null;
 let liveLogTimer = null;
 let liveLogSocket = null;
+let lastLiveSocketMessage = 0;
 let liveLogGeneration = 0;  // bumped on every viewRunLog call; an older call must not start timers
 
 let selectedCustomerFilter = null; // legacy single-id compatibility
@@ -365,12 +366,15 @@ let overviewVideoLoaded = false;
 async function loadOverviewVideo() {
     const video = document.getElementById('overview-video');
     if (!video || overviewVideoLoaded) return;
+    // A failed attempt (for example before sign-in) hid the player; the next visit tries again.
+    video.classList.remove('hidden');
+    document.getElementById('overview-video-error')?.remove();
     try {
         const blob = await fetchDocBlob('/api/docs/video');
         video.src = URL.createObjectURL(blob);
         overviewVideoLoaded = true;
     } catch (e) {
-        video.insertAdjacentHTML('afterend', `<div class="p-4 text-sm text-slate-300">${escapeHtml(e.message || 'Video unavailable.')}</div>`);
+        video.insertAdjacentHTML('afterend', `<div id="overview-video-error" class="p-4 text-sm text-slate-300">${escapeHtml(e.message || 'Video unavailable.')}</div>`);
         video.classList.add('hidden');
     }
 }
@@ -2120,6 +2124,11 @@ async function viewRunLog(runId) {
             liveLogSocket.onmessage = (evt) => {
                 try {
                     const snap = JSON.parse(evt.data);
+                    lastLiveSocketMessage = Date.now();
+                    if (snap.error) {
+                        // The server ended the stream (signed out, run gone): drop the socket; the poll below reports the cause.
+                        try { liveLogSocket.close(); } catch (e) {}
+                    }
                     if (activeLogRunId === runId && !snap.error) {
                         applyRunModalPayload(snap, true);
                         if (!snap.is_live) {
@@ -2137,6 +2146,8 @@ async function viewRunLog(runId) {
                 stopLiveLogStreams();
                 return;
             }
+            // The socket is delivering: asking again every 850 ms only doubled the load and made the text flicker.
+            if (liveLogSocket && liveLogSocket.readyState === WebSocket.OPEN && Date.now() - lastLiveSocketMessage < 5000) return;
             try {
                 const lRes = await apiFetch(`/api/runs/${intArg(runId)}/live`, { background: true });
                 if (!lRes.ok) {
@@ -2178,6 +2189,7 @@ async function cancelActiveModalRun() {
 }
 
 function closeLogModal() {
+    liveLogGeneration++;   // a log still being fetched must not reopen the modal or start timers after it was closed
     stopLiveLogStreams();
     activeLogRunId = null;
     document.getElementById('log-modal').classList.add('hidden');
@@ -2196,13 +2208,15 @@ function switchTab(tab) {
         const btn = document.getElementById(`tab-${v}-btn`);
         if (sec) sec.classList.toggle('hidden', v !== tab);
         if (btn) {
-            if (v === tab) btn.setAttribute('aria-current', 'page'); else btn.removeAttribute('aria-current');
+            btn.setAttribute('aria-selected', String(v === tab));
+            btn.tabIndex = v === tab ? 0 : -1;
             btn.className = v === tab
                 ? 'pb-3 border-b-2 border-indigo-500 text-indigo-400 flex items-center'
                 : 'pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center';
         }
     });
 
+    if (tab !== 'help') stopHelpMedia();
     if (tab === 'jobs') { loadReferenceData(); loadJobs(); }
     else if (tab === 'runs') { loadRuns(); }
     else if (tab === 'customers') { loadCustomersTab(); }
@@ -3002,6 +3016,8 @@ async function handleRevealSecret(e) {
     const tick = () => {
         const el = document.getElementById('secret-reveal-countdown');
         if (el) el.textContent = `Cleared in ${left} second${left === 1 ? '' : 's'}.`;
+        // The line above is not a live region (a one-second ticker would be read out every second); say it at the start and at 10 s.
+        if (left === REVEAL_SECONDS || left === 10) announce(`The secret will be cleared in ${left} seconds.`);
     };
     tick();
     revealedSecret = {
@@ -3831,6 +3847,12 @@ function setJobFormReadOnly(readOnly) {
         save.classList.toggle('opacity-50', readOnly);
         save.title = readOnly ? 'Your role may view jobs but not change them.' : '';
     }
+    // The fields too: a view-only role could type into them and only find out on Save. Only controls this function
+    // disabled are re-enabled, so fields the form switches off for its own reasons stay off.
+    document.querySelectorAll('#job-form input, #job-form select, #job-form textarea').forEach(el => {
+        if (readOnly && !el.disabled) { el.disabled = true; el.dataset.readOnlyLocked = '1'; }
+        else if (!readOnly && el.dataset.readOnlyLocked) { el.disabled = false; delete el.dataset.readOnlyLocked; }
+    });
 }
 
 async function openCreateModal() {
@@ -4284,6 +4306,7 @@ function escapeHtml(text) {
 // 9. INTERACTIVE HOW-TO VIDEO WALKTHROUGHS ENGINE (WITH VOICE NARRATION)
 // =============================================================================
 let currentVideoTutorial = null;
+let sharedAudioContext = null;
 let isVideoPlaying = false;
 let videoCurrentTime = 0;
 let videoPlaybackSpeed = 1.0;
@@ -4296,7 +4319,9 @@ function playStepTransitionSound() {
     try {
         const AudioContext = window.AudioContext || window.webkitAudioContext;
         if (!AudioContext) return;
-        const ctx = new AudioContext();
+        // One context for the page: a new one per step was never closed, and browsers allow only a handful.
+        const ctx = sharedAudioContext || (sharedAudioContext = new AudioContext());
+        if (ctx.state === 'suspended') ctx.resume();
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'sine';
@@ -4861,6 +4886,7 @@ function loadVideoTutorial(id) {
     ALL_VIDEO_IDS.forEach(vidId => {
         const btn = document.getElementById(`vid-btn-${vidId}`);
         if (!btn) return;
+        btn.setAttribute('aria-pressed', String(vidId === id));
         btn.className = vidId === id
             ? 'p-2.5 rounded-xl border border-indigo-500 bg-indigo-950/40 text-left transition space-y-1'
             : 'p-2.5 rounded-xl border border-slate-700 bg-slate-900/40 text-left hover:border-slate-600 transition space-y-1';
@@ -4869,6 +4895,18 @@ function loadVideoTutorial(id) {
     document.getElementById('video-header-title').textContent = currentVideoTutorial.title;
     updateVideoPlayButton();
     renderVideoFrame();
+}
+
+// The tutorial's narration and the overview video must not keep going once the Help tab is left.
+function stopHelpMedia() {
+    if (isVideoPlaying) {
+        isVideoPlaying = false;
+        if (typeof updateVideoPlayButton === 'function') updateVideoPlayButton();
+    }
+    if (videoTimerInterval) clearInterval(videoTimerInterval);
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    const overview = document.getElementById('overview-video');
+    if (overview && !overview.paused) overview.pause();
 }
 
 function toggleVideoPlay() {
@@ -4927,10 +4965,10 @@ function setVideoSpeed(spd) {
     videoPlaybackSpeed = spd;
     ['1x', '15x', '2x'].forEach(s => {
         const b = document.getElementById(`spd-${s}`);
-        if (b) b.className = 'px-2 py-0.5 rounded bg-slate-700 text-slate-300 hover:bg-slate-600';
+        if (b) { b.className = 'px-2 py-0.5 rounded bg-slate-700 text-slate-300 hover:bg-slate-600'; b.setAttribute('aria-pressed', 'false'); }
     });
     const activeBtn = document.getElementById(`spd-${spd === 1 ? '1x' : spd === 1.5 ? '15x' : '2x'}`);
-    if (activeBtn) activeBtn.className = 'px-2 py-0.5 rounded bg-indigo-600 text-white font-semibold';
+    if (activeBtn) { activeBtn.className = 'px-2 py-0.5 rounded bg-indigo-600 text-white font-semibold'; activeBtn.setAttribute('aria-pressed', 'true'); }
 }
 
 function seekVideo(event) {
@@ -4973,6 +5011,7 @@ function renderVideoFrame() {
     const pct = Math.min(100, (videoCurrentTime / totalDur) * 100);
     const fill = document.getElementById('video-progress-fill');
     if (fill) fill.style.width = `${pct}%`;
+    document.querySelector('.video-progress-bar')?.setAttribute('aria-valuenow', String(Math.round(pct)));
 
     const formatTime = t => {
         const m = Math.floor(t / 60);
@@ -5320,7 +5359,7 @@ let openFaqIds = new Set(['faq-paused-dimmed', 'faq-remote-server2', 'faq-encryp
 
 function scrollToFaqSection() {
     renderFaqList();
-    document.getElementById('help-faq-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    document.getElementById('help-faq-section')?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
 }
 
 function setFaqCategory(catId) {
@@ -5517,7 +5556,7 @@ function buildAboutHtml() {
 
     return `
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-900/80 border border-slate-700/80 rounded-xl p-3.5 text-[11px]">
-            <div><span class="text-slate-400">Version:</span> <span class="font-mono font-bold text-indigo-300">v${escapeHtml(ver)}</span> <span class="text-slate-400">(${escapeHtml(relDate)})</span></div>
+            ${ver ? `<div><span class="text-slate-400">Version:</span> <span class="font-mono font-bold text-indigo-300">v${escapeHtml(ver)}</span> <span class="text-slate-400">(${escapeHtml(relDate)})</span></div>` : ''}
             <div><span class="text-slate-400">Environment &amp; DB:</span> <span class="text-slate-200 font-medium">${escapeHtml(s.app_env || 'production')} &bull; ${escapeHtml(s.database_type || 'SQLite')}</span></div>
             <div><span class="text-slate-400">Vault Cipher:</span> <span class="text-emerald-300 font-mono">${escapeHtml(s.encryption_cipher || 'AES-256-GCM Envelope')}</span></div>
             <div><span class="text-slate-400">Key Protection:</span> <span class="text-cyan-300 font-mono">${escapeHtml(s.key_protection || '256-bit Master Key')}</span></div>
@@ -5640,12 +5679,23 @@ function setupDialogs() {
     });
 }
 
+// Everything on the page except the topmost open dialog (and the screen-reader status line) is inert: the header,
+// the main view, the licence banner and the assistant button, and any dialog that is open underneath.
+function syncInertBehindDialogs() {
+    const open = [...document.querySelectorAll('[id$="-modal"]')].filter(m => !m.classList.contains('hidden'));
+    const top = open[open.length - 1];
+    [...document.body.children].forEach(el => {
+        if (['SCRIPT', 'STYLE', 'LINK'].includes(el.tagName) || el.id === 'a11y-status') return;
+        el.toggleAttribute('inert', !!top && el !== top && !el.contains(top));
+    });
+}
+
 function onDialogToggle(modal) {
     const open = !modal.classList.contains('hidden');
     if (open && !dialogReturnFocus.has(modal)) {
         dialogReturnFocus.set(modal, document.activeElement);
         // Everything behind the dialog is inert for keyboard and screen-reader users
-        document.querySelectorAll('body > header, body > main').forEach(el => el.setAttribute('inert', ''));
+        syncInertBehindDialogs();
         setTimeout(() => {
             // Something in the dialog already took the focus on purpose (a heading after its content loaded,
             // a field the opener chose): leave it there.
@@ -5658,7 +5708,7 @@ function onDialogToggle(modal) {
     } else if (!open && dialogReturnFocus.has(modal)) {
         const back = dialogReturnFocus.get(modal);
         dialogReturnFocus.delete(modal);
-        if (!dialogReturnFocus.size) document.querySelectorAll('body > header, body > main').forEach(el => el.removeAttribute('inert'));
+        syncInertBehindDialogs();
         if (back && back.isConnected && typeof back.focus === 'function') back.focus();
     }
 }
@@ -6193,3 +6243,33 @@ document.addEventListener('keydown', (e) => {
         e.target.closest('.help-bubble').blur();
     }
 }, true);
+
+
+// Short Code filter menus: the button says whether its menu is open, and Escape closes it and returns focus to the button.
+document.addEventListener('DOMContentLoaded', () => {
+    ['job', 'run'].forEach(scope => {
+        const menu = document.getElementById(`${scope}-shortcode-menu`);
+        const btn = document.getElementById(`${scope}-shortcode-btn`);
+        if (!menu || !btn) return;
+        new MutationObserver(() => btn.setAttribute('aria-expanded', String(!menu.classList.contains('hidden'))))
+            .observe(menu, { attributes: true, attributeFilter: ['class'] });
+        menu.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') { e.stopPropagation(); menu.classList.add('hidden'); btn.focus(); }
+        });
+    });
+});
+
+
+// View tabs: Left / Right / Home / End move between the tabs (the WAI-ARIA tab pattern; only the selected tab is in the Tab order).
+document.addEventListener('keydown', (e) => {
+    const tab = e.target.closest && e.target.closest('[role="tab"]');
+    if (!tab || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const tabs = Array.from(tab.parentElement.querySelectorAll('[role="tab"]'));
+    let i = tabs.indexOf(tab);
+    if (e.key === 'ArrowRight') i = (i + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') i = (i - 1 + tabs.length) % tabs.length;
+    else i = e.key === 'Home' ? 0 : tabs.length - 1;
+    e.preventDefault();
+    tabs[i].focus();
+    tabs[i].click();
+});

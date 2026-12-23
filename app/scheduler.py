@@ -654,10 +654,12 @@ def find_matching_maintenance_window(
     return matched[0] if matched else None
 
 
-def list_active_maintenance_window_names(db, at_utc: Optional[datetime] = None) -> List[str]:
+def list_active_maintenance_window_names(db, at_utc: Optional[datetime] = None, principal=None) -> List[str]:
+    """Names of the windows in force. With a principal limited to some Client Folders: global windows and their own folders' only."""
     now_u = ensure_utc(at_utc) or utcnow()
     windows = db.query(MaintenanceWindow).filter(MaintenanceWindow.is_active == True).all()
-    return [w.name for w in windows if is_maintenance_window_active_now(w, now_u)]
+    return [w.name for w in windows if is_maintenance_window_active_now(w, now_u)
+            and (principal is None or w.customer_id is None or principal.can_access_customer(w.customer_id))]
 
 
 def is_file_ready(file_path: Path) -> bool:

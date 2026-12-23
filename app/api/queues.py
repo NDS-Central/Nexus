@@ -152,9 +152,9 @@ def create_queue(
         return result
     db.refresh(result)
     if q_in.is_paused and principal.has_permission("operate"):
-        pending = _pause_or_request(db, principal, result, True, None, None)
-        if pending is not None:
-            return pending
+        # A queue that has just been made has no work to disrupt, so it is made paused directly. Sending the pause
+        # for approval left an active queue behind and answered "202 pending" for a request that had succeeded.
+        _set_queue_pause(db, principal, result, True, None, None)
         db.refresh(result)
     return _to_queue_resp(result)
 

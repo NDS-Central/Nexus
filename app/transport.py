@@ -311,13 +311,24 @@ def sign_agent_request(secret: str, body: bytes, target_host: Optional[str] = No
     return headers
 
 
+_own_names_cache: Dict[str, Any] = {"at": 0.0, "names": None}
+
+
 def own_agent_names() -> Set[str]:
+    """Cached for a minute: getfqdn() and the address lookup can block on DNS, and this runs for every signed request."""
+    now = time.time()
+    if _own_names_cache["names"] is None or now - _own_names_cache["at"] > 60:
+        _own_names_cache.update(at=now, names=_own_agent_names())
+    return set(_own_names_cache["names"]) | _csv(settings.AGENT_HOSTNAMES)
+
+
+def _own_agent_names() -> Set[str]:
     """
     The names and addresses a primary may address this agent by: the machine's host name (short and full), its
     addresses, and AGENT_HOSTNAMES. 'localhost' is not among them unless listed: every server answers to it,
     so a request signed for 'localhost' would be good on all of them.
     """
-    names = _csv(settings.AGENT_HOSTNAMES)
+    names: Set[str] = set()   # the AGENT_HOSTNAMES setting is added by own_agent_names(), uncached
     try:
         host = socket.gethostname().lower()
         names.update({host, host.split(".")[0]})
@@ -345,6 +356,9 @@ def _nonce_is_new(nonce: str, ttl: float) -> bool:
             del _seen_nonces[old]
         if nonce in _seen_nonces:
             return False
+        if len(_seen_nonces) > 20000:   # bounded: the database record is what refuses a replay after this
+            for old in sorted(_seen_nonces, key=_seen_nonces.get)[:10000]:
+                del _seen_nonces[old]
         _seen_nonces[nonce] = now + ttl
     try:
         from app.sign_in import consume_one_time_value

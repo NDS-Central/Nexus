@@ -477,8 +477,27 @@ def test_dispatch():
         settings.AGENT_SECRETS = ""
 
 
+def test_forwarded_for_handling():
+    """Who the caller is behind a proxy: every header counts, ip:port is read, loopback is trusted only when a proxy is declared."""
+    import app.main as m
+    from app.config import settings
+    check("xff: IIS ip:port is read as the address", m._strip_port("203.0.113.45:54321") == "203.0.113.45")
+    check("xff: [v6]:port and a bare v6 address", m._strip_port("[2001:db8::1]:99") == "2001:db8::1" and m._strip_port("2001:db8::1") == "2001:db8::1")
+    scope = {"headers": [(b"x-forwarded-for", b"1.1.1.1"), (b"x-forwarded-for", b"2.2.2.2"), (b"host", b"x")]}
+    check("xff: a second X-Forwarded-For header is joined, not dropped", m._header_all(scope, b"x-forwarded-for") == "1.1.1.1,2.2.2.2")
+    saved = (settings.TLS_TERMINATED_BY_PROXY, m._TRUST_ANY_PROXY, m._TRUSTED_PROXY_NETWORKS)
+    try:
+        settings.TLS_TERMINATED_BY_PROXY, m._TRUST_ANY_PROXY, m._TRUSTED_PROXY_NETWORKS = False, False, []
+        check("xff: with no proxy declared, a loopback peer is not believed", m._is_trusted_proxy("127.0.0.1") is False)
+        settings.TLS_TERMINATED_BY_PROXY = True
+        check("xff: with a proxy declared, a loopback peer is", m._is_trusted_proxy("127.0.0.1") is True)
+    finally:
+        settings.TLS_TERMINATED_BY_PROXY, m._TRUST_ANY_PROXY, m._TRUSTED_PROXY_NETWORKS = saved
+
+
 def main():
     init_db()
+    test_forwarded_for_handling()
     test_listener_plan()
     configure(AUTH_REQUIRED=False)
     with TestClient(app) as client:

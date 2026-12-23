@@ -314,11 +314,13 @@ def write_secret_file(path: Union[str, Path], data: Union[str, bytes]) -> None:
     payload = data.encode("utf-8") if isinstance(data, str) else data
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
+        # Restricted while still empty: on Windows mkstemp gives the file the folder's permissions, so writing first
+        # left the secret readable by whoever the folder allows until the restriction was applied.
+        restrict_to_owner(tmp_name)
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        restrict_to_owner(tmp_name)
         os.replace(tmp_name, path)
     except Exception:
         try:

@@ -504,6 +504,14 @@ def logout(
     return None
 
 
+def _guard_secret_attempts(request: Request, user: User, db: Session) -> None:
+    """Guessing the current password or a one-time code with a stolen session is limited like sign-in is (separate counters)."""
+    wait = login_throttle.retry_after(_client_ip(request), "pw:" + user.username, db)
+    if wait:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail=f"Too many failed attempts. Try again in {wait} seconds.", headers={"Retry-After": str(wait)})
+
+
 @router.post("/change-password")
 def change_own_password(
     body: PasswordChangeRequest,
@@ -519,9 +527,12 @@ def change_own_password(
             status_code=400,
             detail="Only a signed-in local account has a password here. Directory accounts change theirs in the directory.",
         )
+    _guard_secret_attempts(request, user, db)
     if not verify_password(body.current_password, user.password_hash):
+        login_throttle.record_failure(_client_ip(request), "pw:" + user.username, db)
         log_audit_event(db, principal, "PASSWORD_CHANGE_FAILED", "user", user.username, "Current password was wrong")
         raise HTTPException(status_code=403, detail="The current password is not correct.")
+    login_throttle.reset(_client_ip(request), "pw:" + user.username, db)
     if body.new_password == body.current_password:
         raise HTTPException(status_code=400, detail="The new password must differ from the current one.")
     try:
@@ -626,15 +637,17 @@ def totp_setup(principal: Principal = Depends(get_current_principal), db: Sessio
 
 
 @router.post("/totp/enable")
-def totp_enable(body: TotpCode, principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+def totp_enable(body: TotpCode, request: Request, principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
     user = _own_local_user(db, principal)
     if user.totp_enabled:
         raise HTTPException(status_code=409, detail="One-time codes are already on for this account.")
     if not user.totp_secret:
         raise HTTPException(status_code=400, detail="Start with /api/auth/totp/setup.")
     secret = vault_crypto.decrypt_secret(user.totp_secret, f"user:{user.id}:totp")
+    _guard_secret_attempts(request, user, db)
     step = sign_in.totp_verify(secret or "", body.code)
     if step is None:
+        login_throttle.record_failure(_client_ip(request), "pw:" + user.username, db)
         raise HTTPException(status_code=400, detail="That code is not correct. Check the time on your phone and try the next code.")
     user.totp_enabled = True
     user.totp_last_step = step
@@ -644,9 +657,11 @@ def totp_enable(body: TotpCode, principal: Principal = Depends(get_current_princ
 
 
 @router.post("/totp/disable")
-def totp_disable(body: TotpDisable, principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+def totp_disable(body: TotpDisable, request: Request, principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
     user = _own_local_user(db, principal)
+    _guard_secret_attempts(request, user, db)
     if not verify_password(body.current_password, user.password_hash):
+        login_throttle.record_failure(_client_ip(request), "pw:" + user.username, db)
         log_audit_event(db, principal, "TOTP_DISABLE_FAILED", "user", user.username, "Current password was wrong")
         raise HTTPException(status_code=403, detail="The current password is not correct.")
     user.totp_enabled, user.totp_secret, user.totp_last_step = False, None, None

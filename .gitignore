@@ -73,3 +73,6 @@ node_modules/
 # Local tooling and scratch files that do not belong in the repository
 .claude/
 test.txt
+# vault key rotation files and the server state folder
+.master.key.*
+data/

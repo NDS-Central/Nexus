@@ -217,7 +217,7 @@ async def run_browser_checks(debug_port, base_url, res):
             await axe_scan("tab " + t)
             mouse_only = [c for c in (await ev(CLICKABLE_JS) or []) if c not in ALLOWED_MOUSE_ONLY]
             res.check(not mouse_only, f"keyboard reachable [{t}]", f"mouse-only clickables: {mouse_only[:3]}")
-            res.check(await ev(f"document.getElementById('tab-{t}-btn').getAttribute('aria-current')") == "page",
+            res.check(await ev(f"document.getElementById('tab-{t}-btn').getAttribute('aria-selected')") == "true",
                       f"selected tab exposed [{t}]")
             await ev("document.getElementById('main-content').focus(); 1")
             seen = set()

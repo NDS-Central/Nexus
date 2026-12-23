@@ -69,6 +69,17 @@ def main():
     who["p"] = Principal(id=2, username="op", role="operator", auth_method="bearer")
     check("operator cannot edit credentials", c.put(f"/api/credentials/{cid}", json={"port": 1}).status_code == 403)
 
+    # a credential the server itself points at cannot be deleted from under it
+    from app.config import settings
+    who["p"] = Principal(id=1, username="adm", role="admin", auth_method="bearer")
+    old_enabled = settings.SMTP_ENABLED
+    settings.SMTP_ENABLED = True
+    r = c.delete(f"/api/credentials/{cid}")
+    check("delete: the alert mail relay credential in use is refused", r.status_code == 409 and "relay" in r.text, r.text[:160])
+    settings.SMTP_ENABLED = False   # the relay is no longer in use
+    _r = c.delete(f"/api/credentials/{cid}")
+    check("delete: and goes once nothing uses it", _r.status_code in (200, 204), f"{_r.status_code} {_r.text[:120]}")
+
     print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nAll vault tests passed.")
     sys.exit(1 if FAILS else 0)
 

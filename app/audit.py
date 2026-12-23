@@ -358,7 +358,8 @@ def chain_key() -> Optional[bytes]:
                         secret_files.restrict_to_owner(key_file)
                     except Exception:
                         pass
-                existing = key_file.read_text(encoding="utf-8").strip()
+                from app import secret_files as _secret_files
+                existing = (_secret_files.read_protected_text(key_file) or "").strip()   # plain, or DPAPI-wrapped
                 if len(existing) >= 32:
                     key = existing.encode("utf-8")
                 else:
@@ -367,6 +368,23 @@ def chain_key() -> Optional[bytes]:
                 logger.warning("No audit chain key (%s); the audit chain is plain SHA-256 until one is set.", exc)
         _chain_key_cache["key"] = key
         return key
+
+
+def protect_audit_chain_key() -> Optional[str]:
+    """For the server process at start: wraps a plain .audit_chain.key the way the session signing key is (DPAPI on Windows)."""
+    if (settings.AUDIT_CHAIN_KEY or "").strip():
+        return None
+    from app import secret_files
+    from app.config import find_state_file
+    key_file = find_state_file(".audit_chain.key")
+    if key_file is None:
+        return None
+    stored = key_file.read_text(encoding="utf-8").strip()
+    if not stored or secret_files.is_dpapi_token(stored):
+        return None
+    secret_files.write_protected_text(key_file, stored)
+    reset_chain_key_cache()
+    return "The audit chain key file was re-written in protected form (owner-only, DPAPI on Windows)."
 
 
 def reset_chain_key_cache() -> None:
@@ -1159,6 +1177,8 @@ def prune_run_ledger(db, retention_days: int) -> int:
         )
     cutoff = filter_time(datetime.now(timezone.utc) - timedelta(days=days))
     ledger = RunLedger.__table__
+    # Held until the caller commits, so a sealer cannot append (or read the chain end) while rows are removed and the anchor moves.
+    _take_chain_lock(db, LEDGER_CHAIN)
     # Rows are removed from the old end of the chain only: everything before the first row that is being
     # kept. (Chain order is commit order, which can differ slightly from recorded_at order; removing by date
     # alone could take a row out of the middle and that would rightly show as a break.)

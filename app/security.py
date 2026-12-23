@@ -360,9 +360,14 @@ def resolve_directory_role_and_scope(
             user_candidates.add(canonical_username.split("\\", 1)[1].lower())
 
     group_candidates = {g.lower() for g in (groups or [])}
-    for g in list(group_candidates):
-        if "\\" in g:
-            group_candidates.add(g.split("\\", 1)[1])
+    # A bare group name ("SG-Ops") stands for DOMAIN\SG-Ops only when there is one domain; with several, or for OIDC,
+    # it would match a same-named group of any other domain.
+    explicit_group_domains = [d for d in (settings.AD_ALLOWED_DOMAINS or "").replace(";", ",").split(",") if d.strip()]
+    # (CORP and corp.example are one domain under two names: counted by first label.)
+    if provider == "active_directory" and len({d.strip().split(".")[0].lower() for d in explicit_group_domains}) <= 1:
+        for g in list(group_candidates):
+            if "\\" in g:
+                group_candidates.add(g.split("\\", 1)[1])
 
     matched_rules: List[DirectoryRoleMapping] = []
     for m in mappings:
@@ -455,7 +460,8 @@ def _origin_is_trusted(headers) -> bool:
     netloc = urlparse(origin).netloc.lower()
     hosts = {(headers.get("Host") or "").lower()}
     fwd = headers.get("X-Forwarded-Host") or ""
-    if fwd:
+    # Only believed when a proxy is declared in front: from a direct client the header is whatever it typed.
+    if fwd and (settings.TLS_TERMINATED_BY_PROXY or (settings.TRUSTED_PROXY_IPS or "").strip()):
         hosts.add(fwd.split(",")[0].strip().lower())
     return bool(netloc) and netloc in hosts
 
@@ -533,12 +539,19 @@ def _live_directory_check(db: Session, user, payload: dict) -> None:
     if state in ("gone", "disabled"):
         reason = detail
     else:
-        mapped = resolve_directory_role_and_scope(db, "active_directory", user.username, groups,
-                                                  directory_id=getattr(user, "directory_id", None))
-        if user.directory_provisioned and not mapped:
+        try:
+            mapped = resolve_directory_role_and_scope(db, "active_directory", user.username, groups,
+                                                      directory_id=getattr(user, "directory_id", None))
+        except DirectoryMappingConflict as conflict:
+            mapped, reason = None, f"The account's role mappings conflict: {conflict}"
+        if reason:
+            pass
+        elif user.directory_provisioned and not mapped:
             reason = "The account no longer matches any Directory Role Mapping."
         elif mapped and mapped[0] != user.role:
             reason = "The account's mapped role changed."
+        elif mapped and user.directory_provisioned and (json.dumps(mapped[1]) if mapped[1] else None) != user.allowed_customer_ids:
+            reason = "The account's Client Folder scope changed."
     if reason:
         sign_in.end_session(db, payload.get("sid"), "directory_recheck")
         db.commit()
@@ -750,7 +763,7 @@ def recheck_principal(db: Session, principal: Principal) -> bool:
     try:
         if principal.auth_method == "bearer":
             user = db.query(User).filter(User.id == principal.id, User.is_active == True).first()  # noqa: E712
-            if not user:
+            if not user or user.username != principal.username:
                 return False
             if principal.session_id:
                 row = db.query(UserSession).filter(UserSession.id == principal.session_id).first()
@@ -758,7 +771,12 @@ def recheck_principal(db: Session, principal: Principal) -> bool:
             return True
         if principal.auth_method == "api_key":
             key = db.query(ApiKey).filter(ApiKey.id == principal.api_key_id, ApiKey.is_active == True).first()  # noqa: E712
-            return bool(key and _api_key_owner(db, key)[1] is None)
+            if not key or _api_key_owner(db, key)[1] is not None:
+                return False
+            expires_at = _as_utc(key.expires_at)
+            if expires_at is None and settings.API_KEY_MAX_DAYS and key.created_at is not None:
+                expires_at = _as_utc(key.created_at) + timedelta(days=settings.API_KEY_MAX_DAYS)
+            return not (expires_at and expires_at < datetime.now(timezone.utc))
         return not is_auth_enforced(db)
     except Exception:
         return False

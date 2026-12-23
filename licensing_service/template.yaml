@@ -44,9 +44,16 @@ Parameters:
       Optional. JSON object of expected amounts in the smallest currency unit, e.g. {"STD:1y": 60000, "ENT:1y": 120000}.
       When set, a payment whose amount is not the price of its edition and term is sent to staff instead of issued.
 
+Rules:
+  OneSigningKey:
+    # Without one of the two the function could not sign, and its IAM policy would carry an empty Resource.
+    Assertions:
+      - Assert: !Or [!Not [!Equals [!Ref SigningKmsKeyArn, '']], !Not [!Equals [!Ref SigningSecretArn, '']]]
+        AssertDescription: Give SigningKmsKeyArn (preferred) or SigningSecretArn.
+
 Conditions:
   UseKmsSigning: !Not [!Equals [!Ref SigningKmsKeyArn, '']]
-  UseSecretSigning: !Equals [!Ref SigningKmsKeyArn, '']
+  UseSecretSigning: !And [!Equals [!Ref SigningKmsKeyArn, ''], !Not [!Equals [!Ref SigningSecretArn, '']]]
 
 Resources:
   Table:

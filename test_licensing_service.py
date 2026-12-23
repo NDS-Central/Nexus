@@ -245,6 +245,19 @@ def main():
     check("webhook: signed event -> 200 and key emailed", r["statusCode"] == 200 and len(deps6["mailer"].sent) == 1, r)
     r = handler.process_webhook(payload, sign_header(payload, secret="whsec_wrong"), deps6)
     check("webhook: bad signature -> 400, nothing happens", r["statusCode"] == 400 and len(deps6["mailer"].sent) == 1, r)
+    # a secret rotated in Stripe while the function is warm: refreshed once on a failed signature
+    deps6b, _ = make_deps()
+    deps6b["webhook_secrets"] = ["whsec_old_stale"]
+    deps6b["reload_secrets"] = lambda: [SECRET]
+    payload_b = json.dumps(checkout_event("evt_rot")).encode()
+    r = handler.process_webhook(payload_b, sign_header(payload_b), deps6b)
+    check("webhook: a rotated signing secret is picked up without a cold start", r["statusCode"] == 200, r)
+    calls = {"n": 0}
+    deps6c, _ = make_deps()
+    deps6c["reload_secrets"] = lambda: calls.__setitem__("n", calls["n"] + 1) or ["whsec_still_wrong"]
+    for _ in range(3):
+        handler.process_webhook(payload_b, sign_header(payload_b, secret="whsec_forged"), deps6c)
+    check("webhook: forged signatures cannot trigger a secret reload each time", calls["n"] == 1, calls)
     deps7, _ = make_deps(fail_sign_times=1)
     payload = json.dumps(checkout_event("evt_f")).encode()
     r = handler.process_webhook(payload, sign_header(payload), deps7)

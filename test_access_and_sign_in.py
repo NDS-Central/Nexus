@@ -342,6 +342,11 @@ def test_passwords(client, admin):
     check("password: an unknown role on edit is refused", client.put(f"/api/auth/users/{uid}", headers=admin, json={"role": "root"}).status_code == 422)
     key = client.post("/api/auth/api-keys", headers=admin, json={"name": "pw-key", "role": "viewer"}).json()["raw_api_key"]
     check("password: an API key has no password to change", client.post("/api/auth/change-password", headers={"X-API-Key": key}, json={"current_password": "a", "new_password": "b" * 14}).status_code == 400)
+    # a stolen session cannot guess the current password without limit
+    guess_tok = login(client, "newbie", "Reset-By-Admin-44").json()["access_token"]
+    codes = [change("not-it-%d" % n, "Another-New-Pw-555", guess_tok).status_code for n in range(settings.LOGIN_MAX_FAILURES + 1)]
+    check("password: repeated wrong current passwords are throttled", codes[:-1] == [403] * settings.LOGIN_MAX_FAILURES and codes[-1] == 429, str(codes))
+    check("password: and the lockout does not stop the account signing in", login(client, "newbie", "Reset-By-Admin-44").status_code == 200)
 
     # the last administrator
     with get_db_context() as db:

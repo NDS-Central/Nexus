@@ -236,6 +236,8 @@ class Settings:
     # the client used HTTPS (X-Forwarded-Proto). Needed for a true client address in the audit trail and the
     # sign-in lockout whenever TLS_TERMINATED_BY_PROXY is on. A proxy on this machine (127.0.0.1) is always trusted.
     TRUSTED_PROXY_IPS: str = os.getenv("TRUSTED_PROXY_IPS", os.getenv("FORWARDED_ALLOW_IPS", "")).strip()
+    # With TRUSTED_PROXY_IPS=*, the client is the Nth hop from the END of X-Forwarded-For (1 = the last, the default). Cloud Run behind IAP: 2.
+    TRUSTED_PROXY_HOPS: int = max(1, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or 1))
     # Host names this console is reached by (comma-separated), e.g. nexus.corp.local. A request for any other
     # Host is refused, which stops a web page from reaching the console through a DNS name that points here.
     # Empty = accept any Host when sign-in is required; with sign-in off only loopback names are accepted.

@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import os
+import time
 
 import adapters
 import service
@@ -37,6 +38,8 @@ def _build_deps():
         "mailer": adapters.SesMailer(os.environ["SENDER_EMAIL"], bcc=os.environ.get("BCC_EMAIL") or None),
         "alert": adapters.SnsAlert(os.environ["ALERT_TOPIC_ARN"]),
         "webhook_secrets": adapters.load_webhook_secrets(os.environ["STRIPE_WEBHOOK_SECRET_ARN"]),
+        # Used when a signature does not verify: a warm function keeps its secrets between calls, so a rotated Stripe secret is picked up here.
+        "reload_secrets": lambda: adapters.load_webhook_secrets(os.environ["STRIPE_WEBHOOK_SECRET_ARN"]),
         # Only a test stack sets this. In production a test-mode payment never produces a key.
         "allow_test_events": (os.environ.get("ALLOW_TEST_EVENTS") or "").strip().lower() == "true",
         "price_table": _price_table(),
@@ -50,7 +53,16 @@ def _resp(status: int, body: dict):
 def process_webhook(raw_body: bytes, signature_header: str, deps: dict) -> dict:
     """Pure function used by the Lambda and by tests. Returns an API response dict."""
     try:
-        stripe_verify.verify(raw_body, signature_header, deps["webhook_secrets"])
+        try:
+            stripe_verify.verify(raw_body, signature_header, deps["webhook_secrets"])
+        except stripe_verify.SignatureError:
+            reload = deps.get("reload_secrets")
+            # At most once a minute, so forged requests cannot turn into a stream of Secrets Manager calls.
+            if reload is None or time.time() - deps.get("_secrets_loaded_at", 0) < 60:
+                raise
+            deps["_secrets_loaded_at"] = time.time()
+            deps["webhook_secrets"] = reload()
+            stripe_verify.verify(raw_body, signature_header, deps["webhook_secrets"])
     except stripe_verify.SignatureError as e:
         log.warning("Rejected webhook: %s", e)
         return _resp(400, {"error": "invalid signature"})

@@ -147,18 +147,16 @@ Write-Output ('NEXUS_CHECK_RESULT=' + (ConvertTo-Json -InputObject $found -Compr
 # opens the named module or assembly (a path the script author chooses, including a network path) as the
 # account the check runs under, which is the scheduler's own. Those lines are blanked out, keeping line and
 # column numbers, before the text reaches the parser. `using namespace` loads nothing and is left alone.
-_PS_USING_LOAD = re.compile(r"^([ \t]*)(using[ \t]+(?:module|assembly)\b[^\r\n]*)", re.IGNORECASE | re.MULTILINE)
+# Matched anywhere, not only at a line start: `;using module \\host\share` and `<#c#>using module ...` load just the
+# same. The word is changed to "usxng" (same length, so line and column numbers stay), which parses as an ordinary
+# command and loads nothing. `$using:x` and `-using` are not the keyword and are left alone.
+_PS_USING_LOAD = re.compile(r"(?<![\$\w-])using(?=(?:[ \t]|`\r?\n|<#.*?#>)+(?:module|assembly|namespace))", re.IGNORECASE)
+_PS_USING_LOADING = re.compile(r"(?<![\$\w-])using(?:[ \t]|`\r?\n|<#.*?#>)+(?:module|assembly)\b", re.IGNORECASE)
 
 
 def _neutralise_using_lines(text: str) -> tuple:
-    count = 0
-
-    def _blank(match) -> str:
-        nonlocal count
-        count += 1
-        return match.group(1) + "#" + " " * (len(match.group(2)) - 1)
-
-    return _PS_USING_LOAD.sub(_blank, text), count
+    count = len(_PS_USING_LOADING.findall(text))
+    return _PS_USING_LOAD.sub(lambda m: "usxng" if m.group(0).islower() else "USXNG", text), count
 
 
 def _check_powershell(text: str) -> Dict[str, Any]:
