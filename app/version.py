@@ -3,8 +3,8 @@ Single canonical version source of truth for NexusOrchestrator.
 Increment APP_VERSION (Semantic Versioning: MAJOR.MINOR.PATCH) and prepend to VERSION_HISTORY on each release.
 """
 
-APP_VERSION = "2.5.2"
-RELEASE_DATE = "2026-12-23"
+APP_VERSION = "2.5.3"
+RELEASE_DATE = "2026-12-24"
 
 
 def build_info() -> dict:
@@ -34,6 +34,13 @@ def build_info() -> dict:
 
 
 VERSION_HISTORY = [
+    {
+        "version": "2.5.3",
+        "date": "2026-12-24",
+        "highlights": [
+            "A job whose script exits while a program it started keeps running, holding the job's output open, now ends as soon as the script ends. Before, the run stayed open until that program finished or the job's time limit passed, and was then recorded as a timeout. The run now shows a note that a program was left running",
+        ],
+    },
     {
         "version": "2.5.2",
         "date": "2026-12-23",
