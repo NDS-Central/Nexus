@@ -99,7 +99,7 @@ def test_pipes_and_trees():
     helper_done = Path(_TMP_DIR) / "helper_done.txt"
     code = (
         "import subprocess, sys\n"
-        f"subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(9); open('{helper_done.as_posix()}', 'w').write('x')\"])\n"
+        f"subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(9); open('{helper_done.as_posix()}', 'w').write('x')\"], stdout=sys.stdout, stderr=sys.stderr)\n"
         "print('main script finished')\n"
     )
     t0 = time.monotonic()

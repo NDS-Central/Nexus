@@ -1906,8 +1906,12 @@ async def run_script(
         try:
             # Wait for the PROCESS, not for its output pipes to close. A script that exits but leaves a helper
             # running (start /b, nohup ... &) keeps the pipes open; waiting on them turned a finished job into
-            # a "timeout" an hour later.
-            await asyncio.wait_for(process.wait(), timeout=float(timeout_seconds))
+            # a "timeout" an hour later. process.wait() itself only returns once the pipes are closed, so poll
+            # returncode, which asyncio sets the moment the process exits.
+            async def _exited() -> None:
+                while process.returncode is None:
+                    await asyncio.sleep(0.1)
+            await asyncio.wait_for(_exited(), timeout=float(timeout_seconds))
         except asyncio.TimeoutError:
             timed_out = True
             await asyncio.to_thread(terminate_process_tree, process, job_object)
